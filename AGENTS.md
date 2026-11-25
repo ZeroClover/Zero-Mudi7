@@ -18,6 +18,7 @@ Load only the document required for the current task:
 | --- | --- | --- |
 | SMS & `EF_MSISDN` | [`docs/sms.md`](docs/sms.md) | Reading/sending SMS, decoding UCS2, or writing SIM own numbers |
 | SIM switching & DSDS | [`docs/sim-switching.md`](docs/sim-switching.md) | Inspecting dual-SIM state, switching SIM 1/2, or checking failover |
+| Cellular QoS (QCI / 5QI & AMBR) | [`docs/cellular-qos.md`](docs/cellular-qos.md) | Querying carrier QCI/5QI, QFI, or session AMBR on active cellular sessions |
 | Traffic statistics | [`docs/traffic-stats.md`](docs/traffic-stats.md) | Querying cellular, client, interface, or DPI traffic counters |
 | Tailscale | [`docs/tailscale.md`](docs/tailscale.md) | Inspecting Tailscale packaging/origin, upgrading binaries, or rolling back |
 | Patches | [`docs/patches.md`](docs/patches.md) | Applying, verifying, adapting, or rolling back device patches |

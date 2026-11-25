@@ -6,6 +6,7 @@ GL.iNet **GL-E5800（Mudi 7）** 5G 随身路由器的运维参考与设备补�
 
 - [`docs/sms.md`](docs/sms.md) — 短信收发、编码解码与 `EF_MSISDN` 写入
 - [`docs/sim-switching.md`](docs/sim-switching.md) — DSDS 双卡状态巡检与 SIM 1/2 切换
+- [`docs/cellular-qos.md`](docs/cellular-qos.md) — 运营商 QCI/5QI、QFI 与会话 AMBR 查询
 - [`docs/traffic-stats.md`](docs/traffic-stats.md) — 蜂窝、客户端、网口与 DPI 流量统计查询
 - [`docs/tailscale.md`](docs/tailscale.md) — Tailscale 来源巡检、官方静态二进制升级与回滚
 - [`docs/patches.md`](docs/patches.md) — 补丁通用校验流程与目录索引
