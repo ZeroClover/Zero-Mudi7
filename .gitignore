@@ -1,0 +1,12 @@
+# Build outputs and dependencies
+dashboard/web/node_modules/
+dashboard/web/tsconfig.tsbuildinfo
+dashboard/web/dist/*
+!dashboard/web/dist/.gitkeep
+
+# Local runtime state / SQLite / encryption master key
+dashboard/data/
+*.db
+*.db-shm
+*.db-wal
+.master.key

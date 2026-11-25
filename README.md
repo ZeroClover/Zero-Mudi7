@@ -11,6 +11,10 @@ GL.iNet **GL-E5800（Mudi 7）** 5G 随身路由器的运维参考与设备补�
 - [`docs/tailscale.md`](docs/tailscale.md) — Tailscale 来源巡检、官方静态二进制升级与回滚
 - [`docs/patches.md`](docs/patches.md) — 补丁通用校验流程与目录索引
 
+## 容器化控制台（`dashboard/`）
+
+- [`dashboard/README.md`](dashboard/README.md) — Mudi 7 Home Lab 控制台（双卡蜂窝/QoS/CA 监控、多路径 SSH 连接器、双卡短信中心与 Cloudflare 风格短信自动化引擎）
+
 ## 设备补丁（`patches/`）
 
 每个补丁独立成目录，包含修改背景、基线校验值、补丁文件及应用/回滚说明：

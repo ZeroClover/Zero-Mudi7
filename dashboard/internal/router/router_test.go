@@ -1,0 +1,789 @@
+package router
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"zero-mudi7/dashboard/internal/auth"
+	"zero-mudi7/dashboard/internal/crypto"
+	"zero-mudi7/dashboard/internal/credentials"
+	"zero-mudi7/dashboard/internal/db"
+	"zero-mudi7/dashboard/internal/events"
+	"zero-mudi7/dashboard/internal/redact"
+	"zero-mudi7/dashboard/internal/server"
+)
+
+type mockSSHBehavior struct {
+	accepting       atomic.Bool
+	keepaliveOK     atomic.Bool
+	hangKeepalive   atomic.Bool
+	stallNewSession atomic.Bool
+	concurrentAT    atomic.Int32
+	maxConcurrentAT atomic.Int32
+	cmdDelay        time.Duration
+	hangATOnce      atomic.Bool
+	execHandler     func(cmd string) (stdout string, exitCode uint32)
+}
+
+func startMockSSH(t *testing.T, beh *mockSSHBehavior, user, pass string) (string, int) {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
+			if c.User() == user && string(p) == pass {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, ssh.ErrNoAuth
+		},
+	}
+	cfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if !beh.accepting.Load() {
+				_ = conn.Close()
+				continue
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				sc, chans, reqs, err := ssh.NewServerConn(c, cfg)
+				if err != nil {
+					return
+				}
+				go func() {
+					for req := range reqs {
+						if req.Type == "keepalive@openssh.com" {
+							if beh.hangKeepalive.Load() {
+								time.Sleep(500 * time.Millisecond)
+								continue
+							}
+							if req.WantReply {
+								_ = req.Reply(beh.keepaliveOK.Load(), nil)
+							}
+							continue
+						}
+						if req.WantReply {
+							_ = req.Reply(false, nil)
+						}
+					}
+				}()
+				for newChan := range chans {
+					if beh.stallNewSession.Load() {
+						// Accept transport keepalives while never answering session channel open until closed.
+						time.Sleep(2 * time.Second)
+						continue
+					}
+					if newChan.ChannelType() != "session" {
+						_ = newChan.Reject(ssh.UnknownChannelType, "unknown")
+						continue
+					}
+					ch, requests, err := newChan.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer func() { _ = ch.Close() }()
+						for req := range requests {
+							if req.Type != "exec" {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								continue
+							}
+							var payload struct{ Cmd string }
+							_ = ssh.Unmarshal(req.Payload, &payload)
+							if req.WantReply {
+								_ = req.Reply(true, nil)
+							}
+							if strings.Contains(payload.Cmd, "gl_modem") {
+								cur := beh.concurrentAT.Add(1)
+								for {
+									prev := beh.maxConcurrentAT.Load()
+									if cur <= prev || beh.maxConcurrentAT.CompareAndSwap(prev, cur) {
+										break
+									}
+								}
+								if beh.hangATOnce.Swap(false) {
+									time.Sleep(400 * time.Millisecond)
+								} else if beh.cmdDelay > 0 {
+									time.Sleep(beh.cmdDelay)
+								}
+								beh.concurrentAT.Add(-1)
+							} else if beh.cmdDelay > 0 && payload.Cmd != "true" {
+								time.Sleep(beh.cmdDelay)
+							}
+
+							var out string
+							var code uint32
+							if beh.execHandler != nil {
+								out, code = beh.execHandler(payload.Cmd)
+							}
+							if out != "" {
+								_, _ = ch.Write([]byte(out))
+							}
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: code}))
+							return
+						}
+					}()
+				}
+				_ = sc.Wait()
+			}(conn)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	return host, port
+}
+
+func setupRouterTestEnv(t *testing.T, cfg ConnectorConfig) (*credentials.Service, *Connector, *events.Broker, *InboundWebhook) {
+	t.Helper()
+	dir := t.TempDir()
+	vault, err := crypto.InitVault(dir, "router-test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.Open(dir, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	conn, err := NewConnector(sqlDB, credSvc, broker, red, logger, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := NewInboundWebhook(sqlDB, vault, red)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return credSvc, conn, broker, wh
+}
+
+func genDummyKey(t *testing.T) string {
+	t.Helper()
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	b, _ := ssh.MarshalPrivateKey(priv, "")
+	return string(pem.EncodeToMemory(b))
+}
+
+func TestMultiPathFailoverFailbackDropbearKeepaliveAndSwitchGrace(t *testing.T) {
+	beh1 := &mockSSHBehavior{}
+	beh1.accepting.Store(true)
+	beh1.keepaliveOK.Store(false) // Dropbear rejects keepalive@openssh.com with ok=false!
+
+	beh2 := &mockSSHBehavior{}
+	beh2.accepting.Store(true)
+	beh2.keepaliveOK.Store(false)
+
+	h1, p1 := startMockSSH(t, beh1, "root", "pw1")
+	h2, p2 := startMockSSH(t, beh2, "root", "pw2")
+
+	cfg := ConnectorConfig{
+		KeepaliveInterval:    50 * time.Millisecond,
+		KeepaliveTimeout:     100 * time.Millisecond,
+		StandbyProbeInterval: 60 * time.Millisecond,
+		DialTimeout:          500 * time.Millisecond,
+		SwitchGraceWindow:    350 * time.Millisecond,
+		SwitchPollInterval:   40 * time.Millisecond,
+		FailbackThreshold:    2,
+	}
+	credSvc, conn, _, _ := setupRouterTestEnv(t, cfg)
+
+	c1, err := credSvc.Create(credentials.SaveRequest{
+		Name:       "LAN",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: h1, Port: p1, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := credSvc.Create(credentials.SaveRequest{
+		Name:       "Tailscale",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: h2, Port: p2, Username: "root", Shell: "bash"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cZsh, err := credSvc.Create(credentials.SaveRequest{
+		Name:       "ZshHost",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: h2, Port: p2, Username: "root", Shell: "zsh"},
+		SSHSecrets: &credentials.SSHSecretsInput{PrivateKey: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: genDummyKey(t)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject unsupported router shell zsh
+	if _, err := conn.SetEndpoints(context.Background(), []EndpointInput{{CredentialID: cZsh.ID, Enabled: true}}); err == nil {
+		t.Fatal("expected zsh credential to be rejected for router pool")
+	}
+
+	// Initial configure: before first probe, standby can show unprobed; mixing sh and bash warns
+	st, err := conn.SetEndpoints(context.Background(), []EndpointInput{
+		{CredentialID: c1.ID, Enabled: true},
+		{CredentialID: c2.ID, Enabled: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ShellMismatchWarning {
+		t.Fatal("expected shell_mismatch_warning when mixing sh and bash")
+	}
+	if st.Endpoints[1].HealthStatus != HealthUnprobed {
+		t.Fatalf("expected standby path to start unprobed, got %s", st.Endpoints[1].HealthStatus)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn.Start(ctx)
+
+	// Wait for initial connection to c1 and Dropbear ok=false keepalive ticks without failing over
+	time.Sleep(180 * time.Millisecond)
+	st = conn.Status()
+	if !st.Connected || st.ActiveCredentialID != c1.ID {
+		t.Fatalf("expected active c1 surviving Dropbear ok=false keepalive, got %+v", st)
+	}
+	if st.Endpoints[1].HealthStatus != HealthHealthy || st.Endpoints[1].RTTMS == nil {
+		t.Fatalf("expected standby c2 probed healthy with RTT, got %+v", st.Endpoints[1])
+	}
+
+	// Simulate LAN failure: drop keepalive and refuse new accepts -> fails over to Tailscale (c2)
+	beh1.accepting.Store(false)
+	beh1.hangKeepalive.Store(true)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st = conn.Status()
+		if st.Connected && st.ActiveCredentialID == c2.ID && st.IsFallbackPath {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if st.ActiveCredentialID != c2.ID || !st.IsFallbackPath {
+		t.Fatalf("expected failover to c2, got %+v", st)
+	}
+
+	// Start an in-flight command on c2, then bring c1 back -> failback must NOT abort the in-flight command!
+	beh2.cmdDelay = 220 * time.Millisecond
+	inFlightDone := make(chan error, 1)
+	go func() {
+		_, _, err := conn.RunCommand(ctx, "echo inflight", nil)
+		inFlightDone <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	beh1.hangKeepalive.Store(false)
+	beh1.accepting.Store(true)
+
+	if err := <-inFlightDone; err != nil {
+		t.Fatalf("in-flight command aborted during failback: %v", err)
+	}
+
+	// Wait for 2 consecutive healthy checks on c1 -> automatic failback
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st = conn.Status()
+		if st.Connected && st.ActiveCredentialID == c1.ID && !st.IsFallbackPath {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if st.ActiveCredentialID != c1.ID {
+		t.Fatalf("expected failback to c1, got %+v", st)
+	}
+
+	// Priority reordering promotes c2 immediately when reordered above c1
+	st, err = conn.SetEndpoints(ctx, []EndpointInput{
+		{CredentialID: c2.ID, Enabled: true},
+		{CredentialID: c1.ID, Enabled: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ActiveCredentialID != c2.ID {
+		t.Fatalf("expected priority reorder to promote c2, got %+v", st)
+	}
+
+	// Switch grace window: recovery vs timeout
+	var checkCount atomic.Int32
+	doneCh := make(chan bool, 1)
+	conn.EnterSwitchWindow(ctx, SwitchKindManual, 1, 0, false, func(_ context.Context) (bool, error) {
+		return checkCount.Add(1) >= 2, nil
+	}, func(ok bool, _ string) {
+		doneCh <- ok
+	})
+	if ok := <-doneCh; !ok {
+		t.Fatal("expected switch window to complete successfully")
+	}
+
+	// Switch timeout when never verified
+	timeoutCh := make(chan string, 1)
+	conn.EnterSwitchWindow(ctx, SwitchKindSlotType, 2, 1, false, func(_ context.Context) (bool, error) {
+		return false, nil
+	}, func(ok bool, errMsg string) {
+		if !ok {
+			timeoutCh <- errMsg
+		}
+	})
+	msg := <-timeoutCh
+	if !strings.Contains(msg, "timeout") {
+		t.Fatalf("expected timeout error message, got %q", msg)
+	}
+}
+
+func TestSchedulerModemATMutexSerializationAndAdaptiveCadence(t *testing.T) {
+	beh := &mockSSHBehavior{}
+	beh.accepting.Store(true)
+	beh.cmdDelay = 40 * time.Millisecond
+	beh.execHandler = func(cmd string) (string, uint32) {
+		return "OK\n", 0
+	}
+	h, p := startMockSSH(t, beh, "root", "pw")
+
+	credSvc, conn, broker, _ := setupRouterTestEnv(t, ConnectorConfig{
+		KeepaliveInterval:    time.Second,
+		KeepaliveTimeout:     500 * time.Millisecond,
+		StandbyProbeInterval: time.Second,
+		DialTimeout:          time.Second,
+		SwitchGraceWindow:    time.Second,
+		SwitchPollInterval:   100 * time.Millisecond,
+		FailbackThreshold:    2,
+	})
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: h, Port: p, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	if _, err := conn.SetEndpoints(context.Background(), []EndpointInput{{CredentialID: c1.ID, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	sched := NewScheduler(conn, broker, SchedulerConfig{
+		FastIntervalActive:  5 * time.Second,
+		FastIntervalRelaxed: 30 * time.Second,
+		SlowIntervalActive:  30 * time.Second,
+		SlowTimeoutSeconds:  1,
+	})
+
+	// 0 subscribers -> relaxed 30s
+	if got := sched.CurrentFastInterval(); got != 30*time.Second {
+		t.Fatalf("expected 30s without SSE subscribers, got %v", got)
+	}
+	_, unsub := broker.Subscribe()
+	if got := sched.CurrentFastInterval(); got != 5*time.Second {
+		t.Fatalf("expected 5s with SSE subscriber on primary path, got %v", got)
+	}
+	unsub()
+
+	// Hang first AT command slightly, fire 5 concurrent RunModemAT calls -> never overlap!
+	beh.hangATOnce.Store(true)
+	errCh := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		go func() {
+			_, err := sched.RunModemAT(context.Background(), 2, "AT+QNWINFO")
+			errCh <- err
+		}()
+	}
+	for i := 0; i < 5; i++ {
+		<-errCh
+	}
+	if max := beh.maxConcurrentAT.Load(); max > 1 {
+		t.Fatalf("gl_modem executions overlapped! maxConcurrentAT=%d", max)
+	}
+}
+
+func TestInboundWebhookAuthAndPOSIXHookGenerator(t *testing.T) {
+	_, _, _, wh := setupRouterTestEnv(t, DefaultConnectorConfig(60))
+
+	var wakes atomic.Int32
+	wh.SetOnWakeup(func() {
+		wakes.Add(1)
+	})
+
+	// Even with AUTH_DISABLED=true, /api/webhooks/router/sms MUST enforce Bearer auth!
+	authMgr, err := auth.NewManager(nil, nil, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux, err := server.New(server.Handlers{
+		Auth:           authMgr,
+		WebhookHandler: wh.HandleWebhook,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing token -> 401
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/webhooks/router/sms", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token even with AUTH_DISABLED=true, got %d", rec.Code)
+	}
+
+	// Valid token -> 200 and wakeup fires within 1s
+	req := httptest.NewRequest(http.MethodPost, "/api/webhooks/router/sms", nil)
+	req.Header.Set("Authorization", "Bearer "+wh.Secret())
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid Bearer token, got %d", rec.Code)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if wakes.Load() != 1 {
+		t.Fatalf("expected 1 wakeup, got %d", wakes.Load())
+	}
+
+	// Rotate invalidates old secret
+	oldSec := wh.Secret()
+	if _, err := wh.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	reqOld := httptest.NewRequest(http.MethodPost, "/api/webhooks/router/sms", nil)
+	reqOld.Header.Set("Authorization", "Bearer "+oldSec)
+	recOld := httptest.NewRecorder()
+	mux.ServeHTTP(recOld, reqOld)
+	if recOld.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for rotated old secret, got %d", recOld.Code)
+	}
+
+	// Hook script syntax check (sh -n) & detached multi-URL fallback with zero leaked FDs
+	artifacts := GenerateHookArtifacts([]string{
+		"http://127.0.0.1:9/api/webhooks/router/sms",
+		"http://100.64.0.2:8080/api/webhooks/router/sms",
+		"http://unused-third.example/api/webhooks/router/sms",
+	}, "test-token-123")
+
+	tmpDir := t.TempDir()
+	hookPath := filepath.Join(tmpDir, "mudi7-dashboard-hook.sh")
+	if err := os.WriteFile(hookPath, []byte(artifacts.HookScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sh", "-n", hookPath).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n failed on hook script: %v\n%s", err, string(out))
+	}
+
+	// Test multi-URL fallback recording exact unquoted URLs passed to curl (URL 1 fails -> URL 2 succeeds -> stops before URL 3)
+	binDir := filepath.Join(tmpDir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	curlLog := filepath.Join(tmpDir, "curl_urls.log")
+	curlStub := fmt.Sprintf("#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nprintf '%%s\\n' \"$last\" >> %s\ncase \"$last\" in\n  *100.64.0.2*) exit 0 ;;\n  *) exit 1 ;;\nesac\n", posixSingleQuote(curlLog))
+	_ = os.WriteFile(filepath.Join(binDir, "curl"), []byte(curlStub), 0o755)
+	patchedHook := strings.ReplaceAll(artifacts.HookScript, "/usr/bin/curl", filepath.Join(binDir, "curl"))
+	_ = os.WriteFile(hookPath, []byte(patchedHook), 0o755)
+	if out, err := exec.Command(hookPath).CombinedOutput(); err != nil {
+		t.Fatalf("multi-URL fallback hook failed: %v (%s)", err, string(out))
+	}
+	loggedBytes, err := os.ReadFile(curlLog)
+	if err != nil {
+		t.Fatalf("read curl_urls.log: %v", err)
+	}
+	loggedLines := strings.Split(strings.TrimSpace(string(loggedBytes)), "\n")
+	if len(loggedLines) != 2 ||
+		loggedLines[0] != "http://127.0.0.1:9/api/webhooks/router/sms" ||
+		loggedLines[1] != "http://100.64.0.2:8080/api/webhooks/router/sms" {
+		t.Fatalf("unexpected curl URL sequence (must be unquoted & stop after URL 2): %q", loggedLines)
+	}
+
+	// Test detached background invocation with stubbed curl sleeping -> pipe EOF must return immediately
+	_ = os.WriteFile(filepath.Join(binDir, "curl"), []byte("#!/bin/sh\nsleep 1\nexit 1\n"), 0o755)
+	fwdWrapper := filepath.Join(tmpDir, "forward")
+	_ = os.WriteFile(fwdWrapper, []byte(fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"RECEIVED\" ]; then %s </dev/null >/dev/null 2>&1 & fi %s\n", hookPath, HookTag)), 0o755)
+
+	start := time.Now()
+	out, err := exec.Command("sh", "-c", fmt.Sprintf(`"%s" RECEIVED /dev/null`, fwdWrapper)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("detached hook wrapper failed: %v (%s)", err, string(out))
+	}
+	if elapsed := time.Since(start); elapsed > 1200*time.Millisecond {
+		t.Fatalf("hook held stdout/stderr open! elapsed=%v", elapsed)
+	}
+
+	// Pre-flight SHA256 constants must match repository patches/sms-email-forward-format/checksums.sha256,
+	// and unmodified InstallCommand must abort on mismatched /rom/etc/forward or /etc/forward digests.
+	if !strings.Contains(artifacts.InstallCommand, KnownStockForwardSHA256) || !strings.Contains(artifacts.InstallCommand, KnownPatchedForwardSHA256) {
+		t.Fatalf("expected InstallCommand to embed known stock and patched SHA256 digests")
+	}
+
+	// Surgical install/rollback test on distinct /rom/etc/forward and stock/patched /etc/forward fixtures + lifecycle + mismatch abort
+	stockScript := "#!/bin/sh\nif [ \"$1\" = \"RECEIVED\" ]; then\n  MAIL=ops@example.invalid\n  logger -t forward \"stock\" >/dev/null 2>&1\nfi\n"
+	patchedScript := "#!/bin/sh\nif [ \"$1\" = \"RECEIVED\" ]; then\n  FROM_ADDR=$(sed -n 's/^From:[[:space:]]*//p' \"$2\" | head -n 1)\n  printf 'From: %s\\n' \"$FROM_ADDR\" >/dev/null 2>&1\nfi\n"
+	stockSum := sha256.Sum256([]byte(stockScript))
+	stockHex := hex.EncodeToString(stockSum[:])
+	patchedSum := sha256.Sum256([]byte(patchedScript))
+	patchedHex := hex.EncodeToString(patchedSum[:])
+
+	adaptScript := func(script, romFwd, fwd, hookFile, backup string, withTestHashes bool) string {
+		s := script
+		if withTestHashes {
+			s = strings.ReplaceAll(s, KnownStockForwardSHA256, stockHex)
+			s = strings.ReplaceAll(s, KnownPatchedForwardSHA256, patchedHex)
+		}
+		s = strings.ReplaceAll(s, "/rom/etc/forward", romFwd)
+		s = strings.ReplaceAll(s, "/etc/mudi7-dashboard-hook.sh", hookFile)
+		s = strings.ReplaceAll(s, "/etc/forward.pre-mudi-dashboard", backup)
+		s = strings.ReplaceAll(s, "/etc/forward", fwd)
+		return s
+	}
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		origHex string
+	}{
+		{"stock", stockScript, stockHex},
+		{"patched", patchedScript, patchedHex},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fDir := t.TempDir()
+			romFwd := filepath.Join(fDir, "rom.forward")
+			fwd := filepath.Join(fDir, "forward")
+			backup := filepath.Join(fDir, "forward.pre-mudi-dashboard")
+			hookFile := filepath.Join(fDir, "mudi7-dashboard-hook.sh")
+			if err := os.WriteFile(romFwd, []byte(stockScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(fwd, []byte(tc.content), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			// Mismatch against official 4.10.4 checksums must abort without FORCE_HOOK_INSTALL=1
+			unmodifiedInst := adaptScript(artifacts.InstallCommand, romFwd, fwd, hookFile, backup, false)
+			if out, err := exec.Command("sh", "-c", unmodifiedInst).CombinedOutput(); err == nil || !strings.Contains(string(out), "ABORT:") {
+				t.Fatalf("expected checksum mismatch abort without FORCE_HOOK_INSTALL=1, got err=%v output=%s", err, string(out))
+			}
+
+			instScript := adaptScript(artifacts.InstallCommand, romFwd, fwd, hookFile, backup, true)
+			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err != nil {
+				t.Fatalf("install script failed: %v\n%s", err, string(out))
+			}
+			if info, err := os.Stat(hookFile); err != nil || info.Mode().Perm() != 0o700 {
+				t.Fatalf("expected 0700 hook file permissions, got err=%v mode=%v", err, info)
+			}
+
+			rbScript := adaptScript(artifacts.RollbackCommand, romFwd, fwd, hookFile, backup, true)
+			if out, err := exec.Command("sh", "-c", rbScript).CombinedOutput(); err != nil {
+				t.Fatalf("rollback script failed: %v\n%s", err, string(out))
+			}
+			afterBytes, _ := os.ReadFile(fwd)
+			rbSum := sha256.Sum256(afterBytes)
+			if hex.EncodeToString(rbSum[:]) != tc.origHex {
+				t.Fatalf("rollback SHA mismatch: got %x want %s", rbSum, tc.origHex)
+			}
+			if _, err := os.Stat(hookFile); !os.IsNotExist(err) {
+				t.Fatalf("expected hook file deleted after clean rollback, err=%v", err)
+			}
+			if _, err := os.Stat(backup); !os.IsNotExist(err) {
+				t.Fatalf("expected pre-mudi backup deleted after clean rollback, err=%v", err)
+			}
+
+			// After clean rollback from stock -> apply patch -> reinstall -> rollback restores patched content!
+			if tc.name == "stock" {
+				if err := os.WriteFile(fwd, []byte(patchedScript), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err != nil {
+					t.Fatalf("post-patch reinstall failed: %v\n%s", err, string(out))
+				}
+				if out, err := exec.Command("sh", "-c", rbScript).CombinedOutput(); err != nil {
+					t.Fatalf("post-patch rollback failed: %v\n%s", err, string(out))
+				}
+				postPatchBytes, _ := os.ReadFile(fwd)
+				if postPatchSum := sha256.Sum256(postPatchBytes); hex.EncodeToString(postPatchSum[:]) != patchedHex {
+					t.Fatalf("expected post-patch rollback to preserve patched script, got %x", postPatchSum)
+				}
+				_ = os.WriteFile(fwd, []byte(tc.content), 0o755)
+			}
+
+			// Unknown active edit in /etc/forward aborts installer unless FORCE_HOOK_INSTALL=1
+			_ = os.WriteFile(fwd, []byte(tc.content+"# unexpected local edit\n"), 0o755)
+			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err == nil || !strings.Contains(string(out), "ABORT:") {
+				t.Fatalf("expected unknown active /etc/forward edit to abort install, got err=%v output=%s", err, string(out))
+			}
+			_ = os.WriteFile(fwd, []byte(tc.content), 0o755)
+
+			// Clean baseline reinstall when tagged must succeed; changed ROM or independent edit while tagged MUST abort
+			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err != nil {
+				t.Fatalf("re-install script failed: %v\n%s", err, string(out))
+			}
+			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err != nil {
+				t.Fatalf("idempotent tagged reinstall failed: %v\n%s", err, string(out))
+			}
+			// Changed /rom/etc/forward while tagged must abort unless FORCE_HOOK_INSTALL=1
+			_ = os.WriteFile(romFwd, []byte(stockScript+"# ota rom bump\n"), 0o755)
+			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err == nil || !strings.Contains(string(out), "ABORT:") {
+				t.Fatalf("expected tagged reinstall to abort on /rom/etc/forward mismatch, got err=%v out=%s", err, string(out))
+			}
+			_ = os.WriteFile(romFwd, []byte(stockScript), 0o755)
+
+			// Independent edit while keeping # mudi7-dashboard-hook tag must abort BOTH reinstall and rollback
+			curFwd, _ := os.ReadFile(fwd)
+			_ = os.WriteFile(fwd, append(curFwd, []byte("echo concurrent_edit\n")...), 0o755)
+			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err == nil || !strings.Contains(string(out), "ABORT:") {
+				t.Fatalf("expected tagged reinstall to abort on independent /etc/forward edit, got err=%v out=%s", err, string(out))
+			}
+			if out, err := exec.Command("sh", "-c", rbScript).CombinedOutput(); err == nil {
+				t.Fatalf("expected rollback to abort on concurrent edit SHA mismatch, output=%s", string(out))
+			}
+			if _, err := os.Stat(hookFile); err != nil {
+				t.Fatalf("expected hook file to remain intact when rollback aborts: %v", err)
+			}
+
+			// Early 'exit' guard in /etc/forward aborts installer unless FORCE_HOOK_INSTALL=1
+			earlyExitFwd := filepath.Join(fDir, "forward.earlyexit")
+			_ = os.WriteFile(earlyExitFwd, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+			earlyInst := adaptScript(artifacts.InstallCommand, romFwd, earlyExitFwd, hookFile+".early", earlyExitFwd+".bak", true)
+			if out, err := exec.Command("sh", "-c", earlyInst).CombinedOutput(); err == nil {
+				t.Fatalf("expected early exit in /etc/forward to abort installer, output=%s", string(out))
+			}
+		})
+	}
+}
+
+func TestConnectorPreservesEndpointIDsAndSwitchSeq(t *testing.T) {
+	b1 := &mockSSHBehavior{}
+	b1.accepting.Store(true)
+	b1.execHandler = func(cmd string) (string, uint32) { return "ok", 0 }
+	h1, p1 := startMockSSH(t, b1, "root", "pw")
+
+	credSvc, conn, _, _ := setupRouterTestEnv(t, ConnectorConfig{
+		KeepaliveInterval:    time.Second,
+		KeepaliveTimeout:     time.Second,
+		StandbyProbeInterval: time.Second,
+		DialTimeout:          time.Second,
+		SwitchGraceWindow:    200 * time.Millisecond,
+		SwitchPollInterval:   30 * time.Millisecond,
+	})
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Path1",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: h1, Port: p1, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	st1, err := conn.SetEndpoints(context.Background(), []EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	if err != nil || len(st1.Endpoints) != 1 {
+		t.Fatal(err)
+	}
+	origID := st1.Endpoints[0].ID
+
+	// Second SetEndpoints keeps the same endpoint ID and active connection
+	st2, err := conn.SetEndpoints(context.Background(), []EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	if err != nil || len(st2.Endpoints) != 1 || st2.Endpoints[0].ID != origID {
+		t.Fatalf("expected SetEndpoints to preserve endpoint ID %q, got %+v err=%v", origID, st2, err)
+	}
+
+	// Overlapping EnterSwitchWindow: superseded first window must NOT overwrite second window's completed state
+	supCh := make(chan string, 1)
+	win2Done := make(chan bool, 1)
+	conn.EnterSwitchWindow(context.Background(), SwitchKindManual, 1, 0, false, func(_ context.Context) (bool, error) {
+		return false, nil
+	}, func(_ bool, errMsg string) {
+		supCh <- errMsg
+	})
+	conn.EnterSwitchWindow(context.Background(), SwitchKindManual, 2, 0, false, func(_ context.Context) (bool, error) {
+		return true, nil
+	}, func(ok bool, _ string) {
+		win2Done <- ok
+	})
+	if ok := <-win2Done; !ok {
+		t.Fatal("expected second switch window to complete")
+	}
+	if got := <-supCh; got != "switch_superseded" {
+		t.Fatalf("expected first switch window to report switch_superseded, got %q", got)
+	}
+	if st := conn.Status(); st.SwitchStatus.State != SwitchCompleted || st.SwitchStatus.TargetSlot != 2 {
+		t.Fatalf("expected SwitchCompleted on slot 2 without corruption, got %+v", st.SwitchStatus)
+	}
+}
+
+func TestStalledSessionOpenBoundedByDeadline(t *testing.T) {
+	b1 := &mockSSHBehavior{}
+	b1.accepting.Store(true)
+	b1.keepaliveOK.Store(true)
+	b1.stallNewSession.Store(true)
+	h1, p1 := startMockSSH(t, b1, "root", "pw")
+
+	credSvc, conn, _, _ := setupRouterTestEnv(t, ConnectorConfig{
+		KeepaliveInterval:    time.Second,
+		KeepaliveTimeout:     time.Second,
+		StandbyProbeInterval: time.Second,
+		DialTimeout:          time.Second,
+		SwitchGraceWindow:    time.Second,
+		SwitchPollInterval:   50 * time.Millisecond,
+		FailbackThreshold:    2,
+	})
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "StallSession",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: h1, Port: p1, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	if _, err := conn.SetEndpoints(context.Background(), []EndpointInput{{CredentialID: c1.ID, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel1()
+	start1 := time.Now()
+	if _, _, err := conn.RunCommand(ctx1, "echo hi", nil); err == nil {
+		t.Fatal("expected stalled NewSession RunCommand to fail on deadline")
+	}
+	if elapsed := time.Since(start1); elapsed > 750*time.Millisecond {
+		t.Fatalf("stalled NewSession RunCommand exceeded deadline bound: elapsed=%v", elapsed)
+	}
+
+	// Reconnect so OpenShellSession also exercises stalled session open
+	_ = conn.ConnectBest(context.Background())
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel2()
+	start2 := time.Now()
+	if _, _, _, _, _, err := conn.OpenShellSession(ctx2, "sh -s", strings.NewReader("echo hi\n"), 4096); err == nil {
+		t.Fatal("expected stalled NewSession OpenShellSession to fail on deadline")
+	}
+	if elapsed := time.Since(start2); elapsed > 750*time.Millisecond {
+		t.Fatalf("stalled NewSession OpenShellSession exceeded deadline bound: elapsed=%v", elapsed)
+	}
+}

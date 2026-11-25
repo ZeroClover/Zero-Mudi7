@@ -1,0 +1,28 @@
+services:
+  mudi-dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/zeroclover/zero-mudi7:latest
+    container_name: mudi7-dashboard
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      DATA_DIR: "/data"
+      DASHBOARD_PASSWORD: "${DASHBOARD_PASSWORD:-}"
+      AUTH_DISABLED: "${AUTH_DISABLED:-false}"
+      APP_SECRET_KEY: "${APP_SECRET_KEY:-}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      SWITCH_RECONNECT_GRACE_SECONDS: "${SWITCH_RECONNECT_GRACE_SECONDS:-60}"
+      AUTOMATION_MAX_SMS_AGE: "${AUTOMATION_MAX_SMS_AGE:-10m}"
+      SHELL_MAX_OUTPUT_BYTES: "${SHELL_MAX_OUTPUT_BYTES:-65536}"
+    volumes:
+      - "${MUDI_DATA_DIR:-./data}:/data"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
