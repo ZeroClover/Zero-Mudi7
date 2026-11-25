@@ -1,0 +1,6 @@
+# Target: /www/views/gl-sdk4-ui-sms.common.js.gz
+# Device: GL.iNet GL-E5800 (Mudi 7) | Firmware: GL.iNet 4.10.4 (OpenWrt 23.05.4 r24012-d8dd03c46f)
+
+e452561ab48eee10a683b6d25914aa806fc2170e4744484af7b15091a5649843  baseline:/rom/www/views/gl-sdk4-ui-sms.common.js.gz
+119adf26b9c38f088d32e7a4040f39f0fd1d269e06ab8921754b6fe7b5dba5e5  baseline:gl-sdk4-ui-sms.common.js
+c0b30546630c7fbf5ef5ed665172fdd40db88e076b80157013cb1808453e6c76  patched:gl-sdk4-ui-sms.common.js

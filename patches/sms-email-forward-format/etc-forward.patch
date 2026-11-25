@@ -1,0 +1,39 @@
+--- a/etc/forward
++++ b/etc/forward
+@@ -164,7 +164,35 @@
+ #    esac
+ 
+     if [ "$email_enable" = "true" ] && [ -n "$MAIL" ]; then
+-       echo -e "From: $SENDER\nSubject:${SUBJECT} received a message from ${SOURCE}\nContent-Type: text/html;charset=UTF-8\n\n$SMS_MESSAGE" | ssmtp -vvv "$MAIL"
++        SIM_NAME=""
++        if [ -n "$Bus" ] && [ -n "$Slot" ]; then
++            SIM_NAME=$(ubus call cellular.sim status "{\"bus\":\"$Bus\"}" 2>/dev/null | jsonfilter -e "@.sims[@.slot=$Slot].name" 2>/dev/null)
++        fi
++        if [ -n "$Slot" ] && [ -n "$SIM_NAME" ]; then
++            SIM_TAG=" [SIM ${Slot} - ${SIM_NAME}]"
++        elif [ -n "$Slot" ]; then
++            SIM_TAG=" [SIM ${Slot}]"
++        else
++            SIM_TAG=""
++        fi
++        FROM_ADDR=$(sed -n 's/^From:[[:space:]]*//p' "$2" | head -n 1)
++        FROM_TOA=$(sed -n 's/^From_TOA:[[:space:]]*//p' "$2" | head -n 1)
++        case "$FROM_TOA" in
++            *international*)
++                case "$FROM_ADDR" in
++                    +*) ;;
++                    *) [ -n "$FROM_ADDR" ] && FROM_ADDR="+$FROM_ADDR" ;;
++                esac
++                ;;
++        esac
++        [ -z "$FROM_ADDR" ] && FROM_ADDR="$SOURCE"
++        RECV_TIME=$(sed -n 's/^Received:[[:space:]]*//p' "$2" | head -n 1)
++        case "$RECV_TIME" in
++            [0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ *) RECV_TIME="20$RECV_TIME" ;;
++            "") RECV_TIME=$(date '+%Y-%m-%d %H:%M:%S') ;;
++        esac
++        printf 'From: %s\nTo: %s\nSubject: %s%s SMS Received\nContent-Type: text/plain; charset=UTF-8\n\nFrom: %s\nTime: %s\n---\n\n%s\n' \
++            "$SENDER" "$MAIL" "$SUBJECT" "$SIM_TAG" "$FROM_ADDR" "$RECV_TIME" "$SMS_MESSAGE" | ssmtp -vvv "$MAIL"
+     fi
+ fi
+ 

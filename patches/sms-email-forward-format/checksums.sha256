@@ -1,0 +1,5 @@
+# Target: /etc/forward
+# Device: GL.iNet GL-E5800 (Mudi 7) | Firmware: GL.iNet 4.10.4 (OpenWrt 23.05.4 r24012-d8dd03c46f)
+
+da84e7d2d1a4a4589952bb2ad038a13204607adcfe60afed6a4d82f636d8a17f  baseline:/rom/etc/forward
+24ce602aadeebcb7f14634845bb7addd21e8d0b654f499d375c2d76f6b84d64e  patched:/etc/forward
