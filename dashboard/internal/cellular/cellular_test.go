@@ -25,13 +25,13 @@ import (
 
 const synthetic3CCBatch = `
 ===MODEM_INFO===
-{"modems":[{"bus":"cpu","name":"RG650V-EU","version":"QRM650V_TEST","sim_slot_num":2,"standby_type":1,"slot_support_esim":[2],"imei":[{"slot":1,"imei":"860000000000001"},{"slot":2,"imei":"860000000000002"}]}]}
+{"modems":[{"bus":"cpu","name":"RG650V","version":"QRM650V_TEST","sim_slot_num":2,"standby_type":1,"slot_support_esim":[2],"imei":[{"slot":1,"imei":"860000000000001"},{"slot":2,"imei":"860000000000002"}]}]}
 ===MODEM_STATUS===
 {"modems":[{"bus":"cpu","slot_switch_enable":true,"current_sim_slot":2}]}
 ===SIM_STATUS===
-{"sims":[{"slot":1,"bus":"cpu","iccid":"89852000000000000001","carrier":"CarrierA","name":"SIM1","status":7,"strength":4,"type":0,"technology":5,"apn":"cmhk"},{"slot":2,"bus":"cpu","iccid":"89852000000000000002","carrier":"CarrierB","name":"SIM2","status":7,"strength":4,"type":0,"technology":5,"apn":""}]}
+{"sims":[{"slot":1,"bus":"cpu","iccid":"89010000000000000001","carrier":"CarrierA","name":"SIM1","status":7,"strength":4,"type":0,"technology":5,"apn":"internet"},{"slot":2,"bus":"cpu","iccid":"89010000000000000002","carrier":"CarrierB","name":"SIM2","status":7,"strength":4,"type":0,"technology":5,"apn":""}]}
 ===SIM_INFO===
-{"sims":[{"slot":1,"iccid":"89852000000000000001","imsi":"454120000000001","mcc":"454","mnc":"12","phone_number":""},{"slot":2,"iccid":"89852000000000000002","imsi":"454120000000002","mcc":"454","mnc":"12","phone_number":"+85290000002"}]}
+{"sims":[{"slot":1,"iccid":"89010000000000000001","imsi":"001010000000001","mcc":"001","mnc":"01","phone_number":""},{"slot":2,"iccid":"89010000000000000002","imsi":"001010000000002","mcc":"001","mnc":"01","phone_number":"+15550100002"}]}
 ===CM_1===
 {"cms":[{"slot":1,"status":8}]}
 ===CM_2===
@@ -41,7 +41,7 @@ const synthetic3CCBatch = `
 ===CELL_1===
 {"bus":"cpu","slot":1,"network_type":4,"tac":"1A2B","cell_id":"0012345","signal":[{"ca":0,"network_type":4,"band":3,"bandwidth":20.0,"pci":12,"earfcn":1300,"rsrp":-92,"rsrq":-11,"rssi":-65,"sinr":10,"rscp":-32768,"ecio":-32768,"snr":-32768,"strength":4}]}
 ===CELL_2===
-{"bus":"cpu","slot":2,"network_type":5,"tac":"2803C9","cell_id":"8FDC5300C","signal":[{"ca":0,"network_type":5,"band":41,"bandwidth":60.0,"pci":119,"earfcn":533070,"rsrp":-83,"rsrq":-10,"rssi":-32768,"sinr":18,"rscp":-32768,"ecio":-32768,"snr":-32768,"strength":4},{"ca":1,"network_type":5,"band":28,"bandwidth":30.0,"pci":201,"earfcn":151600,"rsrp":-88,"rsrq":-12,"rssi":-32768,"sinr":-32768,"rscp":-32768,"ecio":-32768,"snr":-32768,"strength":3},{"ca":2,"network_type":5,"band":41,"bandwidth":100.0,"pci":119,"earfcn":521000,"rsrp":-85,"rsrq":-11,"rssi":-32768,"sinr":-32768,"rscp":-32768,"ecio":-32768,"snr":-32768,"strength":4}]}
+{"bus":"cpu","slot":2,"network_type":5,"tac":"100001","cell_id":"12345600C","signal":[{"ca":0,"network_type":5,"band":41,"bandwidth":60.0,"pci":101,"earfcn":500000,"rsrp":-83,"rsrq":-10,"rssi":-32768,"sinr":18,"rscp":-32768,"ecio":-32768,"snr":-32768,"strength":4},{"ca":1,"network_type":5,"band":28,"bandwidth":30.0,"pci":202,"earfcn":150000,"rsrp":-88,"rsrq":-12,"rssi":-32768,"sinr":-32768,"rscp":-32768,"ecio":-32768,"snr":-32768,"strength":3},{"ca":2,"network_type":5,"band":41,"bandwidth":100.0,"pci":101,"earfcn":510000,"rsrp":-85,"rsrq":-11,"rssi":-32768,"sinr":-32768,"rscp":-32768,"ecio":-32768,"snr":-32768,"strength":4}]}
 ===TRAFFIC===
 {"traffic":[{"slot":2,"type":0,"traffic_total":"987654321"},{"slot":1,"type":0,"traffic_total":"284956"}]}
 ===WAN_SPEED===
@@ -57,7 +57,7 @@ func TestParseFastBatch3CCAndDerivedIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.CurrentSimSlot != 2 || snap.ModemName != "RG650V-EU" {
+	if snap.CurrentSimSlot != 2 || snap.ModemName != "RG650V" {
 		t.Fatalf("unexpected modem/slot: %+v", snap)
 	}
 	if snap.Slots[1].TotalBandwidthMHz != 190 {
@@ -80,31 +80,31 @@ func TestParseFastBatch3CCAndDerivedIDs(t *testing.T) {
 	if lteID == nil || lteID.Technology != "LTE" || *lteID.ENBID != 0x123 || *lteID.SectorID != 0x45 {
 		t.Fatalf("unexpected LTE derived ID: %+v", lteID)
 	}
-	// NR gNB ID default 24-bit on 0x8FDC5300C -> gNB = 0x8FDC53, nr_cell = 0x00C
+	// NR gNB ID default 24-bit on 0x12345600C -> gNB = 0x123456, nr_cell = 0x00C
 	nr24 := snap.Slots[1].DerivedCellID
-	if nr24 == nil || nr24.Technology != "NR5G" || nr24.GNBIDBits != 24 || *nr24.GNBID != 0x8FDC53 || *nr24.NRCellID != 0x00C {
+	if nr24 == nil || nr24.Technology != "NR5G" || nr24.GNBIDBits != 24 || *nr24.GNBID != 0x123456 || *nr24.NRCellID != 0x00C {
 		t.Fatalf("unexpected NR 24-bit derived ID: %+v", nr24)
 	}
 	// NR gNB ID 28-bit split
-	nr28 := ComputeDerivedCellID("8FDC5300C", 5, 28)
-	if nr28.GNBIDBits != 28 || *nr28.GNBID != (0x8FDC5300C>>8) || *nr28.NRCellID != 0x0C {
+	nr28 := ComputeDerivedCellID("12345600C", 5, 28)
+	if nr28.GNBIDBits != 28 || *nr28.GNBID != (0x12345600C>>8) || *nr28.NRCellID != 0x0C {
 		t.Fatalf("unexpected NR 28-bit derived ID: %+v", nr28)
 	}
 }
 
 func TestQoSAndESIMParsers(t *testing.T) {
 	// 5G SA
-	sa := ParseQNWINFO(`+QNWINFO: "TDD NR5G","46000","NR5G BAND 41",533070`)
-	ParseNR5GQoSInto(`+QNWCFG: "nr5g_qos",2,"cmhk",1,8`, &sa)
-	ParseNR5GAMBRInto(`+QNWCFG: "nr5g_ambr","cmhk",6,4000,6,4000`, &sa)
+	sa := ParseQNWINFO(`+QNWINFO: "TDD NR5G","00101","NR5G BAND 41",500000`)
+	ParseNR5GQoSInto(`+QNWCFG: "nr5g_qos",2,"internet",1,8`, &sa)
+	ParseNR5GAMBRInto(`+QNWCFG: "nr5g_ambr","internet",6,4000,6,4000`, &sa)
 	if sa.RAT != "NR5G-SA" || sa.Duplex != "TDD" || *sa.QFI != 1 || *sa.FiveQI != 8 || sa.AMBRLabel != "Session-AMBR" || sa.AMBRDownload != "4000 Mbps" {
 		t.Fatalf("unexpected 5G SA QoS: %+v", sa)
 	}
 
 	// LTE / NSA raw AMBR fallback
-	lte := ParseQNWINFO(`+QNWINFO: "FDD LTE","45412","LTE BAND 3",1300`)
-	ParseLTEQoSInto(`+QNWCFG: "lte_qos",1,"wbdata",9`, &lte)
-	ParseLTEAMBRInto(`+QNWCFG: "lte_ambr","wbdata",300000,150000`, &lte)
+	lte := ParseQNWINFO(`+QNWINFO: "FDD LTE","00101","LTE BAND 3",1300`)
+	ParseLTEQoSInto(`+QNWCFG: "lte_qos",1,"data",9`, &lte)
+	ParseLTEAMBRInto(`+QNWCFG: "lte_ambr","data",300000,150000`, &lte)
 	if lte.RAT != "LTE" || *lte.QCI != 9 || lte.AMBRLabel != "APN-AMBR" || *lte.AMBRDownloadRaw != 300000 {
 		t.Fatalf("unexpected LTE QoS: %+v", lte)
 	}
@@ -118,7 +118,7 @@ func TestQoSAndESIMParsers(t *testing.T) {
 	// eSIM with LPA memory vs absent LPA memory
 	esimWithMem := ParseESIMResponse(`
 ===PROFILE_INFO===
-{"result":{"eid":"89049032000001000000001234567890","iccid":"89852000000000000009","profile_list":[{"name":"Travel eSIM","iccid":"89852000000000000009","state":1}],"seed_profile_list":[{"name":"Seed","iccid":"89852000000000000008","state":0}]}}
+{"result":{"eid":"89001012000001000000001234567890","iccid":"89010000000000000009","profile_list":[{"name":"Travel eSIM","iccid":"89010000000000000009","state":1}],"seed_profile_list":[{"name":"Seed","iccid":"89010000000000000008","state":0}]}}
 ===LPA_INFO2===
 {"extCardResource":{"non_volatile_mem":262144}}
 `, true, time.Now().UTC())
@@ -128,7 +128,7 @@ func TestQoSAndESIMParsers(t *testing.T) {
 
 	esimNoMem := ParseESIMResponse(`
 ===PROFILE_INFO===
-{"result":{"eid":"89049032000001000000001234567890","profile_list":[]}}
+{"result":{"eid":"89001012000001000000001234567890","profile_list":[]}}
 ===LPA_INFO2===
 `, true, time.Now().UTC())
 	if esimNoMem.FreeMemoryDisplay != "Unavailable" || esimNoMem.FreeMemoryBytes != nil {
@@ -303,8 +303,8 @@ func TestControlSwitchSIMAndStandbySlotType(t *testing.T) {
 
 func TestParseQNWINFOMultiLineNSAAndInvalidBatchRejection(t *testing.T) {
 	// LTE anchor line before NR5G line must still report NR5G-NSA
-	nsaOut := `+QNWINFO: "FDD LTE","45412","LTE BAND 3",1650
-+QNWINFO: "TDD NR5G","45412","NR5G BAND 78",627264`
+	nsaOut := `+QNWINFO: "FDD LTE","00101","LTE BAND 3",1650
++QNWINFO: "TDD NR5G","00101","NR5G BAND 78",620000`
 	info := ParseQNWINFO(nsaOut)
 	if info.RAT != "NR5G-NSA" || info.Band != "NR5G BAND 78" {
 		t.Fatalf("expected NR5G-NSA from LTE-first multi-line QNWINFO, got %+v", info)
@@ -315,7 +315,7 @@ func TestParseQNWINFOMultiLineNSAAndInvalidBatchRejection(t *testing.T) {
 	if _, err := ParseFastBatch(emptyRaw, 24, time.Now().UTC()); err == nil {
 		t.Fatal("expected ParseFastBatch to reject empty telemetry batch")
 	}
-	partialNoFailover := "===MODEM_INFO===\n{\"modems\":[{\"name\":\"RG650V-EU\"}]}\n===MODEM_STATUS===\n{\"modems\":[{\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89852000000000000001\",\"status\":7}]}\n===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"\"}]}\n"
+	partialNoFailover := "===MODEM_INFO===\n{\"modems\":[{\"name\":\"RG650V\"}]}\n===MODEM_STATUS===\n{\"modems\":[{\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7}]}\n===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"\"}]}\n"
 	if _, err := ParseFastBatch(partialNoFailover, 24, time.Now().UTC()); err == nil {
 		t.Fatal("expected ParseFastBatch to reject partial batch missing FAILOVER")
 	}
@@ -327,15 +327,15 @@ func TestParseQNWINFOMultiLineNSAAndInvalidBatchRejection(t *testing.T) {
 	if _, err := ParseFastBatch(missingEnableSwitch, 24, time.Now().UTC()); err == nil {
 		t.Fatal("expected ParseFastBatch to reject FAILOVER result missing enable_switch")
 	}
-	missingSimInfo := "===MODEM_STATUS===\n{\"modems\":[{\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89852000000000000001\",\"status\":7}]}\n===SIM_INFO===\nubus timeout\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1}}\n"
+	missingSimInfo := "===MODEM_STATUS===\n{\"modems\":[{\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7}]}\n===SIM_INFO===\nubus timeout\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1}}\n"
 	if _, err := ParseFastBatch(missingSimInfo, 24, time.Now().UTC()); err == nil {
 		t.Fatal("expected ParseFastBatch to reject batch with failed SIM_INFO section")
 	}
-	emptySimInfo := "===MODEM_STATUS===\n{\"modems\":[{\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89852000000000000001\",\"status\":7}]}\n===SIM_INFO===\n{\"sims\":[]}\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1}}\n"
+	emptySimInfo := "===MODEM_STATUS===\n{\"modems\":[{\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7}]}\n===SIM_INFO===\n{\"sims\":[]}\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1}}\n"
 	if _, err := ParseFastBatch(emptySimInfo, 24, time.Now().UTC()); err == nil {
 		t.Fatal("expected ParseFastBatch to reject empty SIM_INFO array when registered SIM is present")
 	}
-	partialSimInfo := "===MODEM_STATUS===\n{\"modems\":[{\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89852000000000000001\",\"status\":7},{\"slot\":2,\"iccid\":\"89852000000000000002\",\"status\":7}]}\n===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+85291112222\"}]}\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1}}\n"
+	partialSimInfo := "===MODEM_STATUS===\n{\"modems\":[{\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7},{\"slot\":2,\"iccid\":\"89010000000000000002\",\"status\":7}]}\n===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+15550100001\"}]}\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1}}\n"
 	if _, err := ParseFastBatch(partialSimInfo, 24, time.Now().UTC()); err == nil {
 		t.Fatal("expected ParseFastBatch to reject partial SIM_INFO missing registered Slot 2")
 	}
@@ -345,9 +345,9 @@ func TestParseQNWINFOMultiLineNSAAndInvalidBatchRejection(t *testing.T) {
 ===MODEM_STATUS===
 {"modems":[{"slot_switch_enable":true,"current_sim_slot":1}]}
 ===SIM_STATUS===
-{"sims":[{"slot":1,"iccid":"89852000000000000001","status":7}]}
+{"sims":[{"slot":1,"iccid":"89010000000000000001","status":7}]}
 ===SIM_INFO===
-{"sims":[{"slot":1,"iccid":"89852000000000000001","phone_number":""}]}
+{"sims":[{"slot":1,"iccid":"89010000000000000001","phone_number":""}]}
 ===IFACE_MODEM===
 {"up":true,"uptime":120,"l3_device":"rmnet_mhi0","proto":"qmi","ipv4-address":[{"address":"10.0.0.2","mask":30}],"ipv6-address":[{"address":"2001:db8::2","mask":64}],"route":[{"target":"0.0.0.0","mask":0,"nexthop":"10.0.0.1"},{"target":"::","mask":0,"nexthop":"fe80::1"}],"dns-server":["1.1.1.1"]}
 ===FAILOVER===
@@ -683,8 +683,8 @@ func TestPollSlowQoSDiscardsStaleResultOnBearerChange(t *testing.T) {
 							switch {
 							case strings.Contains(p.Cmd, "===MODEM_INFO==="):
 								resp = "===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":true,\"current_sim_slot\":" + strconv.Itoa(cur) + "}]}\n" +
-									"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89852000000000000001\",\"status\":7,\"type\":0,\"technology\":5},{\"slot\":2,\"iccid\":\"89852000000000000002\",\"status\":7,\"type\":0,\"technology\":4}]}\n" +
-									"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+85291112222\"},{\"slot\":2,\"phone_number\":\"+85293334444\"}]}\n" +
+									"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7,\"type\":0,\"technology\":5},{\"slot\":2,\"iccid\":\"89010000000000000002\",\"status\":7,\"type\":0,\"technology\":4}]}\n" +
+									"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+15550100001\"},{\"slot\":2,\"phone_number\":\"+15550100002\"}]}\n" +
 									"===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":" + strconv.Itoa(cur) + "}}\n"
 							case strings.Contains(p.Cmd, "AT+QNWINFO"):
 								if strings.Contains(p.Cmd, "-U 1") {
@@ -693,14 +693,14 @@ func TestPollSlowQoSDiscardsStaleResultOnBearerChange(t *testing.T) {
 									default:
 									}
 									<-releaseSlot1
-									resp = `+QNWINFO: "TDD NR5G","45412","NR5G BAND 41",533070`
+									resp = `+QNWINFO: "TDD NR5G","00101","NR5G BAND 41",500000`
 								} else {
-									resp = `+QNWINFO: "FDD LTE","45412","LTE BAND 3",1300`
+									resp = `+QNWINFO: "FDD LTE","00101","LTE BAND 3",1300`
 								}
 							case strings.Contains(p.Cmd, "nr5g_ambr"):
-								resp = `+QNWCFG: "nr5g_ambr","cmhk",6,4000,6,4000`
+								resp = `+QNWCFG: "nr5g_ambr","internet",6,4000,6,4000`
 							case strings.Contains(p.Cmd, "lte_ambr"):
-								resp = `+QNWCFG: "lte_ambr","wbdata",500,200`
+								resp = `+QNWCFG: "lte_ambr","data",500,200`
 							}
 							if resp != "" {
 								_, _ = ch.Write([]byte(resp))
@@ -814,20 +814,20 @@ func TestPollSlowQoSSkipsBeforeFirstBearerDiscoveryAndPreventsWrongSlotQoS(t *te
 							switch {
 							case strings.Contains(p.Cmd, "===MODEM_INFO==="):
 								resp = "===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":true,\"current_sim_slot\":2}]}\n" +
-									"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89852000000000000001\",\"status\":7,\"type\":0,\"technology\":5},{\"slot\":2,\"iccid\":\"89852000000000000002\",\"status\":7,\"type\":0,\"technology\":4}]}\n" +
-									"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+85291112222\"},{\"slot\":2,\"phone_number\":\"+85293334444\"}]}\n" +
+									"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7,\"type\":0,\"technology\":5},{\"slot\":2,\"iccid\":\"89010000000000000002\",\"status\":7,\"type\":0,\"technology\":4}]}\n" +
+									"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+15550100001\"},{\"slot\":2,\"phone_number\":\"+15550100002\"}]}\n" +
 									"===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":2}}\n"
 							case strings.Contains(p.Cmd, "AT+QNWINFO"):
 								qnwCalls.Add(1)
 								if strings.Contains(p.Cmd, "-U 1") {
-									resp = `+QNWINFO: "TDD NR5G","45412","NR5G BAND 41",533070`
+									resp = `+QNWINFO: "TDD NR5G","00101","NR5G BAND 41",500000`
 								} else {
-									resp = `+QNWINFO: "FDD LTE","45412","LTE BAND 3",1300`
+									resp = `+QNWINFO: "FDD LTE","00101","LTE BAND 3",1300`
 								}
 							case strings.Contains(p.Cmd, "nr5g_ambr"):
-								resp = `+QNWCFG: "nr5g_ambr","cmhk",6,4000,6,4000`
+								resp = `+QNWCFG: "nr5g_ambr","internet",6,4000,6,4000`
 							case strings.Contains(p.Cmd, "lte_ambr"):
-								resp = `+QNWCFG: "lte_ambr","wbdata",500,200`
+								resp = `+QNWCFG: "lte_ambr","data",500,200`
 							}
 							if resp != "" {
 								_, _ = ch.Write([]byte(resp))

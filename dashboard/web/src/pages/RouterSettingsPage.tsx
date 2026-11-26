@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, RefreshCw, RotateCcw, RotateCw, Trash2, Upload, Webhook } from "lucide-react";
 import { ApiError, apiFetch } from "@/lib/api";
+import {
+  formatEndpointHealth,
+  formatHookBaseline,
+  formatHookState,
+  formatRouterHashValue,
+  formatSwitchState,
+} from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -331,7 +338,7 @@ export function RouterSettingsPage({
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
         <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-800 dark:border-blue-500/40 dark:bg-blue-950/30 dark:text-blue-200">
-          Switch Status: <strong>{poolStatus.switch_status.state}</strong>
+          Switch Status: <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
         </div>
       )}
@@ -355,7 +362,7 @@ export function RouterSettingsPage({
                 const supported = c.config.shell === "sh" || c.config.shell === "bash";
                 return (
                   <option key={c.id} value={c.id} disabled={!supported}>
-                    {c.name} ({c.config.host}:{c.config.port}, {c.config.shell}){supported ? "" : " — unsupported shell"}
+                    {c.name} ({c.config.host}:{c.config.port}, {c.config.shell}){supported ? "" : " — Unsupported shell"}
                   </option>
                 );
               })}
@@ -390,16 +397,16 @@ export function RouterSettingsPage({
                     <div className="flex flex-wrap items-center gap-2">
                       <Badge variant="outline">#{idx + 1}</Badge>
                       <span className="font-medium text-sm">{cred?.name || rt?.credential_name || ep.credential_id}</span>
-                      {rt?.active && <Badge variant="default">ACTIVE</Badge>}
+                      {rt?.active && <Badge variant="default">Active</Badge>}
                       <Badge
                         variant={
                           health === "healthy" ? "success" : health === "unhealthy" ? "destructive" : "secondary"
                         }
                       >
-                        {health}
+                        {formatEndpointHealth(health)}
                       </Badge>
                       <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                        {rt?.rtt_ms !== null && rt?.rtt_ms !== undefined ? `${rt.rtt_ms} ms` : "unprobed"}
+                        {rt?.rtt_ms !== null && rt?.rtt_ms !== undefined ? `${rt.rtt_ms} ms` : "—"}
                       </span>
                     </div>
                     <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
@@ -491,13 +498,13 @@ export function RouterSettingsPage({
                             : "secondary"
                       }
                     >
-                      {hookStatus.state}
+                      {formatHookState(hookStatus.state)}
                     </Badge>
                     {hookStatus.firmware_version && (
                       <Badge variant="outline">GL.iNet {hookStatus.firmware_version}</Badge>
                     )}
                     {hookStatus.baseline && (
-                      <Badge variant="outline">baseline: {hookStatus.baseline}</Badge>
+                      <Badge variant="outline">Baseline: {formatHookBaseline(hookStatus.baseline)}</Badge>
                     )}
                   </div>
                 </div>
@@ -517,20 +524,20 @@ export function RouterSettingsPage({
                 <div className="space-y-1 border-t border-slate-200 pt-2 font-mono text-[11px] text-slate-600 dark:border-slate-800/80 dark:text-slate-400">
                   <div className="break-all">
                     <span className="text-slate-500">/rom/etc/forward:</span>{" "}
-                    {hookStatus.rom_forward_sha256 || "missing"}
+                    {formatRouterHashValue(hookStatus.rom_forward_sha256)}
                   </div>
                   <div className="break-all">
                     <span className="text-slate-500">/etc/forward:</span>{" "}
-                    {hookStatus.forward_sha256 || "missing"}
+                    {formatRouterHashValue(hookStatus.forward_sha256)}
                   </div>
                   {hookStatus.state === "ineligible" && (
                     <>
                       <div className="break-all">
-                        <span className="text-slate-500">expected stock:</span>{" "}
+                        <span className="text-slate-500">Expected Stock:</span>{" "}
                         {hookStatus.expected_stock_sha256}
                       </div>
                       <div className="break-all">
-                        <span className="text-slate-500">expected patched:</span>{" "}
+                        <span className="text-slate-500">Expected Patched:</span>{" "}
                         {hookStatus.expected_patched_sha256}
                       </div>
                     </>

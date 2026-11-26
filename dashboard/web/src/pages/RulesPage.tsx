@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, ArrowDown, ArrowUp, FlaskConical, Plus, Trash2 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
+import {
+  capitalizeSentence,
+  formatActionType,
+  formatAuditRuleName,
+  formatAuditStatus,
+  formatDryRunStatus,
+  formatErrorCode,
+} from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -154,9 +162,9 @@ export function RulesPage({
   const [drySmsHasMore, setDrySmsHasMore] = useState(false);
   const [drySmsOffset, setDrySmsOffset] = useState(0);
   const [drySmsLoadingMore, setDrySmsLoadingMore] = useState(false);
-  const [drySender, setDrySender] = useState("#CMHK Alert");
+  const [drySender, setDrySender] = useState("Carrier Alert");
   const [drySlot, setDrySlot] = useState("1");
-  const [dryBody, setDryBody] = useState("您的流量已用尽，暂停上网服务");
+  const [dryBody, setDryBody] = useState("Your monthly data allowance is 90% used.");
   const [dryResult, setDryResult] = useState<DryRunResult | null>(null);
 
   const loadDryRunMessages = useCallback(async (q: string, offset = 0, append = false) => {
@@ -437,10 +445,10 @@ export function RulesPage({
                     <Badge variant="outline">#{idx + 1}</Badge>
                     <span className="text-sm font-medium">{r.name}</span>
                     <Badge variant={r.stop_on_match ? "warning" : "secondary"}>
-                      {r.stop_on_match ? "stop" : "continue"}
+                      {r.stop_on_match ? "Stop on Match" : "Continue"}
                     </Badge>
                     <Badge variant="outline">
-                      {r.actions.length} action{r.actions.length === 1 ? "" : "s"}
+                      {r.actions.length} Action{r.actions.length === 1 ? "" : "s"}
                     </Badge>
                     {!r.is_dnf && <Badge variant="secondary">Raw AST</Badge>}
                   </div>
@@ -500,37 +508,42 @@ export function RulesPage({
                   </TableCell>
                 </TableRow>
               ) : (
-                auditLogs.map((l) => (
-                  <TableRow key={l.id}>
-                    <TableCell className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                      {new Date(l.created_at).toLocaleString()}
-                    </TableCell>
-                    <TableCell className="text-xs">{l.rule_name}</TableCell>
-                    <TableCell className="text-xs font-mono">{l.action_type}</TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={
-                          l.status === "success"
-                            ? "success"
-                            : l.status === "failed" || l.status === "blocked"
-                              ? "destructive"
-                              : "warning"
-                        }
-                      >
-                        {l.status}
-                        {l.error_code ? ` (${l.error_code})` : ""}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">{l.duration_ms} ms</TableCell>
-                    <TableCell className="font-mono text-xs">
-                      {l.exit_code !== undefined ? `exit=${l.exit_code} ` : ""}
-                      {l.http_status !== undefined ? `http=${l.http_status} ` : ""}
-                      {l.stdout_bytes > 0 || l.stderr_bytes > 0
-                        ? `out=${l.stdout_bytes}B err=${l.stderr_bytes}B`
-                        : "—"}
-                    </TableCell>
-                  </TableRow>
-                ))
+                auditLogs.map((l) => {
+                  const metricParts: string[] = [];
+                  if (l.exit_code !== undefined) metricParts.push(`Exit ${l.exit_code}`);
+                  if (l.http_status !== undefined) metricParts.push(`HTTP ${l.http_status}`);
+                  if (l.stdout_bytes > 0 || l.stderr_bytes > 0) {
+                    metricParts.push(`Out ${l.stdout_bytes} B / Err ${l.stderr_bytes} B`);
+                  }
+                  const errLabel = l.error_code && l.error_code !== l.status ? formatErrorCode(l.error_code) : "";
+                  return (
+                    <TableRow key={l.id}>
+                      <TableCell className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                        {new Date(l.created_at).toLocaleString()}
+                      </TableCell>
+                      <TableCell className="text-xs">{formatAuditRuleName(l.rule_name)}</TableCell>
+                      <TableCell className="text-xs">{formatActionType(l.action_type)}</TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={
+                            l.status === "success"
+                              ? "success"
+                              : l.status === "failed" || l.status === "blocked"
+                                ? "destructive"
+                                : "warning"
+                          }
+                        >
+                          {formatAuditStatus(l.status)}
+                          {errLabel ? ` (${errLabel})` : ""}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{l.duration_ms} ms</TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {metricParts.length > 0 ? metricParts.join(" • ") : "—"}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
               )}
             </TableBody>
           </Table>
@@ -580,7 +593,7 @@ export function RulesPage({
                   variant={editorMode === "visual" ? "default" : "outline"}
                   onClick={switchToVisual}
                 >
-                  Use expression builder
+                  Use Expression Builder
                 </Button>
                 <Button
                   type="button"
@@ -588,7 +601,7 @@ export function RulesPage({
                   variant={editorMode === "raw" ? "default" : "outline"}
                   onClick={switchToRaw}
                 >
-                  Edit expression
+                  Edit Expression
                 </Button>
               </div>
             </div>
@@ -624,7 +637,7 @@ export function RulesPage({
                                   syncFromDNF(next);
                                 }}
                               />
-                              not
+                              Not
                             </label>
                           )}
                           <Select
@@ -660,7 +673,7 @@ export function RulesPage({
                               }}
                               className="w-24 text-xs"
                             >
-                              <option value="">raw</option>
+                              <option value="">Raw</option>
                               <option value="lower">lower()</option>
                               <option value="upper">upper()</option>
                               <option value="len">len()</option>
@@ -687,8 +700,8 @@ export function RulesPage({
                               }}
                               className="w-28 text-xs"
                             >
-                              <option value="true">is true</option>
-                              <option value="false">is false</option>
+                              <option value="true">Is True</option>
+                              <option value="false">Is False</option>
                             </Select>
                           )}
 
@@ -701,19 +714,19 @@ export function RulesPage({
                                 next.groups[gIdx].leaves[lIdx].operator = op;
                                 if (op === "in" && !Array.isArray(next.groups[gIdx].leaves[lIdx].value)) {
                                   next.groups[gIdx].leaves[lIdx].value =
-                                    fMeta.type === "Int" || lf.transform === "len" ? [1] : ["10086"];
+                                    fMeta.type === "Int" || lf.transform === "len" ? [1] : ["example"];
                                 }
                                 syncFromDNF(next);
                               }}
-                              className="w-36 text-xs"
+                              className="w-40 text-xs"
                             >
-                              <option value="eq">equals (eq)</option>
-                              <option value="ne">not eq (ne)</option>
-                              <option value="contains">contains</option>
-                              <option value="starts_with">starts_with</option>
-                              <option value="ends_with">ends_with</option>
-                              <option value="matches">matches</option>
-                              <option value="in">in {"{...}"}</option>
+                              <option value="eq">Equals (eq)</option>
+                              <option value="ne">Not Equals (ne)</option>
+                              <option value="contains">Contains</option>
+                              <option value="starts_with">Starts With</option>
+                              <option value="ends_with">Ends With</option>
+                              <option value="matches">Matches Regex</option>
+                              <option value="in">In Set {"{...}"}</option>
                               <option value="gt">&gt; (gt)</option>
                               <option value="ge">&gt;= (ge)</option>
                               <option value="lt">&lt; (lt)</option>
@@ -747,7 +760,7 @@ export function RulesPage({
                                 }
                                 syncFromDNF(next);
                               }}
-                              placeholder={isIn ? "val1, val2" : "value"}
+                              placeholder={isIn ? "value1, value2" : "Value"}
                               className="min-w-[140px] flex-1 text-xs"
                             />
                           )}
@@ -807,7 +820,7 @@ export function RulesPage({
                 onChange={(e) => setExpression(e.target.value)}
                 rows={3}
                 className="font-mono text-xs"
-                placeholder='(sms.slot eq 1 and sms.body matches r#"流量.*?(用尽|暂停)"#)'
+                placeholder='(sms.slot eq 1 and sms.body matches r#"data.*?(limit|exhausted)"#)'
               />
             )}
 
@@ -866,7 +879,7 @@ export function RulesPage({
               <div key={idx} className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950/60">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Badge variant="outline">Action #{idx + 1}: {act.type}</Badge>
+                    <Badge variant="outline">Action #{idx + 1}: {formatActionType(act.type)}</Badge>
                     {act.type === "send_sms" && emptyMSISDN && (
                       <Badge variant="warning" className="gap-1">
                         <AlertTriangle className="h-3 w-3" />
@@ -959,7 +972,7 @@ export function RulesPage({
                           next[idx] = { ...act, recipient: e.target.value };
                           setActions(next);
                         }}
-                        placeholder="+85212345678 or {{sms.sender}}"
+                        placeholder="+15550123456 or {{sms.sender}}"
                       />
                       <Select
                         value={act.slot_mode || "same_as_incoming"}
@@ -1013,7 +1026,7 @@ export function RulesPage({
                           setActions(next);
                         }}
                       />
-                      Pin slot_priority
+                      Pin slot priority
                     </label>
                   </div>
                 )}
@@ -1125,7 +1138,7 @@ export function RulesPage({
                   disabled={drySmsLoadingMore}
                   onClick={() => loadDryRunMessages(drySmsSearch, drySmsOffset + 200, true)}
                 >
-                  {drySmsLoadingMore ? "Loading..." : "Load older SMS"}
+                  {drySmsLoadingMore ? "Loading..." : "Load Older SMS"}
                 </Button>
               </div>
             )}
@@ -1140,7 +1153,12 @@ export function RulesPage({
                   <option value="2">Slot 2</option>
                 </Select>
               </div>
-              <Textarea rows={3} value={dryBody} onChange={(e) => setDryBody(e.target.value)} />
+              <Textarea
+                rows={3}
+                value={dryBody}
+                onChange={(e) => setDryBody(e.target.value)}
+                placeholder="Sample SMS message body..."
+              />
             </div>
           )}
 
@@ -1158,7 +1176,7 @@ export function RulesPage({
                 <>
                   <div className="flex items-center gap-2">
                     <Badge variant={dryResult.matched ? "success" : "secondary"}>
-                      {dryResult.matched ? "MATCHED" : "NOT MATCHED"}
+                      {dryResult.matched ? "Matched" : "Not Matched"}
                     </Badge>
                     {dryResult.captures.length > 0 && (
                       <span className="font-mono text-slate-700 dark:text-slate-300">Captures: {JSON.stringify(dryResult.captures)}</span>
@@ -1169,7 +1187,7 @@ export function RulesPage({
                       <div key={i} className="flex items-center justify-between font-mono text-[11px]">
                         <span>{tr.expression}</span>
                         <span className={tr.result ? "text-emerald-600 dark:text-emerald-400" : "text-slate-500"}>
-                          {tr.result ? "true" : "false"}
+                          {tr.result ? "True" : "False"}
                         </span>
                       </div>
                     ))}
@@ -1178,18 +1196,19 @@ export function RulesPage({
                     {dryResult.action_previews.map((ap, i) => (
                       <div key={i} className="rounded border border-slate-200 bg-white p-2 dark:border-slate-800 dark:bg-transparent">
                         <div className="font-semibold">
-                          #{ap.action_index + 1} {ap.action_type} — <span className="text-blue-700 dark:text-blue-300">{ap.status}</span>
+                          #{ap.action_index + 1} {formatActionType(ap.action_type)} —{" "}
+                          <span className="text-blue-700 dark:text-blue-300">{formatDryRunStatus(ap.status)}</span>
                         </div>
-                        {ap.detail && <div className="text-slate-500 dark:text-slate-400">{ap.detail}</div>}
+                        {ap.detail && <div className="text-slate-500 dark:text-slate-400">{capitalizeSentence(ap.detail)}</div>}
                         {ap.body_preview && <div className="mt-1 font-mono text-slate-700 dark:text-slate-300">{ap.body_preview}</div>}
                         {ap.webhooks?.map((w, wi) => (
                           <div key={wi} className="mt-1 space-y-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
                             <div>
-                              {w.method} {w.url_preview} • payload: {w.body_preview}
+                              {w.method} {w.url_preview === "unavailable" ? "Unavailable" : w.url_preview} • Payload: {w.body_preview}
                             </div>
                             {w.header_names && w.header_names.length > 0 && (
                               <div className="text-slate-500 dark:text-slate-400">
-                                non-secret headers: {w.header_names.join(", ")}
+                                Non-Secret Headers: {w.header_names.join(", ")}
                               </div>
                             )}
                           </div>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Copy, KeyRound, Play, Plus, RefreshCw, ShieldAlert, Trash2, Webhook } from "lucide-react";
 import { ApiError, apiFetch } from "@/lib/api";
+import { formatAuthType, formatCredentialType } from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -356,8 +357,8 @@ export function CredentialsPage() {
                       )}
                       <CardTitle className="text-base">{c.name}</CardTitle>
                     </div>
-                    <Badge variant="outline" className="uppercase">
-                      {c.type}
+                    <Badge variant="outline">
+                      {formatCredentialType(c.type)}
                     </Badge>
                   </div>
                   <CardDescription className="font-mono text-xs">
@@ -386,7 +387,7 @@ export function CredentialsPage() {
                       <>
                         {c.secret_meta.has_url && <Badge variant="success">Encrypted URL</Badge>}
                         {c.secret_meta.auth_type && c.secret_meta.auth_type !== "none" && (
-                          <Badge variant="default">Auth: {c.secret_meta.auth_type}</Badge>
+                          <Badge variant="default">Auth: {formatAuthType(c.secret_meta.auth_type)}</Badge>
                         )}
                         {c.secret_meta.has_token && <Badge variant="secondary">Token</Badge>}
                         {(c.secret_meta.secret_header_keys || []).length > 0 && (
@@ -427,7 +428,7 @@ export function CredentialsPage() {
                     >
                       {tr.testing
                         ? "Testing connectivity..."
-                        : `${tr.ok ? "OK" : "Failed"} (${tr.rtt_ms} ms): ${tr.message || ""}`}
+                        : `${tr.ok ? "Success" : "Failed"} (${tr.rtt_ms} ms)${tr.message ? `: ${tr.message}` : ""}`}
                     </div>
                   )}
 
@@ -469,10 +470,10 @@ export function CredentialsPage() {
         onOpenChange={setModalOpen}
         title={
           modalMode === "duplicate"
-            ? `Duplicate ${credType.toUpperCase()} Credential`
+            ? `Duplicate ${formatCredentialType(credType)} Credential`
             : modalMode === "edit"
-              ? `Edit ${credType.toUpperCase()} Credential`
-              : `New ${credType.toUpperCase()} Credential`
+              ? `Edit ${formatCredentialType(credType)} Credential`
+              : `New ${formatCredentialType(credType)} Credential`
         }
         description={
           modalMode === "duplicate"
@@ -491,7 +492,7 @@ export function CredentialsPage() {
               <div className="grid grid-cols-3 gap-3">
                 <div className="col-span-2">
                   <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Host</label>
-                  <Input value={host} onChange={(e) => setHost(e.target.value)} required placeholder="192.168.42.1" />
+                  <Input value={host} onChange={(e) => setHost(e.target.value)} required placeholder="192.168.8.1" />
                 </div>
                 <div>
                   <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Port</label>
@@ -563,7 +564,7 @@ export function CredentialsPage() {
                 state={whURL}
                 onChange={setWhURL}
                 multiline={false}
-                placeholder="https://api.telegram.org/bot.../sendMessage"
+                placeholder="https://hooks.example.com/notify"
               />
 
               {whAuthType !== "basic" && (
@@ -630,13 +631,13 @@ export function CredentialsPage() {
                                     next[idx] = { ...sh, mode: m };
                                     setWhSecretHeaders(next);
                                   }}
-                                  className={`rounded px-2 py-0.5 capitalize transition-colors ${
+                                  className={`rounded px-2 py-0.5 transition-colors ${
                                     sh.mode === m
                                       ? "bg-blue-600 text-white"
                                       : "bg-slate-100 text-slate-600 hover:text-slate-900 dark:bg-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                                   }`}
                                 >
-                                  {m === "inherit" ? "Keep" : m}
+                                  {m === "inherit" ? "Keep" : m === "replace" ? "Replace" : "Clear"}
                                 </button>
                               ))}
                             </div>
@@ -730,7 +731,7 @@ function SecretFieldEditor({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <label className="text-xs font-medium text-slate-700 dark:text-slate-300">{label}</label>
         {!state.present ? (
-          <span className="text-[11px] text-slate-500">Not set</span>
+          <span className="text-[11px] text-slate-500">Not Set</span>
         ) : (
           <div className="flex items-center gap-1 text-[11px]">
             {(["inherit", "replace", "clear"] as SecretMode[]).map((m) => (
@@ -738,13 +739,13 @@ function SecretFieldEditor({
                 key={m}
                 type="button"
                 onClick={() => onChange({ ...state, mode: m })}
-                className={`rounded px-2 py-0.5 capitalize transition-colors ${
+                className={`rounded px-2 py-0.5 transition-colors ${
                   state.mode === m
                     ? "bg-blue-600 text-white"
                     : "bg-slate-200/80 text-slate-600 hover:text-slate-900 dark:bg-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                 }`}
               >
-                {m === "inherit" ? "Keep Existing" : m}
+                {m === "inherit" ? "Keep Existing" : m === "replace" ? "Replace" : "Clear"}
               </button>
             ))}
           </div>

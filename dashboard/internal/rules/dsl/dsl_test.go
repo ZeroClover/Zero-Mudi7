@@ -4,13 +4,13 @@ import "testing"
 
 func TestDSLPrecedenceFieldsRegexAndDNFRoundTrip(t *testing.T) {
 	// 1. Compound expression with raw regex and cellular state
-	expr := `(sms.slot eq 1 and cellular.active_slot eq 1) and sms.body matches r#"流量.*?(用尽|暂停)"#`
+	expr := `(sms.slot eq 1 and cellular.active_slot eq 1) and sms.body matches r#"告警.*?(触发|恢复)"#`
 	ast, diag := Parse(expr)
 	if diag != nil {
 		t.Fatalf("unexpected parse diagnostic: %v", diag)
 	}
 	res := Eval(ast, EvalContext{
-		SMSBody:                 "您的流量已用尽，暂停上网服务",
+		SMSBody:                 "测试告警已触发，请检查",
 		SMSSlot:                 1,
 		CellularActiveSlot:      1,
 		CellularFailoverEnabled: true,
@@ -19,8 +19,8 @@ func TestDSLPrecedenceFieldsRegexAndDNFRoundTrip(t *testing.T) {
 	if !res.Matched {
 		t.Fatal("expected expression to match")
 	}
-	if len(res.Captures) < 2 || res.Captures[1] != "用尽" {
-		t.Fatalf("expected lazy capture group 1 = '用尽', got %v", res.Captures)
+	if len(res.Captures) < 2 || res.Captures[1] != "触发" {
+		t.Fatalf("expected lazy capture group 1 = '触发', got %v", res.Captures)
 	}
 
 	// Negated matches must NOT bind regex captures
@@ -42,10 +42,10 @@ func TestDSLPrecedenceFieldsRegexAndDNFRoundTrip(t *testing.T) {
 	}
 	allRes := Eval(allAST, EvalContext{
 		SMSBody:                 "Hello World",
-		SMSSender:               "+85212345678",
+		SMSSender:               "+15550100123",
 		SMSSenderTOA:            "91 international",
 		SMSSlot:                 1,
-		SMSSimName:              "CMHK",
+		SMSSimName:              "SIM1",
 		CellularActiveSlot:      1,
 		CellularFailoverEnabled: true,
 		CellularRAT:             "NR5G-SA",
@@ -55,7 +55,7 @@ func TestDSLPrecedenceFieldsRegexAndDNFRoundTrip(t *testing.T) {
 	}
 
 	// 3. Round-trip DNF including function-form starts_with and lower()
-	dnfExpr := `(sms.slot eq 1 and lower(sms.body) contains "otp" and starts_with(sms.sender, "+852")) or (sms.sender in {"10086" "CMHK"} and not cellular.failover_enabled)`
+	dnfExpr := `(sms.slot eq 1 and lower(sms.body) contains "otp" and starts_with(sms.sender, "+1555")) or (sms.sender in {"55501" "CarrierA"} and not cellular.failover_enabled)`
 	dnfAST, diag := Parse(dnfExpr)
 	if diag != nil {
 		t.Fatal(diag)
@@ -99,7 +99,7 @@ func TestDSLPrecedenceFieldsRegexAndDNFRoundTrip(t *testing.T) {
 	}
 
 	// 6. Ideographic space (U+3000) & non-ASCII UTF-8 round-trip through DNF without \u3000 corruption
-	uniExpr := `sms.body contains "流量　提醒"`
+	uniExpr := `sms.body contains "测试　消息"`
 	uniAST, diag := Parse(uniExpr)
 	if diag != nil {
 		t.Fatalf("unicode parse failed: %+v", diag)

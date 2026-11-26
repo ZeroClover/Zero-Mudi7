@@ -140,7 +140,7 @@ func TestCredentialVaultCreateDuplicateAndRedaction(t *testing.T) {
 	if _, err := svc.Create(SaveRequest{
 		Name:      "invalid-ssh",
 		Type:      TypeSSH,
-		SSHConfig: &SSHConfig{Host: "192.168.42.1"},
+		SSHConfig: &SSHConfig{Host: "192.0.2.1"},
 	}); err == nil {
 		t.Fatal("expected validation error when neither password nor private_key is given")
 	}
@@ -149,7 +149,7 @@ func TestCredentialVaultCreateDuplicateAndRedaction(t *testing.T) {
 	sshCreated, err := svc.Create(SaveRequest{
 		Name:       "Mudi 7 - LAN",
 		Type:       TypeSSH,
-		SSHConfig:  &SSHConfig{Host: "192.168.42.1", KnownHostKey: ""},
+		SSHConfig:  &SSHConfig{Host: "192.0.2.1", KnownHostKey: ""},
 		SSHSecrets: &SSHSecretsInput{PrivateKey: &SecretInput{Mode: ModeReplace, Value: keyPEM}},
 	})
 	if err != nil {
@@ -193,21 +193,21 @@ func TestCredentialVaultCreateDuplicateAndRedaction(t *testing.T) {
 
 	// Webhook with opaque token-bearing URL and placeholder URL
 	wh1, err := svc.Create(SaveRequest{
-		Name: "Telegram Op",
+		Name: "Notify Hook",
 		Type: TypeWebhook,
 		WebhookSecrets: &WebhookSecretsInput{
-			URL: &SecretInput{Mode: ModeReplace, Value: "https://api.telegram.org/botSYNTHETIC_TOKEN/sendMessage"},
+			URL: &SecretInput{Mode: ModeReplace, Value: "https://hooks.example.com/v1/SYNTHETIC_TOKEN/notify"},
 		},
 	})
 	if err != nil {
 		t.Fatalf("create webhook 1: %v", err)
 	}
-	if wh1.SecretMeta.URLPreview != "https://api.telegram.org/•••" {
+	if wh1.SecretMeta.URLPreview != "https://hooks.example.com/•••" {
 		t.Fatalf("unexpected url_preview: %q", wh1.SecretMeta.URLPreview)
 	}
 
 	whDup, err := svc.Create(SaveRequest{
-		Name:               "Telegram Copy",
+		Name:               "Notify Hook Copy",
 		SourceCredentialID: wh1.ID,
 		WebhookSecrets: &WebhookSecretsInput{
 			URL: &SecretInput{Mode: ModeInherit},
@@ -218,7 +218,7 @@ func TestCredentialVaultCreateDuplicateAndRedaction(t *testing.T) {
 	}
 	// API response must never expose plaintext URL or token
 	rawJSON, _ := json.Marshal([]*CredentialView{wh1, whDup})
-	if strings.Contains(string(rawJSON), "SYNTHETIC_TOKEN") || strings.Contains(string(rawJSON), "sendMessage") {
+	if strings.Contains(string(rawJSON), "SYNTHETIC_TOKEN") || strings.Contains(string(rawJSON), "/notify") {
 		t.Fatalf("API response leaked webhook URL secret: %s", string(rawJSON))
 	}
 
@@ -238,7 +238,7 @@ func TestCredentialVaultCreateDuplicateAndRedaction(t *testing.T) {
 	// Verify update notification fires and 409 Conflict blocks delete when referenced
 	var updatedID string
 	svc.OnUpdate(func(id string) { updatedID = id })
-	if _, err := svc.Update(wh1.ID, SaveRequest{Name: "Telegram Op Renamed"}); err != nil {
+	if _, err := svc.Update(wh1.ID, SaveRequest{Name: "Notify Hook Renamed"}); err != nil {
 		t.Fatal(err)
 	}
 	if updatedID != wh1.ID {

@@ -232,7 +232,7 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 	defer whSrv.Close()
 
 	whCred, err := credSvc.Create(credentials.SaveRequest{
-		Name: "Bark+TG",
+		Name: "Webhook Channel",
 		Type: credentials.TypeWebhook,
 		WebhookConfig: &credentials.WebhookConfig{
 			Method:       http.MethodPost,
@@ -241,7 +241,7 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 		},
 		WebhookSecrets: &credentials.WebhookSecretsInput{
 			URL:           &credentials.SecretInput{Mode: credentials.ModeReplace, Value: whSrv.URL + "/{{secret.token}}/{{sms.sender}}?body={{sms.body}}"},
-			Token:         &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "SECRET_BARK_KEY"},
+			Token:         &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "SECRET_WEBHOOK_KEY"},
 			SecretHeaders: map[string]*credentials.SecretInput{"X-Secret-Auth": {Mode: credentials.ModeReplace, Value: "TOP_SECRET"}},
 		},
 	})
@@ -251,14 +251,14 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 
 	// 1. Dry-Run must return url_preview + header names ONLY and trigger ZERO HTTP hits
 	dry := engine.DryRun(context.Background(), DryRunRequest{
-		Expression: `sms.sender == "#CMHK Alert" and sms.body contains "line"`,
+		Expression: `sms.sender == "#Carrier Alert" and sms.body contains "line"`,
 		Actions: []ActionConfig{
 			{Type: "webhook", WebhookIDs: []string{whCred.ID}},
 			{Type: "send_sms", Recipient: "{{sms.sender}}", SlotMode: "slot_1", Template: "reply"},
 			{Type: "switch_sim", SwitchTarget: "slot_2"},
 		},
 		Sample: &DryRunSample{
-			Sender: "#CMHK Alert",
+			Sender: "#Carrier Alert",
 			Slot:   1,
 			Body:   "line 1 \"quoted\" \\ end",
 		},
@@ -270,7 +270,7 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 		t.Fatalf("dry-run must trigger zero webhook hits, got %d", hits.Load())
 	}
 	dryJSON, _ := json.Marshal(dry)
-	if strings.Contains(string(dryJSON), "SECRET_BARK_KEY") || strings.Contains(string(dryJSON), "TOP_SECRET") {
+	if strings.Contains(string(dryJSON), "SECRET_WEBHOOK_KEY") || strings.Contains(string(dryJSON), "TOP_SECRET") {
 		t.Fatalf("dry-run leaked webhook secret: %s", string(dryJSON))
 	}
 	if dry.ActionPreviews[0].Webhooks[0].URLPreview != strings.Replace(whSrv.URL, "http://", "http://", 1)+"/•••" {
@@ -284,10 +284,10 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 	}
 
 	// 2. Wire mock router so live EvaluateInbound has a valid cellular snapshot,
-	// then test webhook URL path (%23CMHK%20Alert) + query escaping + JSON escaping
+	// then test webhook URL path (%23Carrier%20Alert) + query escaping + JSON escaping
 	mh, mp := startMockUbusSSHServer(t, func(cmd string) (string, uint32) {
 		if strings.Contains(cmd, "===MODEM_STATUS===") {
-			return "===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":true,\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"iccid1\",\"status\":7,\"type\":0,\"technology\":5}]}\n===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+85291112222\"}]}\n===CM_1===\n{\"cms\":[{\"slot\":1,\"status\":7}]}\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1,\"slot_priority\":[1,2]}}\n", 0
+			return "===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":true,\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"iccid1\",\"status\":7,\"type\":0,\"technology\":5}]}\n===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+15550101111\"}]}\n===CM_1===\n{\"cms\":[{\"slot\":1,\"status\":7}]}\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1,\"slot_priority\":[1,2]}}\n", 0
 		}
 		return "{}", 0
 	})
@@ -308,7 +308,7 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 		Name:                   "Webhook + Container Shell",
 		Enabled:                true,
 		Priority:               1,
-		Expression:             `sms.sender == "#CMHK Alert"`,
+		Expression:             `sms.sender == "#Carrier Alert"`,
 		RateLimitCount:         2,
 		RateLimitWindowSeconds: 300,
 		Actions: []ActionConfig{
@@ -324,7 +324,7 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 	engine.EvaluateInbound(context.Background(), sms.Message{
 		ID:        "sms-100",
 		Slot:      1,
-		Sender:    "#CMHK Alert",
+		Sender:    "#Carrier Alert",
 		SenderTOA: "d0 alphanumeric",
 		Body:      secretSMSBody,
 	})
@@ -336,14 +336,14 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 	gotURI := receivedRequestURI
 	gotBody := receivedBody
 	mu.Unlock()
-	if !strings.Contains(gotURI, "/SECRET_BARK_KEY/%23CMHK%20Alert?") {
-		t.Fatalf("expected path-escaped #CMHK Alert -> %%23CMHK%%20Alert, got %q", gotURI)
+	if !strings.Contains(gotURI, "/SECRET_WEBHOOK_KEY/%23Carrier%20Alert?") {
+		t.Fatalf("expected path-escaped #Carrier Alert -> %%23Carrier%%20Alert, got %q", gotURI)
 	}
 	var parsedBody map[string]string
 	if err := json.Unmarshal([]byte(gotBody), &parsedBody); err != nil {
 		t.Fatalf("webhook rendered invalid JSON: %v (%s)", err, gotBody)
 	}
-	if parsedBody["sender"] != "#CMHK Alert" || parsedBody["msg"] != secretSMSBody {
+	if parsedBody["sender"] != "#Carrier Alert" || parsedBody["msg"] != secretSMSBody {
 		t.Fatalf("unexpected webhook JSON fields: %+v", parsedBody)
 	}
 
@@ -353,7 +353,7 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 		t.Fatalf("expected audit logs, got %+v err=%v", logs, err)
 	}
 	auditJSON, _ := json.Marshal(logs)
-	if strings.Contains(string(auditJSON), "SECRET_SMS_MARKER") || strings.Contains(string(auditJSON), "#CMHK Alert") {
+	if strings.Contains(string(auditJSON), "SECRET_SMS_MARKER") || strings.Contains(string(auditJSON), "#Carrier Alert") {
 		t.Fatalf("audit log leaked SMS text/sender: %s", string(auditJSON))
 	}
 	if logs[0].StdoutBytes == 0 && logs[1].StdoutBytes == 0 {
@@ -361,8 +361,8 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 	}
 
 	// 3. Rate limiting on 3rd hit (limit=2)
-	engine.EvaluateInbound(context.Background(), sms.Message{ID: "sms-101", Slot: 1, Sender: "#CMHK Alert", Body: "2nd"})
-	engine.EvaluateInbound(context.Background(), sms.Message{ID: "sms-102", Slot: 1, Sender: "#CMHK Alert", Body: "3rd"})
+	engine.EvaluateInbound(context.Background(), sms.Message{ID: "sms-101", Slot: 1, Sender: "#Carrier Alert", Body: "2nd"})
+	engine.EvaluateInbound(context.Background(), sms.Message{ID: "sms-102", Slot: 1, Sender: "#Carrier Alert", Body: "3rd"})
 	logsAfter, _ := ruleStore.ListAuditLogs(20)
 	var foundRateLimited bool
 	for _, l := range logsAfter {
@@ -378,11 +378,11 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 	selfSnap := cellular.Snapshot{
 		CurrentSimSlot: 1,
 		Slots: []cellular.SIMSlotSnapshot{
-			{Slot: 1, ICCID: "iccid1", SIMStatus: 7, MSISDN: "+85291112222"},
+			{Slot: 1, ICCID: "iccid1", SIMStatus: 7, MSISDN: "+15550101111"},
 			{Slot: 2, ICCID: "iccid2", SIMStatus: 7, MSISDN: ""},
 		},
 	}
-	if !isSelfMSISDN("85291112222", selfSnap) || !isSelfMSISDN("+85291112222", selfSnap) {
+	if !isSelfMSISDN("15550101111", selfSnap) || !isSelfMSISDN("+15550101111", selfSnap) {
 		t.Fatal("expected self MSISDN match regardless of leading +")
 	}
 	if !isSlotRegistered(selfSnap, 2) {
@@ -406,7 +406,7 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 	engine.EvaluateInbound(context.Background(), sms.Message{
 		ID:     "sms-guard-1",
 		Slot:   1,
-		Sender: "#CMHK Alert",
+		Sender: "#Carrier Alert",
 		Body:   "guardcheck",
 	})
 	// Direct executeAction check with populated selfSnap for blocked_self_msisdn
@@ -417,7 +417,7 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 		&selfSnap,
 		*guardRule,
 		0,
-		ActionConfig{Type: "send_sms", Recipient: "+85291112222", SlotMode: "slot_1", Template: "loop"},
+		ActionConfig{Type: "send_sms", Recipient: "+15550101111", SlotMode: "slot_1", Template: "loop"},
 		&selfEV,
 	)
 	if selfEntry.ErrorCode != "blocked_self_msisdn" {
@@ -454,7 +454,7 @@ func TestAdversarialShellRunnerPOSIXAndContainerIsolation(t *testing.T) {
 		SMSID:              "sms-adv-1",
 		SMSSlot:            1,
 		SMSSimName:         "SIM 1",
-		SMSSender:          "#CMHK Alert",
+		SMSSender:          "#Carrier Alert",
 		SMSSenderTOA:       "d0 alphanumeric",
 		SMSBody:            "$(id) `uname` \\ ' \" \nLine2 $HOME",
 		SMSTimestamp:       "2026-11-25 18:00:00",
@@ -485,14 +485,14 @@ func TestAdversarialShellRunnerPOSIXAndContainerIsolation(t *testing.T) {
 
 			// Adversarial payload check: verify literal SMS_SENDER and SMS_BODY without command substitution
 			script := `
-[ "$SMS_SENDER" = "#CMHK Alert" ] || exit 11
+[ "$SMS_SENDER" = "#Carrier Alert" ] || exit 11
 EXPECTED_BODY='$(id) ` + "`uname`" + ` \ '\'' " 
 Line2 $HOME'
 [ "$SMS_BODY" = "$EXPECTED_BODY" ] || exit 12
 printf 'OK:%s' "$SMS_MATCH_1"
 `
 			if sh == "fish" {
-				script = `test "$SMS_SENDER" = "#CMHK Alert"; or exit 11
+				script = `test "$SMS_SENDER" = "#Carrier Alert"; or exit 11
 string match -q '*$(id)*' -- "$SMS_BODY"; or exit 12
 printf 'OK:%s' "$SMS_MATCH_1"`
 			}
@@ -514,7 +514,7 @@ printf 'OK:%s' "$SMS_MATCH_1"`
 	cmds := append([]string(nil), observedCmds...)
 	mu.Unlock()
 	for _, c := range cmds {
-		if strings.Contains(c, "-c") || strings.Contains(c, "CMHK") || strings.Contains(c, "uname") {
+		if strings.Contains(c, "-c") || strings.Contains(c, "Carrier") || strings.Contains(c, "uname") {
 			t.Fatalf("SSH exec command line leaked arguments or -c: %q", c)
 		}
 	}
@@ -523,15 +523,15 @@ printf 'OK:%s' "$SMS_MATCH_1"`
 	resIso := runner.Run(context.Background(), TargetContainer, "sh", "", `
 [ -z "${APP_SECRET_KEY:-}" ] || exit 21
 [ -z "${DASHBOARD_PASSWORD:-}" ] || exit 22
-[ "$SMS_SENDER" = "#CMHK Alert" ] || exit 23
+[ "$SMS_SENDER" = "#Carrier Alert" ] || exit 23
 `, 5, ev)
 	if resIso.Status != "success" || resIso.ExitCode != 0 {
 		t.Fatalf("container env isolation failed: %+v", resIso)
 	}
 
 	// Verify Fish stdin payload formatting works cleanly
-	interp, fishStdin, err := BuildStdinPayload("fish", ev, "# comment only\ntest \"$SMS_SENDER\" = \"#CMHK Alert\"; or exit 31\necho $SMS_BODY")
-	if err != nil || interp != "fish" || !strings.Contains(fishStdin, `set -gx SMS_SENDER '#CMHK Alert'`) || !strings.Contains(fishStdin, "end </dev/null") {
+	interp, fishStdin, err := BuildStdinPayload("fish", ev, "# comment only\ntest \"$SMS_SENDER\" = \"#Carrier Alert\"; or exit 31\necho $SMS_BODY")
+	if err != nil || interp != "fish" || !strings.Contains(fishStdin, `set -gx SMS_SENDER '#Carrier Alert'`) || !strings.Contains(fishStdin, "end </dev/null") {
 		t.Fatalf("unexpected fish stdin payload: interp=%q err=%v\n%s", interp, err, fishStdin)
 	}
 }
@@ -622,7 +622,7 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 		Name:       "BadEnum",
 		Enabled:    true,
 		Expression: `sms.slot eq 1`,
-		Actions:    []ActionConfig{{Type: "send_sms", Recipient: "+85212345678", SlotMode: "invalid_mode", Template: "hi"}},
+		Actions:    []ActionConfig{{Type: "send_sms", Recipient: "+15550100123", SlotMode: "invalid_mode", Template: "hi"}},
 	}); err == nil {
 		t.Fatal("expected unsupported slot_mode validation error")
 	}
@@ -630,7 +630,7 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 	// Wire mock router so r1 executes webhook fan-out with full redacted debug logs
 	mh, mp := startMockUbusSSHServer(t, func(cmd string) (string, uint32) {
 		if strings.Contains(cmd, "===MODEM_STATUS===") {
-			return "===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":true,\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"iccid1\",\"status\":7,\"type\":0,\"technology\":5}]}\n===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+85291112222\"}]}\n===CM_1===\n{\"cms\":[{\"slot\":1,\"status\":7}]}\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1,\"slot_priority\":[1,2]}}\n", 0
+			return "===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":true,\"current_sim_slot\":1}]}\n===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"iccid1\",\"status\":7,\"type\":0,\"technology\":5}]}\n===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+15550101111\"}]}\n===CM_1===\n{\"cms\":[{\"slot\":1,\"status\":7}]}\n===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1,\"slot_priority\":[1,2]}}\n", 0
 		}
 		return "{}", 0
 	})
@@ -648,7 +648,7 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 	dr := engine.DryRun(context.Background(), DryRunRequest{
 		Expression: `sms.slot eq 1`,
 		Actions:    []ActionConfig{{Type: "webhook", WebhookIDs: []string{whFail.ID}}},
-		Sample:     &DryRunSample{Sender: "+85212345678", Slot: 1, Body: "OTP 999999"},
+		Sample:     &DryRunSample{Sender: "+15550100123", Slot: 1, Body: "OTP 999999"},
 	})
 	if !dr.Valid || len(dr.ActionPreviews) != 1 || len(dr.ActionPreviews[0].Webhooks) != 1 {
 		t.Fatalf("unexpected dry-run result: %+v", dr)
@@ -667,7 +667,7 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 		ID:            "sms-log-1",
 		Direction:     "inbound",
 		Slot:          1,
-		Sender:        "+85212345678",
+		Sender:        "+15550100123",
 		Body:          "Secret OTP 654321",
 		SpoolDir:      "incoming",
 		SpoolBasename: "GSM1.99",
@@ -689,7 +689,7 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 	if !strings.Contains(logText, "sms-log-1") || !strings.Contains(logText, "automation action executed") {
 		t.Fatalf("expected structured rule execution logs with event IDs and status, got:\n%s", logText)
 	}
-	if strings.Contains(logText, "85212345678") || strings.Contains(logText, "654321") || strings.Contains(logText, "s3cr3t") {
+	if strings.Contains(logText, "15550100123") || strings.Contains(logText, "654321") || strings.Contains(logText, "s3cr3t") {
 		t.Fatalf("logs leaked PII or secret:\n%s", logText)
 	}
 
@@ -714,7 +714,7 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 		ID:            "sms-cell-2",
 		Direction:     "inbound",
 		Slot:          1,
-		Sender:        "+85212345678",
+		Sender:        "+15550100123",
 		Body:          "test",
 		SpoolDir:      "incoming",
 		SpoolBasename: "GSM1.100",
@@ -760,7 +760,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 	runner := NewShellRunner(conn, credSvc)
 	engine := NewEngine(ruleStore, smsStore, credSvc, cellCol, smsSender, runner, broker, red, logger)
 
-	const mockInboundSpool = "From: +85255556666\nFrom_TOA: 91 international\nSent: 26-11-25 17:59:58\nReceived: 26-11-25 17:59:58\nSlot: 1\nAlphabet: UTF-8\n\nPRIVATE_OTP_987654"
+	const mockInboundSpool = "From: +15550105555\nFrom_TOA: 91 international\nSent: 26-11-25 17:59:58\nReceived: 26-11-25 17:59:58\nSlot: 1\nAlphabet: UTF-8\n\nPRIVATE_OTP_987654"
 	var mu sync.Mutex
 	var failBatchAfterSwitch atomic.Bool
 	var sentSMSCount atomic.Int32
@@ -775,8 +775,8 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 				return "ubus error", 1
 			}
 			return "===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":true,\"current_sim_slot\":" + strconv.Itoa(cur) + "}]}\n" +
-				"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89852000000000000001\",\"status\":7,\"type\":0,\"technology\":5},{\"slot\":2,\"iccid\":\"89852000000000000002\",\"status\":7,\"type\":0,\"technology\":5}]}\n" +
-				"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"imsi\":\"454120000000001\",\"phone_number\":\"+85291112222\"},{\"slot\":2,\"imsi\":\"454120000000002\",\"phone_number\":\"+85293334444\"}]}\n" +
+				"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7,\"type\":0,\"technology\":5},{\"slot\":2,\"iccid\":\"89010000000000000002\",\"status\":7,\"type\":0,\"technology\":5}]}\n" +
+				"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"imsi\":\"001010000000001\",\"phone_number\":\"+15550101111\"},{\"slot\":2,\"imsi\":\"001010000000002\",\"phone_number\":\"+15550102222\"}]}\n" +
 				"===CM_1===\n{\"cms\":[{\"slot\":1,\"status\":7}]}\n" +
 				"===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":" + strconv.Itoa(cur) + ",\"slot_priority\":[1,2]}}\n", 0
 		case strings.Contains(cmd, "MANUAL_SWITCH"):
@@ -822,7 +822,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 		&cellular.Snapshot{},
 		Rule{ID: "r-self", Name: "Self"},
 		0,
-		ActionConfig{Type: "send_sms", Recipient: "+85291112222", SlotMode: "slot_1", Template: "hi"},
+		ActionConfig{Type: "send_sms", Recipient: "+15550101111", SlotMode: "slot_1", Template: "hi"},
 		&evSelf,
 	)
 	if selfEntry.ErrorCode != "blocked_self_msisdn" {
@@ -838,7 +838,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 		Expression: `sms.body contains "OTP"`,
 		Actions: []ActionConfig{
 			{Type: "switch_sim", SwitchTarget: "slot_2"},
-			{Type: "send_sms", Recipient: "+85255559999", SlotMode: "active_data_slot", Template: "switched"},
+			{Type: "send_sms", Recipient: "+15550109999", SlotMode: "active_data_slot", Template: "switched"},
 		},
 	})
 	if err != nil {
@@ -847,7 +847,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 	engine.EvaluateInbound(context.Background(), sms.Message{
 		ID:     "sms-switch-failpost",
 		Slot:   1,
-		Sender: "+85255556666",
+		Sender: "+15550105555",
 		Body:   "PRIVATE_OTP_987654",
 	})
 	if sentSMSCount.Load() != 0 {
@@ -918,7 +918,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 			t.Fatalf("expected debug log coverage containing %q, got:\n%s", mustContain, allLogs)
 		}
 	}
-	for _, secret := range []string{"MY_SUPER_SECRET_PW", "PRIVATE_OTP_987654", "85255556666", "85291112222", "85293334444", "89852000000000000001", "454120000000001"} {
+	for _, secret := range []string{"MY_SUPER_SECRET_PW", "PRIVATE_OTP_987654", "15550105555", "15550101111", "15550102222", "89010000000000000001", "001010000000001"} {
 		if strings.Contains(allLogs, secret) {
 			t.Fatalf("multi-component debug logs leaked secret/PII %q:\n%s", secret, allLogs)
 		}
@@ -939,8 +939,8 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 		Available:      true,
 		CurrentSimSlot: 2,
 		Slots: []cellular.SIMSlotSnapshot{
-			{Slot: 1, ICCID: "89852000000000000001", SIMStatus: 7, MSISDN: "+85291112222"},
-			{Slot: 2, ICCID: "89852000000000000002", SIMStatus: 7, MSISDN: "+85293334444"},
+			{Slot: 1, ICCID: "89010000000000000001", SIMStatus: 7, MSISDN: "+15550101111"},
+			{Slot: 2, ICCID: "89010000000000000002", SIMStatus: 7, MSISDN: "+15550102222"},
 		},
 	}
 	evTimeout := EventValues{CellularActiveSlot: 2}
@@ -967,7 +967,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 		&snapPreTimeout,
 		Rule{ID: "r-to", Name: "TimeoutRule"},
 		1,
-		ActionConfig{Type: "send_sms", Recipient: "+85255559999", SlotMode: "active_data_slot", Template: "should-not-send"},
+		ActionConfig{Type: "send_sms", Recipient: "+15550109999", SlotMode: "active_data_slot", Template: "should-not-send"},
 		&evTimeout,
 	)
 	if followUpSend.ErrorCode != "cellular_snapshot_unavailable" {

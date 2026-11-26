@@ -697,7 +697,7 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 			// 2. Deploy -> modified (and bearer secret passed via stdin, never in SSH command line)
 			seenCmds = nil
 			curSecret := wh.Secret()
-			deployBody := `{"urls":["http://192.168.42.10:8080/api/webhooks/router/sms","http://100.64.0.2:8080/api/webhooks/router/sms"]}`
+			deployBody := `{"urls":["http://192.0.2.10:8080/api/webhooks/router/sms","http://100.64.0.2:8080/api/webhooks/router/sms"]}`
 			rec = doReq(http.MethodPost, "/api/router/webhook/deploy", deployBody)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("deploy failed status=%d body=%s", rec.Code, rec.Body.String())
@@ -717,7 +717,7 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 			if st.TokenInSync == nil || !*st.TokenInSync {
 				t.Fatalf("expected token_in_sync=true after deploy, got %+v", st)
 			}
-			if len(st.DeployedURLs) != 2 || st.DeployedURLs[0] != "http://192.168.42.10:8080/api/webhooks/router/sms" {
+			if len(st.DeployedURLs) != 2 || st.DeployedURLs[0] != "http://192.0.2.10:8080/api/webhooks/router/sms" {
 				t.Fatalf("unexpected deployed_urls: %+v", st.DeployedURLs)
 			}
 			if info, err := os.Stat(hookFile); err != nil || info.Mode().Perm() != 0o700 {
@@ -798,7 +798,7 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 				if s.State != HookStateIneligible {
 					t.Fatalf("[%s] expected ineligible, got %+v", label, s)
 				}
-				if dep := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["http://192.168.42.10:8080/api/webhooks/router/sms"]}`); dep.Code != http.StatusConflict {
+				if dep := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["http://192.0.2.10:8080/api/webhooks/router/sms"]}`); dep.Code != http.StatusConflict {
 					t.Fatalf("[%s] expected 409 on deploy, got %d (%s)", label, dep.Code, dep.Body.String())
 				}
 				if res := doReq(http.MethodPost, "/api/router/webhook/restore", `{}`); res.Code != http.StatusConflict {
@@ -836,7 +836,7 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 				_ = os.WriteFile(fwd, []byte(tc.content), 0o755)
 				_ = os.Remove(backup)
 				_ = os.Remove(hookFile)
-				dep := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["http://192.168.42.10:8080/api/webhooks/router/sms"]}`)
+				dep := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["http://192.0.2.10:8080/api/webhooks/router/sms"]}`)
 				if dep.Code != http.StatusOK {
 					t.Fatalf("setup deploy failed: %d", dep.Code)
 				}

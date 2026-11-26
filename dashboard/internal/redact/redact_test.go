@@ -9,27 +9,27 @@ import (
 
 func TestDebugLogRedactsSecretsPIIAndSMSBodies(t *testing.T) {
 	var buf bytes.Buffer
-	r := NewRedactor("MY_SUPER_SECRET_TOKEN", "https://api.telegram.org/botSYNTHETIC_TOKEN/sendMessage")
+	r := NewRedactor("MY_SUPER_SECRET_TOKEN", "https://hooks.example.com/v1/SYNTHETIC_TOKEN/notify")
 	logger := NewLogger(&buf, "debug", r)
 
 	logger.Debug("processing sms event",
-		slog.String("iccid", "89852000123456789012"),
-		slog.String("imsi", "454120001234567"),
+		slog.String("iccid", "89010000123456789012"),
+		slog.String("imsi", "001010001234567"),
 		slog.String("imei", "860123456789012"),
-		slog.String("eid", "89049032000001000000001234567890"),
-		slog.String("msisdn", "+85291234567"),
+		slog.String("eid", "89001012000001000000001234567890"),
+		slog.String("msisdn", "+15550191234"),
 		slog.String("body", "Your OTP code is 991122"),
-		slog.String("freeform", "sent to +85291234567 via https://api.telegram.org/botSYNTHETIC_TOKEN/sendMessage with MY_SUPER_SECRET_TOKEN"),
+		slog.String("freeform", "sent to +15550191234 via https://hooks.example.com/v1/SYNTHETIC_TOKEN/notify with MY_SUPER_SECRET_TOKEN"),
 		slog.String("event_id", "evt-42"),
 	)
 
 	out := buf.String()
 	forbidden := []string{
-		"89852000123456789012",
-		"454120001234567",
+		"89010000123456789012",
+		"001010001234567",
 		"860123456789012",
-		"89049032000001000000001234567890",
-		"+85291234567",
+		"89001012000001000000001234567890",
+		"+15550191234",
 		"991122",
 		"SYNTHETIC_TOKEN",
 		"MY_SUPER_SECRET_TOKEN",

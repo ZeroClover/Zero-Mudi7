@@ -9,6 +9,7 @@ import {
   Workflow,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { formatSSEStatus } from "@/lib/format";
 import type { SSEStatus } from "@/lib/sse";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -85,10 +86,10 @@ export function Layout({
             <Badge variant={routerConnected ? (isFallbackPath ? "warning" : "success") : "destructive"}>
               {routerConnected
                 ? `Router: ${activePathName || "Connected"}${isFallbackPath ? " (Fallback)" : ""}`
-                : "Router Disconnected"}
+                : "Router: Disconnected"}
             </Badge>
             <Badge variant={sseStatus === "connected" ? "default" : "secondary"}>
-              SSE: {sseStatus}
+              SSE: {formatSSEStatus(sseStatus)}
             </Badge>
             <ThemeSwitcher />
             {!authDisabled && (

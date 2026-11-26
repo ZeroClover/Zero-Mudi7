@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ArrowLeftRight, Cpu, RefreshCw, ShieldAlert, Signal } from "lucide-react";
 import { apiFetch } from "@/lib/api";
+import { formatSwitchState } from "@/lib/format";
 import { MaskedValue } from "@/components/MaskedValue";
 import { SignalChart, type SignalSample } from "@/components/SignalChart";
 import { Badge } from "@/components/ui/badge";
@@ -274,7 +275,7 @@ export function CellularPage({
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
         <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-800 dark:border-blue-500/40 dark:bg-blue-950/30 dark:text-blue-200">
-          Slot Transition State: <strong>{poolStatus.switch_status.state}</strong>
+          Slot Transition State: <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
         </div>
       )}
@@ -388,7 +389,7 @@ export function CellularPage({
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-xs">
             <div>
-              <div className="text-slate-500 dark:text-slate-400">L3 Interface / Proto</div>
+              <div className="text-slate-500 dark:text-slate-400">L3 Interface / Protocol</div>
               <div className="font-mono">
                 {snapshot?.network?.l3_device || "—"} ({snapshot?.network?.proto || "—"})
               </div>
@@ -428,13 +429,17 @@ export function CellularPage({
               <div className="text-slate-500 dark:text-slate-400">Failover Mode</div>
               <div>
                 {snapshot?.failover?.enable_switch
-                  ? `Enabled (interval ${snapshot.failover.failover_interval}s)`
+                  ? `Enabled (every ${snapshot.failover.failover_interval}s)`
                   : "Disabled"}
               </div>
             </div>
             <div>
               <div className="text-slate-500 dark:text-slate-400">Slot Priority</div>
-              <div className="font-mono">[{snapshot?.failover?.slot_priority?.join(", ") || "—"}]</div>
+              <div className="font-mono">
+                {snapshot?.failover?.slot_priority?.length
+                  ? snapshot.failover.slot_priority.map((s) => `Slot ${s}`).join(" → ")
+                  : "—"}
+              </div>
             </div>
           </CardContent>
         </Card>
@@ -673,10 +678,14 @@ export function CellularPage({
 
           {snapshot?.failover?.enable_switch && (
             <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
-              Automatic Failover is currently <strong>enabled</strong> (priority [{snapshot.failover.slot_priority?.join(", ")}]).
+              Automatic failover is currently <strong>enabled</strong> (priority:{" "}
+              {snapshot.failover.slot_priority?.length
+                ? snapshot.failover.slot_priority.map((s) => `Slot ${s}`).join(" → ")
+                : "—"}
+              ).
               <label className="mt-2 flex items-center gap-2">
                 <input type="checkbox" checked={pinPriority} onChange={(e) => setPinPriority(e.target.checked)} />
-                <span>Pin Slot {switchTarget} as primary in slot_priority</span>
+                <span>Pin Slot {switchTarget} as primary in slot priority</span>
               </label>
             </div>
           )}
@@ -702,7 +711,7 @@ export function CellularPage({
         <div className="space-y-4 text-xs">
           <p className="text-slate-700 dark:text-slate-300">
             Are you sure you want to change Slot 2 to{" "}
-            <strong>{targetSlotType === 1 ? "Built-In eSIM (type=1)" : "Physical SIM (type=0)"}</strong>?
+            <strong>{targetSlotType === 1 ? "Built-In eSIM" : "Physical SIM"}</strong>?
           </p>
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={() => setSlotTypeModalOpen(false)}>

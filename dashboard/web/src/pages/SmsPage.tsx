@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, RefreshCw, Search, Send, Trash2 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
+import { formatSmsStatus } from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -142,7 +143,7 @@ export function SmsPage({ refreshNonce }: { refreshNonce: number }) {
     const map = new Map<string, SMSMessage[]>();
     for (const m of messages) {
       const peer = m.direction === "inbound" ? m.sender : m.recipient;
-      const key = `SIM${m.slot}:${peer}`;
+      const key = `SIM ${m.slot} — ${peer || "Unknown"}`;
       const arr = map.get(key) || [];
       arr.push(m);
       map.set(key, arr);
@@ -284,7 +285,7 @@ export function SmsPage({ refreshNonce }: { refreshNonce: number }) {
               <Input
                 value={sendRecipient}
                 onChange={(e) => setSendRecipient(e.target.value)}
-                placeholder="+85212345678"
+                placeholder="+15550123456"
                 pattern="^\+?[0-9]+$"
                 required
               />
@@ -370,10 +371,10 @@ function SMSCard({
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant={m.direction === "inbound" ? "default" : "secondary"}>
-              {m.direction === "inbound" ? "IN" : "OUT"}
+              {m.direction === "inbound" ? "Inbound" : "Outbound"}
             </Badge>
             <Badge variant="outline">
-              SIM {m.slot}{m.sim_name ? ` - ${m.sim_name}` : ""}
+              SIM {m.slot}{m.sim_name ? ` — ${m.sim_name}` : ""}
             </Badge>
             <span className="font-semibold text-slate-900 dark:text-slate-100">{peer || "Unknown"}</span>
             {!m.is_read && <Badge variant="warning">Unread</Badge>}
@@ -387,7 +388,7 @@ function SMSCard({
                       : "secondary"
                 }
               >
-                {m.status}
+                {formatSmsStatus(m.status)}
               </Badge>
             )}
           </div>

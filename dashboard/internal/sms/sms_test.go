@@ -40,29 +40,29 @@ func TestParserUCS2ISOAndSenderNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawUCS2 := append([]byte("From: 85212345678\nFrom_TOA: 91 international\nSent: 26-11-25 10:00:00\nReceived: 26-11-25 10:00:05\nSlot: 2\nAlphabet: UCS2\nCharset: UTF-16BE\n\n"), utf16Body...)
+	rawUCS2 := append([]byte("From: 15550100123\nFrom_TOA: 91 international\nSent: 26-11-25 10:00:00\nReceived: 26-11-25 10:00:05\nSlot: 2\nAlphabet: UCS2\nCharset: UTF-16BE\n\n"), utf16Body...)
 
 	m1, err := ParseSpoolFile(rawUCS2, "incoming", "GSM2.1", loc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m1.Sender != "+85212345678" || m1.Slot != 2 || m1.Body != cjkBody || m1.RouterTimestamp != "2026-11-25 10:00:05" {
+	if m1.Sender != "+15550100123" || m1.Slot != 2 || m1.Body != cjkBody || m1.RouterTimestamp != "2026-11-25 10:00:05" {
 		t.Fatalf("unexpected UCS2 parsed message: %+v", m1)
 	}
 
-	// ISO-8859-15 + #CMHK Alert sender with spaces and hash
+	// ISO-8859-15 + #Carrier Alert sender with spaces and hash
 	isoText := "Votre solde est 15€.\nLigne 2"
 	isoBody, err := charmap.ISO8859_15.NewEncoder().Bytes([]byte(isoText))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawISO := append([]byte("From: #CMHK Alert\nFrom_TOA: d0 alphanumeric\nSent: 26-11-25 11:00:00\nReceived: 26-11-25 11:00:01\nSlot: 1\nAlphabet: ISO-8859-15\n\n"), isoBody...)
+	rawISO := append([]byte("From: #Carrier Alert\nFrom_TOA: d0 alphanumeric\nSent: 26-11-25 11:00:00\nReceived: 26-11-25 11:00:01\nSlot: 1\nAlphabet: ISO-8859-15\n\n"), isoBody...)
 
 	m2, err := ParseSpoolFile(rawISO, "incoming", "GSM1.1", loc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m2.Sender != "#CMHK Alert" || m2.Slot != 1 || m2.Body != isoText {
+	if m2.Sender != "#Carrier Alert" || m2.Slot != 1 || m2.Body != isoText {
 		t.Fatalf("unexpected ISO parsed message: %+v", m2)
 	}
 }
@@ -243,7 +243,7 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 	// Router is UTC+8 at 2026-11-25 18:00:00 +0800
 	fake := newFakeSpoolRouter("2026-11-25 18:00:00 +0800")
 	// Pre-existing file (initial backfill) + stale leftover in .staging
-	fake.files["incoming/GSM1.backfill"] = []byte("From: 10086\nSent: 26-11-25 17:58:00\nReceived: 26-11-25 17:58:00\nSlot: 1\nAlphabet: UTF-8\n\nInitial backfill")
+	fake.files["incoming/GSM1.backfill"] = []byte("From: 55501\nSent: 26-11-25 17:58:00\nReceived: 26-11-25 17:58:00\nSlot: 1\nAlphabet: UTF-8\n\nInitial backfill")
 	fake.files[".staging/dash_remnant"] = []byte("stale")
 
 	host, port := fake.startSSH(t)
@@ -288,8 +288,8 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 	}
 
 	// 2. Truncated read is rejected, then succeeds on next poll
-	fake.files["incoming/GSM1.fresh"] = []byte("From: +85212345678\nFrom_TOA: 91 international\nSent: 26-11-25 17:57:00\nReceived: 26-11-25 17:57:00\nSlot: 1\nAlphabet: UTF-8\n\nFresh message UTC+8")
-	fake.files["incoming/GSM1.stale"] = []byte("From: 10086\nSent: 26-11-25 17:30:00\nReceived: 26-11-25 17:30:00\nSlot: 1\nAlphabet: UTF-8\n\nOld 30m backlog")
+	fake.files["incoming/GSM1.fresh"] = []byte("From: +15550100123\nFrom_TOA: 91 international\nSent: 26-11-25 17:57:00\nReceived: 26-11-25 17:57:00\nSlot: 1\nAlphabet: UTF-8\n\nFresh message UTC+8")
+	fake.files["incoming/GSM1.stale"] = []byte("From: 55501\nSent: 26-11-25 17:30:00\nReceived: 26-11-25 17:30:00\nSlot: 1\nAlphabet: UTF-8\n\nOld 30m backlog")
 	fake.truncateNext.Store(true)
 
 	if err := syncer.SyncOnce(context.Background()); err != nil {
@@ -353,7 +353,7 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 
 	// 4. Interrupted staging upload -> failed row status, unlinked staging file, absent from outgoing/
 	fake.failStage.Store(true)
-	if _, err := sender.Send(context.Background(), SendRequest{Slot: 1, Recipient: "+85299990000", Body: "fail test", Confirmed: true}); err == nil {
+	if _, err := sender.Send(context.Background(), SendRequest{Slot: 1, Recipient: "+15550109999", Body: "fail test", Confirmed: true}); err == nil {
 		t.Fatal("expected failed staging upload error")
 	}
 	for k := range fake.files {
@@ -369,7 +369,7 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 
 	// 4b. Transport drop during staging upload with second path available MUST NOT retry drained stdin into outgoing/
 	fake.dropOnStage.Store(true)
-	if _, err := sender.Send(context.Background(), SendRequest{Slot: 1, Recipient: "+85299990000", Body: "drop test", Confirmed: true}); err == nil {
+	if _, err := sender.Send(context.Background(), SendRequest{Slot: 1, Recipient: "+15550109999", Body: "drop test", Confirmed: true}); err == nil {
 		t.Fatal("expected transport-dropped staging upload to fail instead of committing empty/truncated file")
 	}
 	fake.dropOnStage.Store(false)
@@ -386,11 +386,11 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 	sendWG.Add(2)
 	go func() {
 		defer sendWG.Done()
-		out1, err1 = sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+85288887777", Body: "并发中文\n第二行", Confirmed: true})
+		out1, err1 = sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550108888", Body: "并发中文\n第二行", Confirmed: true})
 	}()
 	go func() {
 		defer sendWG.Done()
-		out2, err2 = sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+85288887777", Body: "并发中文\n第二行", Confirmed: true})
+		out2, err2 = sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550108888", Body: "并发中文\n第二行", Confirmed: true})
 	}()
 	sendWG.Wait()
 	if err1 != nil || err2 != nil {
@@ -420,7 +420,7 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 		ID:            "like-pct",
 		Direction:     "inbound",
 		Slot:          1,
-		Sender:        "+85255551111",
+		Sender:        "+15550105555",
 		Body:          "100% usage notice",
 		SpoolDir:      "incoming",
 		SpoolBasename: "GSM1.pct",
@@ -436,7 +436,7 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 	}
 
 	fake.mu.Lock()
-	fake.files["incoming/GSM1.badword"] = []byte("From: +85212345679\nFrom_TOA: 91 international\nSent: bad-ts\nReceived: bad-ts\nSlot: 1\nAlphabet: UTF-8\n\nmismatch")
+	fake.files["incoming/GSM1.badword"] = []byte("From: +15550100124\nFrom_TOA: 91 international\nSent: bad-ts\nReceived: bad-ts\nSlot: 1\nAlphabet: UTF-8\n\nmismatch")
 	fake.mu.Unlock()
 	if err := restartedSyncer.SyncOnce(context.Background()); err != nil {
 		t.Fatal(err)
@@ -456,7 +456,7 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 
 func TestInitialBackfillRetryAndSweepAndDeleteError(t *testing.T) {
 	fake := newFakeSpoolRouter("2026-11-25 18:00:00 +0800")
-	fake.files["incoming/GSM1.pre"] = []byte("From: +85212345678\nFrom_TOA: 91 international\nSent: 26-11-25 17:58:00\nReceived: 26-11-25 17:58:00\nSlot: 1\nAlphabet: UTF-8\n\nExisting before first sync")
+	fake.files["incoming/GSM1.pre"] = []byte("From: +15550100123\nFrom_TOA: 91 international\nSent: 26-11-25 17:58:00\nReceived: 26-11-25 17:58:00\nSlot: 1\nAlphabet: UTF-8\n\nExisting before first sync")
 	fake.files[".staging/dash_leftover"] = []byte("old")
 	host, port := fake.startSSH(t)
 
@@ -511,9 +511,9 @@ func TestInitialBackfillRetryAndSweepAndDeleteError(t *testing.T) {
 func TestBackfillCorruptFileSweepRetryOutboundDeleteAndPagination(t *testing.T) {
 	fake := newFakeSpoolRouter("2026-11-25 18:00:00 +0800")
 	// Corrupt odd-byte UCS2 historical file + valid truncated historical file + stale .staging leftover
-	fake.files["incoming/GSM1.corrupt"] = []byte("From: +85212345678\nFrom_TOA: 91 international\nSent: 26-11-25 17:58:00\nReceived: 26-11-25 17:58:00\nSlot: 1\nAlphabet: UCS2\n\nXYZ")
-	fake.files["incoming/GSM1.hist"] = []byte("From: +85212345678\nFrom_TOA: 91 international\nSent: 26-11-25 17:58:00\nReceived: 26-11-25 17:58:00\nSlot: 1\nAlphabet: UTF-8\n\nHistorical truncated first")
-	fake.files["incoming/GSM1.move"] = []byte("From: +85212345678\nFrom_TOA: 91 international\nSent: 26-11-25 17:59:50\nReceived: 26-11-25 17:59:50\nSlot: 1\nAlphabet: UTF-8\n\nMoved onboarding SMS")
+	fake.files["incoming/GSM1.corrupt"] = []byte("From: +15550100123\nFrom_TOA: 91 international\nSent: 26-11-25 17:58:00\nReceived: 26-11-25 17:58:00\nSlot: 1\nAlphabet: UCS2\n\nXYZ")
+	fake.files["incoming/GSM1.hist"] = []byte("From: +15550100123\nFrom_TOA: 91 international\nSent: 26-11-25 17:58:00\nReceived: 26-11-25 17:58:00\nSlot: 1\nAlphabet: UTF-8\n\nHistorical truncated first")
+	fake.files["incoming/GSM1.move"] = []byte("From: +15550100123\nFrom_TOA: 91 international\nSent: 26-11-25 17:59:50\nReceived: 26-11-25 17:59:50\nSlot: 1\nAlphabet: UTF-8\n\nMoved onboarding SMS")
 	fake.files[".staging/dash_left"] = []byte("old")
 	host, port := fake.startSSH(t)
 
@@ -559,8 +559,8 @@ func TestBackfillCorruptFileSweepRetryOutboundDeleteAndPagination(t *testing.T) 
 		fake.files["storage/GSM1.move"] = data
 		delete(fake.files, "incoming/GSM1.move")
 	}
-	fake.files["incoming/GSM1.fresh"] = []byte("From: +85212345679\nFrom_TOA: 91 international\nSent: 26-11-25 17:59:59\nReceived: 26-11-25 17:59:59\nSlot: 1\nAlphabet: UTF-8\n\nFresh arrival")
-	fake.files["incoming/GSM2.fresh"] = []byte("From: +85212345670\nFrom_TOA: 91 international\nSent: 26-11-25 17:59:59\nReceived: 26-11-25 17:59:59\nSlot: 2\nAlphabet: UTF-8\n\nFresh slot2 arrival")
+	fake.files["incoming/GSM1.fresh"] = []byte("From: +15550100124\nFrom_TOA: 91 international\nSent: 26-11-25 17:59:59\nReceived: 26-11-25 17:59:59\nSlot: 1\nAlphabet: UTF-8\n\nFresh arrival")
+	fake.files["incoming/GSM2.fresh"] = []byte("From: +15550100125\nFrom_TOA: 91 international\nSent: 26-11-25 17:59:59\nReceived: 26-11-25 17:59:59\nSlot: 2\nAlphabet: UTF-8\n\nFresh slot2 arrival")
 	fake.mu.Unlock()
 	if err := syncer.SyncOnce(context.Background()); err != nil {
 		t.Fatal(err)
@@ -600,7 +600,7 @@ func TestBackfillCorruptFileSweepRetryOutboundDeleteAndPagination(t *testing.T) 
 
 	// Outbound file moved from outgoing/ to sent/ must still be deleted by DeleteFromRouterSpool(outgoing, name)
 	fake.mu.Lock()
-	fake.files["sent/dash_moved_out"] = []byte("To: +85212345678\n\nhi")
+	fake.files["sent/dash_moved_out"] = []byte("To: +15550100123\n\nhi")
 	fake.mu.Unlock()
 	if err := syncer.DeleteFromRouterSpool(context.Background(), "outgoing", "dash_moved_out"); err != nil {
 		t.Fatal(err)
@@ -615,7 +615,7 @@ func TestBackfillCorruptFileSweepRetryOutboundDeleteAndPagination(t *testing.T) 
 			ID:            "page-sms-" + strconv.Itoa(i),
 			Direction:     "inbound",
 			Slot:          1,
-			Sender:        "+85290001111",
+			Sender:        "+15550109000",
 			Body:          "Identical Carrier Notice",
 			SpoolDir:      "incoming",
 			SpoolBasename: "GSM1.page." + strconv.Itoa(i),
