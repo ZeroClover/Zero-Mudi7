@@ -78,4 +78,4 @@ GitHub Actions (`.github/workflows/ci.yml`) publishes multi-architecture (`linux
 
 ## Optional Router Inbound SMS Wakeup Hook
 
-SSH spool polling runs automatically without touching router files. If you want instant `<1s` wakeup on inbound SMS, the `/router` page generates `/etc/mudi7-dashboard-hook.sh` plus pre-install `sha256sum /rom/etc/forward /etc/forward` checks, `.pre-mudi-dashboard` backup, and surgical single-line `# mudi7-dashboard-hook` uninstall commands compatible with both stock `/etc/forward` and `patches/sms-email-forward-format/`.
+SSH spool polling runs automatically without touching router files. If you want instant `<1s` wakeup on inbound SMS, the `/router` page inspects `/rom/etc/forward` and `/etc/forward` over SSH (`stock`, `modified`, or `ineligible`) and directly deploys, updates, or restores `/etc/mudi7-dashboard-hook.sh` and the single `# mudi7-dashboard-hook` line in `/etc/forward` (preserving both stock `/etc/forward` and `patches/sms-email-forward-format/`, and disabling all actions whenever the device state is `ineligible`).

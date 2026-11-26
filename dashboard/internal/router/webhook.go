@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,7 +18,10 @@ import (
 	"zero-mudi7/dashboard/internal/redact"
 )
 
-const inboundWebhookMetaKey = "inbound_webhook_secret_enc"
+const (
+	inboundWebhookMetaKey     = "inbound_webhook_secret_enc"
+	inboundWebhookURLsMetaKey = "inbound_webhook_urls_json"
+)
 
 // InboundWebhook manages the rotatable Bearer token for POST /api/webhooks/router/sms
 // and triggers debounced SMS spool synchronization on valid webhook notifications.
@@ -28,6 +32,7 @@ type InboundWebhook struct {
 
 	mu          sync.RWMutex
 	secret      string
+	savedURLs   []string
 	onWakeup    func()
 	lastWakeup  time.Time
 	debounceDur time.Duration
@@ -42,6 +47,9 @@ func NewInboundWebhook(db *sql.DB, vault *crypto.Vault, redactor *redact.Redacto
 		debounceDur: 300 * time.Millisecond,
 	}
 	if err := iw.loadOrCreateSecret(); err != nil {
+		return nil, err
+	}
+	if err := iw.loadSavedURLs(); err != nil {
 		return nil, err
 	}
 	return iw, nil
@@ -120,6 +128,58 @@ func (iw *InboundWebhook) Secret() string {
 	iw.mu.RLock()
 	defer iw.mu.RUnlock()
 	return iw.secret
+}
+
+// SavedURLs returns a copy of the last persisted callback URLs.
+func (iw *InboundWebhook) SavedURLs() []string {
+	iw.mu.RLock()
+	defer iw.mu.RUnlock()
+	if len(iw.savedURLs) == 0 {
+		return nil
+	}
+	out := make([]string, len(iw.savedURLs))
+	copy(out, iw.savedURLs)
+	return out
+}
+
+// SetSavedURLs persists the ordered callback URLs in app_meta.
+func (iw *InboundWebhook) SetSavedURLs(urls []string) error {
+	raw, err := json.Marshal(urls)
+	if err != nil {
+		return err
+	}
+	if _, err := iw.db.Exec(
+		`INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		inboundWebhookURLsMetaKey,
+		string(raw),
+	); err != nil {
+		return err
+	}
+	cp := make([]string, len(urls))
+	copy(cp, urls)
+	iw.mu.Lock()
+	iw.savedURLs = cp
+	iw.mu.Unlock()
+	return nil
+}
+
+func (iw *InboundWebhook) loadSavedURLs() error {
+	var raw string
+	err := iw.db.QueryRow(`SELECT value FROM app_meta WHERE key = ?`, inboundWebhookURLsMetaKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load inbound webhook urls: %w", err)
+	}
+	var urls []string
+	if err := json.Unmarshal([]byte(raw), &urls); err != nil {
+		return nil
+	}
+	iw.mu.Lock()
+	iw.savedURLs = urls
+	iw.mu.Unlock()
+	return nil
 }
 
 // HandleWebhook authenticates Bearer <token> (enforced even when AUTH_DISABLED=true)

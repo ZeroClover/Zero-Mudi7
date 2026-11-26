@@ -1,22 +1,36 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"zero-mudi7/dashboard/internal/credentials"
+	"zero-mudi7/dashboard/internal/redact"
 )
+
+const hookOperationTimeout = 15 * time.Second
 
 // Handler exposes HTTP REST endpoints for multi-path router configuration and inbound webhooks.
 type Handler struct {
 	connector *Connector
 	webhook   *InboundWebhook
+	hooks     *HookManager
 }
 
 // NewHandler creates a Router Handler.
 func NewHandler(connector *Connector, webhook *InboundWebhook) *Handler {
-	return &Handler{connector: connector, webhook: webhook}
+	var red *redact.Redactor
+	if connector != nil {
+		red = connector.redactor
+	}
+	return &Handler{
+		connector: connector,
+		webhook:   webhook,
+		hooks:     NewHookManager(connector, webhook, red),
+	}
 }
 
 // Register mounts protected router management endpoints onto apiMux.
@@ -26,7 +40,9 @@ func (h *Handler) Register(apiMux *http.ServeMux) {
 	apiMux.HandleFunc("POST /api/router/probe", h.handleProbe)
 	apiMux.HandleFunc("GET /api/router/webhook", h.handleGetWebhook)
 	apiMux.HandleFunc("POST /api/router/webhook/rotate", h.handleRotateWebhook)
-	apiMux.HandleFunc("POST /api/router/webhook/hook-script", h.handleHookScript)
+	apiMux.HandleFunc("GET /api/router/webhook/status", h.handleWebhookStatus)
+	apiMux.HandleFunc("POST /api/router/webhook/deploy", h.handleDeployWebhook)
+	apiMux.HandleFunc("POST /api/router/webhook/restore", h.handleRestoreWebhook)
 }
 
 func (h *Handler) handleStatus(w http.ResponseWriter, _ *http.Request) {
@@ -62,8 +78,13 @@ func (h *Handler) handleProbe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleGetWebhook(w http.ResponseWriter, _ *http.Request) {
+	urls := h.webhook.SavedURLs()
+	if urls == nil {
+		urls = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"secret": h.webhook.Secret(),
+		"urls":   urls,
 	})
 }
 
@@ -78,7 +99,18 @@ func (h *Handler) handleRotateWebhook(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (h *Handler) handleHookScript(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleWebhookStatus(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), hookOperationTimeout)
+	defer cancel()
+	st, err := h.hooks.Inspect(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *Handler) handleDeployWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		URLs []string `json:"urls"`
 	}
@@ -86,8 +118,41 @@ func (h *Handler) handleHookScript(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
-	artifacts := GenerateHookArtifacts(req.URLs, h.webhook.Secret())
-	writeJSON(w, http.StatusOK, artifacts)
+	ctx, cancel := context.WithTimeout(r.Context(), hookOperationTimeout)
+	defer cancel()
+	st, err := h.hooks.Deploy(ctx, req.URLs)
+	if err != nil {
+		h.writeHookError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *Handler) handleRestoreWebhook(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), hookOperationTimeout)
+	defer cancel()
+	st, err := h.hooks.Restore(ctx)
+	if err != nil {
+		h.writeHookError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *Handler) writeHookError(w http.ResponseWriter, err error) {
+	var valErr *HookValidationError
+	var stateErr *HookStateError
+	switch {
+	case errors.As(err, &valErr):
+		writeJSONError(w, http.StatusBadRequest, valErr.Error())
+	case errors.As(err, &stateErr):
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  stateErr.Error(),
+			"status": stateErr.Status,
+		})
+	default:
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

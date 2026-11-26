@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowDown, ArrowUp, Plus, RefreshCw, RotateCw, Trash2, Webhook } from "lucide-react";
-import { apiFetch } from "@/lib/api";
+import { ArrowDown, ArrowUp, Plus, RefreshCw, RotateCcw, RotateCw, Trash2, Upload, Webhook } from "lucide-react";
+import { ApiError, apiFetch } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -8,6 +8,23 @@ import { Dialog } from "@/components/ui/dialog";
 import { Input, Select, Textarea } from "@/components/ui/input";
 import { Switch } from "@/components/ui/table";
 import type { CredentialView } from "./CredentialsPage";
+
+type WebhookHookState = "stock" | "modified" | "ineligible";
+
+interface WebhookHookStatus {
+  state: WebhookHookState;
+  reason?: string;
+  baseline?: string;
+  firmware_version?: string;
+  rom_forward_sha256?: string;
+  forward_sha256?: string;
+  expected_stock_sha256: string;
+  expected_patched_sha256: string;
+  hook_script_present: boolean;
+  backup_present: boolean;
+  deployed_urls?: string[];
+  token_in_sync?: boolean;
+}
 
 export interface EndpointStatus {
   id: string;
@@ -61,9 +78,12 @@ export function RouterSettingsPage({
   // Webhook modal
   const [whOpen, setWhOpen] = useState(false);
   const [whSecret, setWhSecret] = useState("");
-  const [whURLsText, setWhURLsText] = useState("http://192.168.42.10:8080/api/webhooks/router/sms");
+  const [whURLsText, setWhURLsText] = useState("");
+  const [whLoading, setWhLoading] = useState(false);
+  const [whWorking, setWhWorking] = useState<"deploy" | "restore" | "rotate" | null>(null);
   const [whError, setWhError] = useState("");
-  const [artifacts, setArtifacts] = useState<{ hook_script: string; install_command: string; rollback_command: string } | null>(null);
+  const [whNotice, setWhNotice] = useState("");
+  const [hookStatus, setHookStatus] = useState<WebhookHookStatus | null>(null);
 
   const loadCreds = useCallback(async () => {
     try {
@@ -148,49 +168,134 @@ export function RouterSettingsPage({
     }
   };
 
-  const generateHook = async (urlsText: string) => {
+  const defaultWebhookURL = () => `${window.location.origin}/api/webhooks/router/sms`;
+
+  const extractStatusFromApiError = (err: unknown): WebhookHookStatus | null => {
+    if (err instanceof ApiError && err.data && typeof err.data === "object" && "status" in err.data) {
+      const candidate = (err.data as { status?: WebhookHookStatus }).status;
+      if (candidate && typeof candidate.state === "string") {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
+  const loadWebhookState = async () => {
+    setWhLoading(true);
+    setWhError("");
+    setWhNotice("");
+    setHookStatus(null);
+    let savedURLs: string[] = [];
     try {
-      const urls = urlsText
-        .split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const res = await apiFetch<{ hook_script: string; install_command: string; rollback_command: string }>(
-        "/api/router/webhook/hook-script",
-        { method: "POST", body: JSON.stringify({ urls }) },
-      );
-      setArtifacts(res);
-      setWhError("");
+      const whRes = await apiFetch<{ secret: string; urls?: string[] }>("/api/router/webhook");
+      setWhSecret(whRes.secret);
+      savedURLs = whRes.urls || [];
     } catch (e) {
-      const msg = e instanceof Error ? e.message : "Failed to generate router hook script";
-      setWhError(msg);
-      setError(msg);
+      setWhError(e instanceof Error ? e.message : "Failed to load inbound webhook configuration");
+      setWhLoading(false);
+      return;
+    }
+
+    try {
+      const st = await apiFetch<WebhookHookStatus>("/api/router/webhook/status");
+      setHookStatus(st);
+      if (st.state === "modified" && st.deployed_urls && st.deployed_urls.length > 0) {
+        setWhURLsText(st.deployed_urls.join("\n"));
+      } else if (savedURLs.length > 0) {
+        setWhURLsText(savedURLs.join("\n"));
+      } else {
+        setWhURLsText(defaultWebhookURL());
+      }
+    } catch (e) {
+      setWhError(e instanceof Error ? e.message : "Failed to inspect target router file state");
+    } finally {
+      setWhLoading(false);
     }
   };
 
-  const openWebhookDialog = async () => {
+  const openWebhookDialog = () => {
     setWhOpen(true);
-    setWhError("");
-    try {
-      const res = await apiFetch<{ secret: string }>("/api/router/webhook");
-      setWhSecret(res.secret);
-      await generateHook(whURLsText);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "Failed to load inbound webhook secret";
-      setWhError(msg);
-      setError(msg);
-    }
+    void loadWebhookState();
   };
 
   const rotateSecret = async () => {
+    setWhWorking("rotate");
     setWhError("");
+    setWhNotice("");
     try {
       const res = await apiFetch<{ secret: string }>("/api/router/webhook/rotate", { method: "POST" });
       setWhSecret(res.secret);
-      await generateHook(whURLsText);
+      const wasModified = hookStatus?.state === "modified";
+      if (wasModified) {
+        try {
+          const refreshed = await apiFetch<WebhookHookStatus>("/api/router/webhook/status");
+          setHookStatus(refreshed);
+        } catch {
+          setHookStatus((prev) => (prev ? { ...prev, token_in_sync: false } : prev));
+        }
+        setWhNotice("Webhook secret rotated. Click Update Hook to sync the new token to the router.");
+      } else {
+        setWhNotice("Webhook secret rotated.");
+      }
     } catch (e) {
-      const msg = e instanceof Error ? e.message : "Failed to rotate webhook secret";
-      setWhError(msg);
-      setError(msg);
+      setWhError(e instanceof Error ? e.message : "Failed to rotate webhook secret");
+    } finally {
+      setWhWorking(null);
+    }
+  };
+
+  const deployHook = async () => {
+    const urls = whURLsText
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (urls.length === 0) {
+      setWhError("Enter at least one callback URL before deploying.");
+      return;
+    }
+    const wasModified = hookStatus?.state === "modified";
+    setWhWorking("deploy");
+    setWhError("");
+    setWhNotice("");
+    try {
+      const st = await apiFetch<WebhookHookStatus>("/api/router/webhook/deploy", {
+        method: "POST",
+        body: JSON.stringify({ urls }),
+      });
+      setHookStatus(st);
+      if (st.deployed_urls && st.deployed_urls.length > 0) {
+        setWhURLsText(st.deployed_urls.join("\n"));
+      }
+      setWhNotice(
+        wasModified
+          ? "Updated inbound SMS webhook hook on the router."
+          : "Deployed inbound SMS webhook hook to the router.",
+      );
+    } catch (e) {
+      const fresh = extractStatusFromApiError(e);
+      if (fresh) setHookStatus(fresh);
+      setWhError(e instanceof Error ? e.message : "Failed to deploy webhook hook");
+    } finally {
+      setWhWorking(null);
+    }
+  };
+
+  const restoreHook = async () => {
+    setWhWorking("restore");
+    setWhError("");
+    setWhNotice("");
+    try {
+      const st = await apiFetch<WebhookHookStatus>("/api/router/webhook/restore", {
+        method: "POST",
+      });
+      setHookStatus(st);
+      setWhNotice("Restored /etc/forward and removed the inbound SMS webhook hook from the router.");
+    } catch (e) {
+      const fresh = extractStatusFromApiError(e);
+      if (fresh) setHookStatus(fresh);
+      setWhError(e instanceof Error ? e.message : "Failed to restore router /etc/forward");
+    } finally {
+      setWhWorking(null);
     }
   };
 
@@ -335,51 +440,158 @@ export function RouterSettingsPage({
       <Dialog
         open={whOpen}
         onOpenChange={setWhOpen}
-        title="Optional Inbound SMS Wakeup Webhook"
-        description="Triggers immediate <1s spool sync on SMS arrival. Requires manual operator execution on the router; SSH polling works without it."
+        title="Inbound SMS Wakeup Webhook"
+        description="Checks target router files over SSH and manages the detached SMS wakeup hook for <1s spool sync. SSH polling works without it."
         maxWidthClass="max-w-2xl"
       >
         <div className="space-y-4">
           {whError && (
-            <div className="rounded-md border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-300">
+            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
               {whError}
             </div>
           )}
-          <div className="flex items-center gap-2">
-            <Input readOnly value={whSecret} className="font-mono text-xs" />
-            <Button variant="secondary" size="sm" onClick={rotateSecret}>
-              <RotateCw className="h-3.5 w-3.5" />
-              Rotate
-            </Button>
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-slate-300">Ordered Container Callback URLs (one per line)</label>
-            <Textarea
-              rows={3}
-              value={whURLsText}
-              onChange={(e) => setWhURLsText(e.target.value)}
-              className="font-mono text-xs"
-            />
-            <Button size="sm" variant="outline" className="mt-2" onClick={() => generateHook(whURLsText)}>
-              Regenerate Scripts
-            </Button>
-          </div>
 
-          {artifacts && (
-            <div className="space-y-3 text-xs">
-              <div>
-                <div className="mb-1 font-medium text-slate-300">1. Install Command (SHA256 Pre-flight + Backup)</div>
-                <pre className="max-h-40 overflow-auto rounded-md border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
-                  {artifacts.install_command}
-                </pre>
-              </div>
-              <div>
-                <div className="mb-1 font-medium text-slate-300">2. Surgical Rollback Command</div>
-                <pre className="max-h-40 overflow-auto rounded-md border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
-                  {artifacts.rollback_command}
-                </pre>
-              </div>
+          {whNotice && (
+            <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/30 dark:text-emerald-300">
+              {whNotice}
             </div>
+          )}
+
+          {whLoading ? (
+            <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+              <RefreshCw className="h-4 w-4 animate-spin text-blue-500 dark:text-blue-400" />
+              Checking target router file state over SSH...
+            </div>
+          ) : !hookStatus ? (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+              <span>Unable to inspect router file state.</span>
+              <Button size="sm" variant="secondary" onClick={loadWebhookState}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry Check
+              </Button>
+            </div>
+          ) : (
+            <>
+              <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Router File Status</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge
+                      variant={
+                        hookStatus.state === "modified"
+                          ? "success"
+                          : hookStatus.state === "ineligible"
+                            ? "destructive"
+                            : "secondary"
+                      }
+                    >
+                      {hookStatus.state}
+                    </Badge>
+                    {hookStatus.firmware_version && (
+                      <Badge variant="outline">GL.iNet {hookStatus.firmware_version}</Badge>
+                    )}
+                    {hookStatus.baseline && (
+                      <Badge variant="outline">baseline: {hookStatus.baseline}</Badge>
+                    )}
+                  </div>
+                </div>
+
+                {hookStatus.reason && (
+                  <p className="text-xs text-slate-600 dark:text-slate-300">{hookStatus.reason}</p>
+                )}
+
+                {hookStatus.state === "modified" && hookStatus.token_in_sync === false && (
+                  <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200">
+                    {!hookStatus.hook_script_present
+                      ? "/etc/mudi7-dashboard-hook.sh is missing on the router. Click Update Hook to recreate it, or Restore to revert /etc/forward."
+                      : "The router hook token does not match the current dashboard secret. Click Update Hook to sync it."}
+                  </div>
+                )}
+
+                <div className="space-y-1 border-t border-slate-200 pt-2 font-mono text-[11px] text-slate-600 dark:border-slate-800/80 dark:text-slate-400">
+                  <div className="break-all">
+                    <span className="text-slate-500">/rom/etc/forward:</span>{" "}
+                    {hookStatus.rom_forward_sha256 || "missing"}
+                  </div>
+                  <div className="break-all">
+                    <span className="text-slate-500">/etc/forward:</span>{" "}
+                    {hookStatus.forward_sha256 || "missing"}
+                  </div>
+                  {hookStatus.state === "ineligible" && (
+                    <>
+                      <div className="break-all">
+                        <span className="text-slate-500">expected stock:</span>{" "}
+                        {hookStatus.expected_stock_sha256}
+                      </div>
+                      <div className="break-all">
+                        <span className="text-slate-500">expected patched:</span>{" "}
+                        {hookStatus.expected_patched_sha256}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {hookStatus.state !== "ineligible" && (
+                <>
+                  <div>
+                    <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Webhook Bearer Secret</label>
+                    <div className="flex items-center gap-2">
+                      <Input readOnly value={whSecret} className="font-mono text-xs" />
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={rotateSecret}
+                        disabled={whWorking !== null}
+                      >
+                        <RotateCw className={`h-3.5 w-3.5 ${whWorking === "rotate" ? "animate-spin" : ""}`} />
+                        Rotate
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">
+                      Ordered Container Callback URLs (one per line)
+                    </label>
+                    <Textarea
+                      rows={3}
+                      value={whURLsText}
+                      onChange={(e) => setWhURLsText(e.target.value)}
+                      className="font-mono text-xs"
+                      disabled={whWorking !== null}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                    {hookStatus.state === "stock" && (
+                      <Button size="sm" onClick={deployHook} disabled={whWorking !== null}>
+                        <Upload className="h-3.5 w-3.5" />
+                        {whWorking === "deploy" ? "Deploying..." : "Deploy Hook"}
+                      </Button>
+                    )}
+
+                    {hookStatus.state === "modified" && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          onClick={restoreHook}
+                          disabled={whWorking !== null}
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          {whWorking === "restore" ? "Restoring..." : "Restore"}
+                        </Button>
+                        <Button size="sm" onClick={deployHook} disabled={whWorking !== null}>
+                          <Upload className="h-3.5 w-3.5" />
+                          {whWorking === "deploy" ? "Updating..." : "Update Hook"}
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
+            </>
           )}
         </div>
       </Dialog>

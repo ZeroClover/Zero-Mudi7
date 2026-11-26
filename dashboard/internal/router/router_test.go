@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -42,6 +44,7 @@ type mockSSHBehavior struct {
 	cmdDelay        time.Duration
 	hangATOnce      atomic.Bool
 	execHandler     func(cmd string) (stdout string, exitCode uint32)
+	execFull        func(cmd string, stdin io.Reader, stdout, stderr io.Writer) uint32
 }
 
 func startMockSSH(t *testing.T, beh *mockSSHBehavior, user, pass string) (string, int) {
@@ -149,13 +152,17 @@ func startMockSSH(t *testing.T, beh *mockSSHBehavior, user, pass string) (string
 								time.Sleep(beh.cmdDelay)
 							}
 
-							var out string
 							var code uint32
-							if beh.execHandler != nil {
-								out, code = beh.execHandler(payload.Cmd)
-							}
-							if out != "" {
-								_, _ = ch.Write([]byte(out))
+							if beh.execFull != nil {
+								code = beh.execFull(payload.Cmd, ch, ch, ch.Stderr())
+							} else {
+								var out string
+								if beh.execHandler != nil {
+									out, code = beh.execHandler(payload.Cmd)
+								}
+								if out != "" {
+									_, _ = ch.Write([]byte(out))
+								}
 							}
 							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: code}))
 							return
@@ -491,15 +498,18 @@ func TestInboundWebhookAuthAndPOSIXHookGenerator(t *testing.T) {
 	}
 
 	// Hook script syntax check (sh -n) & detached multi-URL fallback with zero leaked FDs
-	artifacts := GenerateHookArtifacts([]string{
+	hookScript, err := BuildHookScript([]string{
 		"http://127.0.0.1:9/api/webhooks/router/sms",
 		"http://100.64.0.2:8080/api/webhooks/router/sms",
 		"http://unused-third.example/api/webhooks/router/sms",
 	}, "test-token-123")
+	if err != nil {
+		t.Fatalf("BuildHookScript failed: %v", err)
+	}
 
 	tmpDir := t.TempDir()
 	hookPath := filepath.Join(tmpDir, "mudi7-dashboard-hook.sh")
-	if err := os.WriteFile(hookPath, []byte(artifacts.HookScript), 0o755); err != nil {
+	if err := os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := exec.Command("sh", "-n", hookPath).CombinedOutput(); err != nil {
@@ -512,7 +522,7 @@ func TestInboundWebhookAuthAndPOSIXHookGenerator(t *testing.T) {
 	curlLog := filepath.Join(tmpDir, "curl_urls.log")
 	curlStub := fmt.Sprintf("#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nprintf '%%s\\n' \"$last\" >> %s\ncase \"$last\" in\n  *100.64.0.2*) exit 0 ;;\n  *) exit 1 ;;\nesac\n", posixSingleQuote(curlLog))
 	_ = os.WriteFile(filepath.Join(binDir, "curl"), []byte(curlStub), 0o755)
-	patchedHook := strings.ReplaceAll(artifacts.HookScript, "/usr/bin/curl", filepath.Join(binDir, "curl"))
+	patchedHook := strings.ReplaceAll(hookScript, "/usr/bin/curl", filepath.Join(binDir, "curl"))
 	_ = os.WriteFile(hookPath, []byte(patchedHook), 0o755)
 	if out, err := exec.Command(hookPath).CombinedOutput(); err != nil {
 		t.Fatalf("multi-URL fallback hook failed: %v (%s)", err, string(out))
@@ -541,14 +551,9 @@ func TestInboundWebhookAuthAndPOSIXHookGenerator(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 1200*time.Millisecond {
 		t.Fatalf("hook held stdout/stderr open! elapsed=%v", elapsed)
 	}
+}
 
-	// Pre-flight SHA256 constants must match repository patches/sms-email-forward-format/checksums.sha256,
-	// and unmodified InstallCommand must abort on mismatched /rom/etc/forward or /etc/forward digests.
-	if !strings.Contains(artifacts.InstallCommand, KnownStockForwardSHA256) || !strings.Contains(artifacts.InstallCommand, KnownPatchedForwardSHA256) {
-		t.Fatalf("expected InstallCommand to embed known stock and patched SHA256 digests")
-	}
-
-	// Surgical install/rollback test on distinct /rom/etc/forward and stock/patched /etc/forward fixtures + lifecycle + mismatch abort
+func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 	stockScript := "#!/bin/sh\nif [ \"$1\" = \"RECEIVED\" ]; then\n  MAIL=ops@example.invalid\n  logger -t forward \"stock\" >/dev/null 2>&1\nfi\n"
 	patchedScript := "#!/bin/sh\nif [ \"$1\" = \"RECEIVED\" ]; then\n  FROM_ADDR=$(sed -n 's/^From:[[:space:]]*//p' \"$2\" | head -n 1)\n  printf 'From: %s\\n' \"$FROM_ADDR\" >/dev/null 2>&1\nfi\n"
 	stockSum := sha256.Sum256([]byte(stockScript))
@@ -556,26 +561,84 @@ func TestInboundWebhookAuthAndPOSIXHookGenerator(t *testing.T) {
 	patchedSum := sha256.Sum256([]byte(patchedScript))
 	patchedHex := hex.EncodeToString(patchedSum[:])
 
-	adaptScript := func(script, romFwd, fwd, hookFile, backup string, withTestHashes bool) string {
-		s := script
-		if withTestHashes {
-			s = strings.ReplaceAll(s, KnownStockForwardSHA256, stockHex)
-			s = strings.ReplaceAll(s, KnownPatchedForwardSHA256, patchedHex)
+	var seenCmds []string
+	beh := &mockSSHBehavior{}
+	beh.accepting.Store(true)
+	beh.execFull = func(cmd string, stdin io.Reader, stdout, stderr io.Writer) uint32 {
+		seenCmds = append(seenCmds, cmd)
+		c := exec.Command("sh", "-c", cmd)
+		c.Stdin = stdin
+		c.Stdout = stdout
+		c.Stderr = stderr
+		if err := c.Run(); err != nil {
+			var ee *exec.ExitError
+			if errorsAsExit(err, &ee) {
+				return uint32(ee.ExitCode())
+			}
+			return 1
 		}
-		s = strings.ReplaceAll(s, "/rom/etc/forward", romFwd)
-		s = strings.ReplaceAll(s, "/etc/mudi7-dashboard-hook.sh", hookFile)
-		s = strings.ReplaceAll(s, "/etc/forward.pre-mudi-dashboard", backup)
-		s = strings.ReplaceAll(s, "/etc/forward", fwd)
-		return s
+		return 0
+	}
+	host, port := startMockSSH(t, beh, "root", "pw")
+
+	credSvc, conn, _, wh := setupRouterTestEnv(t, DefaultConnectorConfig(60))
+	routerHandler := NewHandler(conn, wh)
+
+	authMgr, err := auth.NewManager(nil, nil, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux, err := server.New(server.Handlers{
+		Auth: authMgr,
+		RegisterAPI: func(apiMux *http.ServeMux) {
+			routerHandler.Register(apiMux)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doReq := func(method, target, body string) *httptest.ResponseRecorder {
+		var rBody io.Reader
+		if body != "" {
+			rBody = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, target, rBody)
+		if method != http.MethodGet {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Disconnected router -> 502 Bad Gateway
+	if rec := doReq(http.MethodGet, "/api/router/webhook/status", ""); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when no router endpoint connected, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Connect mock SSH router
+	c1, err := credSvc.Create(credentials.SaveRequest{
+		Name:       "MockRouter",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.SetEndpoints(context.Background(), []EndpointInput{{CredentialID: c1.ID, Enabled: true}}); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, tc := range []struct {
-		name    string
-		content string
-		origHex string
+		name             string
+		content          string
+		origHex          string
+		expectedBaseline string
 	}{
-		{"stock", stockScript, stockHex},
-		{"patched", patchedScript, patchedHex},
+		{"stock", stockScript, stockHex, HookBaselineStock},
+		{"patched", patchedScript, patchedHex, HookBaselinePatched},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fDir := t.TempDir()
@@ -583,6 +646,21 @@ func TestInboundWebhookAuthAndPOSIXHookGenerator(t *testing.T) {
 			fwd := filepath.Join(fDir, "forward")
 			backup := filepath.Join(fDir, "forward.pre-mudi-dashboard")
 			hookFile := filepath.Join(fDir, "mudi7-dashboard-hook.sh")
+			glVer := filepath.Join(fDir, "glversion")
+
+			routerHandler.hooks.target = hookTargetConfig{
+				romForwardPath: romFwd,
+				forwardPath:    fwd,
+				backupPath:     backup,
+				hookScriptPath: hookFile,
+				glVersionPath:  glVer,
+				stockSHA256:    stockHex,
+				patchedSHA256:  patchedHex,
+			}
+
+			if err := os.WriteFile(glVer, []byte("4.10.4\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(romFwd, []byte(stockScript), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -590,97 +668,209 @@ func TestInboundWebhookAuthAndPOSIXHookGenerator(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Mismatch against official 4.10.4 checksums must abort without FORCE_HOOK_INSTALL=1
-			unmodifiedInst := adaptScript(artifacts.InstallCommand, romFwd, fwd, hookFile, backup, false)
-			if out, err := exec.Command("sh", "-c", unmodifiedInst).CombinedOutput(); err == nil || !strings.Contains(string(out), "ABORT:") {
-				t.Fatalf("expected checksum mismatch abort without FORCE_HOOK_INSTALL=1, got err=%v output=%s", err, string(out))
+			// 1. Inspect -> stock
+			rec := doReq(http.MethodGet, "/api/router/webhook/status", "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("inspect status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			var st HookStatus
+			if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+				t.Fatal(err)
+			}
+			if st.State != HookStateStock || st.Baseline != tc.expectedBaseline || st.FirmwareVersion != "4.10.4" {
+				t.Fatalf("expected stock/%s/4.10.4, got %+v", tc.expectedBaseline, st)
 			}
 
-			instScript := adaptScript(artifacts.InstallCommand, romFwd, fwd, hookFile, backup, true)
-			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err != nil {
-				t.Fatalf("install script failed: %v\n%s", err, string(out))
+			// Restore while stock -> 409 Conflict
+			if rec := doReq(http.MethodPost, "/api/router/webhook/restore", `{}`); rec.Code != http.StatusConflict {
+				t.Fatalf("expected 409 restoring stock state, got %d (%s)", rec.Code, rec.Body.String())
+			}
+
+			// Deploy with invalid URLs -> 400 Bad Request
+			if rec := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["ftp://bad.example/hook"]}`); rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 on invalid URL scheme, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if rec := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":[]}`); rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 on empty URLs, got %d (%s)", rec.Code, rec.Body.String())
+			}
+
+			// 2. Deploy -> modified (and bearer secret passed via stdin, never in SSH command line)
+			seenCmds = nil
+			curSecret := wh.Secret()
+			deployBody := `{"urls":["http://192.168.42.10:8080/api/webhooks/router/sms","http://100.64.0.2:8080/api/webhooks/router/sms"]}`
+			rec = doReq(http.MethodPost, "/api/router/webhook/deploy", deployBody)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("deploy failed status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			for _, cmd := range seenCmds {
+				if strings.Contains(cmd, curSecret) {
+					t.Fatalf("webhook bearer secret leaked in SSH command line")
+				}
+			}
+			st = HookStatus{}
+			if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+				t.Fatal(err)
+			}
+			if st.State != HookStateModified || st.Baseline != tc.expectedBaseline || !st.HookScriptPresent || !st.BackupPresent {
+				t.Fatalf("unexpected post-deploy status: %+v", st)
+			}
+			if st.TokenInSync == nil || !*st.TokenInSync {
+				t.Fatalf("expected token_in_sync=true after deploy, got %+v", st)
+			}
+			if len(st.DeployedURLs) != 2 || st.DeployedURLs[0] != "http://192.168.42.10:8080/api/webhooks/router/sms" {
+				t.Fatalf("unexpected deployed_urls: %+v", st.DeployedURLs)
 			}
 			if info, err := os.Stat(hookFile); err != nil || info.Mode().Perm() != 0o700 {
-				t.Fatalf("expected 0700 hook file permissions, got err=%v mode=%v", err, info)
+				t.Fatalf("expected 0700 hook script permissions, got err=%v mode=%v", err, info)
 			}
 
-			rbScript := adaptScript(artifacts.RollbackCommand, romFwd, fwd, hookFile, backup, true)
-			if out, err := exec.Command("sh", "-c", rbScript).CombinedOutput(); err != nil {
-				t.Fatalf("rollback script failed: %v\n%s", err, string(out))
+			// Saved URLs persisted in GET /api/router/webhook
+			whRec := doReq(http.MethodGet, "/api/router/webhook", "")
+			if whRec.Code != http.StatusOK {
+				t.Fatalf("GET /api/router/webhook failed: %d", whRec.Code)
 			}
-			afterBytes, _ := os.ReadFile(fwd)
-			rbSum := sha256.Sum256(afterBytes)
-			if hex.EncodeToString(rbSum[:]) != tc.origHex {
-				t.Fatalf("rollback SHA mismatch: got %x want %s", rbSum, tc.origHex)
+			var whPayload struct {
+				Secret string   `json:"secret"`
+				URLs   []string `json:"urls"`
+			}
+			if err := json.Unmarshal(whRec.Body.Bytes(), &whPayload); err != nil {
+				t.Fatal(err)
+			}
+			if len(whPayload.URLs) != 2 {
+				t.Fatalf("expected 2 saved URLs, got %+v", whPayload.URLs)
+			}
+
+			// 3. Rotate secret -> Inspect reports modified with token_in_sync=false; Update Hook syncs it
+			if rec := doReq(http.MethodPost, "/api/router/webhook/rotate", `{}`); rec.Code != http.StatusOK {
+				t.Fatalf("rotate failed: %d", rec.Code)
+			}
+			rec = doReq(http.MethodGet, "/api/router/webhook/status", "")
+			st = HookStatus{}
+			_ = json.Unmarshal(rec.Body.Bytes(), &st)
+			if st.State != HookStateModified || st.TokenInSync == nil || *st.TokenInSync {
+				t.Fatalf("expected modified with token_in_sync=false after rotate, got %+v", st)
+			}
+
+			rec = doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["https://dash.example/api/webhooks/router/sms"]}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("update hook failed: %d (%s)", rec.Code, rec.Body.String())
+			}
+			st = HookStatus{}
+			_ = json.Unmarshal(rec.Body.Bytes(), &st)
+			if st.State != HookStateModified || st.TokenInSync == nil || !*st.TokenInSync || len(st.DeployedURLs) != 1 || st.DeployedURLs[0] != "https://dash.example/api/webhooks/router/sms" {
+				t.Fatalf("unexpected status after update hook: %+v", st)
+			}
+
+			// 4. Restore -> stock with exact original SHA256 and hook/backup removed
+			rec = doReq(http.MethodPost, "/api/router/webhook/restore", `{}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("restore failed status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			st = HookStatus{}
+			_ = json.Unmarshal(rec.Body.Bytes(), &st)
+			if st.State != HookStateStock || st.Baseline != tc.expectedBaseline || st.HookScriptPresent || st.BackupPresent {
+				t.Fatalf("unexpected post-restore status: %+v", st)
+			}
+			afterBytes, err := os.ReadFile(fwd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotHex := sha256Hex(afterBytes); gotHex != tc.origHex {
+				t.Fatalf("restored /etc/forward SHA mismatch: got %s want %s", gotHex, tc.origHex)
 			}
 			if _, err := os.Stat(hookFile); !os.IsNotExist(err) {
-				t.Fatalf("expected hook file deleted after clean rollback, err=%v", err)
+				t.Fatalf("expected hook script deleted after restore")
 			}
 			if _, err := os.Stat(backup); !os.IsNotExist(err) {
-				t.Fatalf("expected pre-mudi backup deleted after clean rollback, err=%v", err)
+				t.Fatalf("expected backup deleted after restore")
 			}
 
-			// After clean rollback from stock -> apply patch -> reinstall -> rollback restores patched content!
-			if tc.name == "stock" {
-				if err := os.WriteFile(fwd, []byte(patchedScript), 0o755); err != nil {
-					t.Fatal(err)
+			// 5. Ineligible states refuse both deploy and restore with 409 and never mutate files
+			assertIneligible := func(label string, setupFn func()) {
+				t.Helper()
+				setupFn()
+				r := doReq(http.MethodGet, "/api/router/webhook/status", "")
+				if r.Code != http.StatusOK {
+					t.Fatalf("[%s] inspect failed: %d (%s)", label, r.Code, r.Body.String())
 				}
-				if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err != nil {
-					t.Fatalf("post-patch reinstall failed: %v\n%s", err, string(out))
+				var s HookStatus
+				_ = json.Unmarshal(r.Body.Bytes(), &s)
+				if s.State != HookStateIneligible {
+					t.Fatalf("[%s] expected ineligible, got %+v", label, s)
 				}
-				if out, err := exec.Command("sh", "-c", rbScript).CombinedOutput(); err != nil {
-					t.Fatalf("post-patch rollback failed: %v\n%s", err, string(out))
+				if dep := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["http://192.168.42.10:8080/api/webhooks/router/sms"]}`); dep.Code != http.StatusConflict {
+					t.Fatalf("[%s] expected 409 on deploy, got %d (%s)", label, dep.Code, dep.Body.String())
 				}
-				postPatchBytes, _ := os.ReadFile(fwd)
-				if postPatchSum := sha256.Sum256(postPatchBytes); hex.EncodeToString(postPatchSum[:]) != patchedHex {
-					t.Fatalf("expected post-patch rollback to preserve patched script, got %x", postPatchSum)
+				if res := doReq(http.MethodPost, "/api/router/webhook/restore", `{}`); res.Code != http.StatusConflict {
+					t.Fatalf("[%s] expected 409 on restore, got %d (%s)", label, res.Code, res.Body.String())
 				}
+			}
+
+			// 5a: Unknown custom edit in /etc/forward
+			assertIneligible("custom_forward_edit", func() {
+				_ = os.WriteFile(romFwd, []byte(stockScript), 0o755)
+				_ = os.WriteFile(fwd, []byte(tc.content+"# local customization\n"), 0o755)
+			})
+
+			// 5b: Firmware update changing /rom/etc/forward
+			assertIneligible("rom_firmware_update", func() {
+				_ = os.WriteFile(romFwd, []byte(stockScript+"# 4.11.0 firmware\n"), 0o755)
 				_ = os.WriteFile(fwd, []byte(tc.content), 0o755)
-			}
+			})
 
-			// Unknown active edit in /etc/forward aborts installer unless FORCE_HOOK_INSTALL=1
-			_ = os.WriteFile(fwd, []byte(tc.content+"# unexpected local edit\n"), 0o755)
-			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err == nil || !strings.Contains(string(out), "ABORT:") {
-				t.Fatalf("expected unknown active /etc/forward edit to abort install, got err=%v output=%s", err, string(out))
-			}
-			_ = os.WriteFile(fwd, []byte(tc.content), 0o755)
+			// 5c: Missing /rom/etc/forward (different device)
+			assertIneligible("missing_rom_forward", func() {
+				_ = os.Remove(romFwd)
+				_ = os.WriteFile(fwd, []byte(tc.content), 0o755)
+			})
 
-			// Clean baseline reinstall when tagged must succeed; changed ROM or independent edit while tagged MUST abort
-			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err != nil {
-				t.Fatalf("re-install script failed: %v\n%s", err, string(out))
-			}
-			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err != nil {
-				t.Fatalf("idempotent tagged reinstall failed: %v\n%s", err, string(out))
-			}
-			// Changed /rom/etc/forward while tagged must abort unless FORCE_HOOK_INSTALL=1
-			_ = os.WriteFile(romFwd, []byte(stockScript+"# ota rom bump\n"), 0o755)
-			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err == nil || !strings.Contains(string(out), "ABORT:") {
-				t.Fatalf("expected tagged reinstall to abort on /rom/etc/forward mismatch, got err=%v out=%s", err, string(out))
-			}
-			_ = os.WriteFile(romFwd, []byte(stockScript), 0o755)
+			// 5d: Missing /etc/forward
+			assertIneligible("missing_forward", func() {
+				_ = os.WriteFile(romFwd, []byte(stockScript), 0o755)
+				_ = os.Remove(fwd)
+			})
 
-			// Independent edit while keeping # mudi7-dashboard-hook tag must abort BOTH reinstall and rollback
-			curFwd, _ := os.ReadFile(fwd)
-			_ = os.WriteFile(fwd, append(curFwd, []byte("echo concurrent_edit\n")...), 0o755)
-			if out, err := exec.Command("sh", "-c", instScript).CombinedOutput(); err == nil || !strings.Contains(string(out), "ABORT:") {
-				t.Fatalf("expected tagged reinstall to abort on independent /etc/forward edit, got err=%v out=%s", err, string(out))
-			}
-			if out, err := exec.Command("sh", "-c", rbScript).CombinedOutput(); err == nil {
-				t.Fatalf("expected rollback to abort on concurrent edit SHA mismatch, output=%s", string(out))
-			}
+			// 5e: Tagged /etc/forward with independent edit outside hook line
+			assertIneligible("tagged_independent_edit", func() {
+				_ = os.WriteFile(romFwd, []byte(stockScript), 0o755)
+				_ = os.WriteFile(fwd, []byte(tc.content), 0o755)
+				_ = os.Remove(backup)
+				_ = os.Remove(hookFile)
+				dep := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["http://192.168.42.10:8080/api/webhooks/router/sms"]}`)
+				if dep.Code != http.StatusOK {
+					t.Fatalf("setup deploy failed: %d", dep.Code)
+				}
+				cur, _ := os.ReadFile(fwd)
+				_ = os.WriteFile(fwd, append(cur, []byte("echo concurrent_edit\n")...), 0o755)
+			})
+			// Ensure hook script was not removed when restore refused ineligible state
 			if _, err := os.Stat(hookFile); err != nil {
-				t.Fatalf("expected hook file to remain intact when rollback aborts: %v", err)
+				t.Fatalf("expected hook file intact when restore refused ineligible state: %v", err)
 			}
 
-			// Early 'exit' guard in /etc/forward aborts installer unless FORCE_HOOK_INSTALL=1
-			earlyExitFwd := filepath.Join(fDir, "forward.earlyexit")
-			_ = os.WriteFile(earlyExitFwd, []byte("#!/bin/sh\nexit 0\n"), 0o755)
-			earlyInst := adaptScript(artifacts.InstallCommand, romFwd, earlyExitFwd, hookFile+".early", earlyExitFwd+".bak", true)
-			if out, err := exec.Command("sh", "-c", earlyInst).CombinedOutput(); err == nil {
-				t.Fatalf("expected early exit in /etc/forward to abort installer, output=%s", string(out))
-			}
+			// 5f: Tagged /etc/forward with missing backup
+			assertIneligible("tagged_missing_backup", func() {
+				_ = os.WriteFile(romFwd, []byte(stockScript), 0o755)
+				_ = os.WriteFile(fwd, buildModifiedForward([]byte(tc.content), expectedHookLine(hookFile)), 0o755)
+				_ = os.Remove(backup)
+			})
+
+			// 5g: Tagged /etc/forward after /rom/etc/forward firmware bump
+			assertIneligible("tagged_rom_mismatch", func() {
+				_ = os.WriteFile(romFwd, []byte(stockScript+"# ota bump\n"), 0o755)
+				_ = os.WriteFile(backup, []byte(tc.content), 0o755)
+				_ = os.WriteFile(fwd, buildModifiedForward([]byte(tc.content), expectedHookLine(hookFile)), 0o755)
+			})
 		})
 	}
+}
+
+func errorsAsExit(err error, target **exec.ExitError) bool {
+	if ee, ok := err.(*exec.ExitError); ok {
+		*target = ee
+		return true
+	}
+	return false
 }
 
 func TestConnectorPreservesEndpointIDsAndSwitchSeq(t *testing.T) {
