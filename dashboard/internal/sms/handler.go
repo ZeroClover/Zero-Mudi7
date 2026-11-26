@@ -77,10 +77,6 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
-	if !req.Confirmed {
-		writeJSONError(w, http.StatusBadRequest, "explicit confirmation is required to send SMS")
-		return
-	}
 	msg, err := h.sender.Send(r.Context(), req)
 	if err != nil {
 		if errors.Is(err, ErrInvalidRecipient) {

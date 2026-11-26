@@ -353,7 +353,7 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 
 	// 4. Interrupted staging upload -> failed row status, unlinked staging file, absent from outgoing/
 	fake.failStage.Store(true)
-	if _, err := sender.Send(context.Background(), SendRequest{Slot: 1, Recipient: "+15550109999", Body: "fail test", Confirmed: true}); err == nil {
+	if _, err := sender.Send(context.Background(), SendRequest{Slot: 1, Recipient: "+15550109999", Body: "fail test"}); err == nil {
 		t.Fatal("expected failed staging upload error")
 	}
 	for k := range fake.files {
@@ -369,7 +369,7 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 
 	// 4b. Transport drop during staging upload with second path available MUST NOT retry drained stdin into outgoing/
 	fake.dropOnStage.Store(true)
-	if _, err := sender.Send(context.Background(), SendRequest{Slot: 1, Recipient: "+15550109999", Body: "drop test", Confirmed: true}); err == nil {
+	if _, err := sender.Send(context.Background(), SendRequest{Slot: 1, Recipient: "+15550109999", Body: "drop test"}); err == nil {
 		t.Fatal("expected transport-dropped staging upload to fail instead of committing empty/truncated file")
 	}
 	fake.dropOnStage.Store(false)
@@ -386,11 +386,11 @@ func TestSpoolSyncerBackfillTimezoneTruncateTombstoneAndAtomicSend(t *testing.T)
 	sendWG.Add(2)
 	go func() {
 		defer sendWG.Done()
-		out1, err1 = sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550108888", Body: "并发中文\n第二行", Confirmed: true})
+		out1, err1 = sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550108888", Body: "并发中文\n第二行"})
 	}()
 	go func() {
 		defer sendWG.Done()
-		out2, err2 = sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550108888", Body: "并发中文\n第二行", Confirmed: true})
+		out2, err2 = sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550108888", Body: "并发中文\n第二行"})
 	}()
 	sendWG.Wait()
 	if err1 != nil || err2 != nil {

@@ -112,7 +112,10 @@ export default function App() {
             />
           }
         />
-        <Route path="/sms" element={<SmsPage refreshNonce={smsNonce} />} />
+        <Route
+          path="/sms"
+          element={<SmsPage cellularSnapshot={cellularSnap} refreshNonce={smsNonce} />}
+        />
         <Route
           path="/rules"
           element={<RulesPage cellularSnapshot={cellularSnap} refreshNonce={rulesNonce} />}

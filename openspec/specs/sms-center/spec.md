@@ -29,14 +29,14 @@ The system SHALL preserve full `From` header values (including internal spaces a
 - **THEN** the UI preserves all newline characters and blank lines without collapsing whitespace or adding artificial indentation
 
 ### Requirement: SMS Inbox Filtering, Search, and State Management
-The system SHALL provide inbox/outbox and conversation views filterable by SIM slot (`Slot 1`, `Slot 2`, or `All`), direction (`inbound` / `outbound`), and read/unread state, full-text keyword search across sender and body, mark-as-read/unread controls, and message deletion (local soft-delete by default, with an explicit option to also remove the corresponding file from `/etc/spool/sms/`).
+The system SHALL provide peer-grouped bubble conversation views with per-message SIM slot indicators and inline Dual-SIM composer slot switching, filterable by SIM slot (`Slot 1`, `Slot 2`, or `All`), direction (`inbound` / `outbound`), and read/unread state, full-text keyword search across sender and body, mark-as-read/unread controls, and message deletion (local soft-delete by default, with an explicit option to also remove the corresponding file from `/etc/spool/sms/`).
 
 #### Scenario: Filter unread messages on standby SIM slot
 - **WHEN** the user filters the SMS view by `Slot 1` and `Unread` and enters a search keyword
 - **THEN** the system displays only non-deleted unread messages associated with `Slot 1` matching the keyword in either sender or body
 
 ### Requirement: Shell-Free Same-Filesystem Atomic Outbound SMS Spooling and Delivery Tracking
-The system SHALL allow composing and queueing outbound SMS messages (supporting ASCII, UTF-8/CJK, leading hyphens, shell metacharacters, and multi-line text) to validated dialable numeric recipients (`^\+?[0-9]+$`) via either `Slot 1` or `Slot 2` under DSDS without interrupting the active cellular data session by staging a uniquely named spool file in `/etc/spool/sms/.staging/dash_<uuid>` on the spool filesystem and atomically renaming it into `/etc/spool/sms/outgoing/dash_<uuid>` without shell argument interpolation, requiring explicit user confirmation when initiated from the UI, and correlating delivery state transitions (`queued` -> `sending` -> `sent` | `failed`) deterministically via that unique spool filename.
+The system SHALL allow composing and queueing outbound SMS messages directly without a confirmation checkbox (supporting ASCII, UTF-8/CJK, leading hyphens, shell metacharacters, multi-line text, and `Cmd+Enter` on macOS / `Ctrl+Enter` on other platforms) to validated dialable numeric recipients (`^\+?[0-9]+$`) via either `Slot 1` or `Slot 2` under DSDS without interrupting the active cellular data session by staging a uniquely named spool file in `/etc/spool/sms/.staging/dash_<uuid>` on the spool filesystem and atomically renaming it into `/etc/spool/sms/outgoing/dash_<uuid>` without shell argument interpolation, and correlating delivery state transitions (`queued` -> `sending` -> `sent` | `failed`) deterministically via that unique spool filename.
 
 #### Scenario: Two identical concurrent outbound SMS messages correlate to distinct delivery outcomes
 - **WHEN** two outbound SMS messages with identical recipient and CJK body are queued concurrently (one succeeding into `sent/` and one failing into `failed/`)

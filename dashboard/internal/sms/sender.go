@@ -29,7 +29,6 @@ type SendRequest struct {
 	Slot      int    `json:"slot"`
 	Recipient string `json:"recipient"`
 	Body      string `json:"body"`
-	Confirmed bool   `json:"confirmed"`
 }
 
 // Sender writes outbound SMS files atomically via same-filesystem .staging -> outgoing rename.

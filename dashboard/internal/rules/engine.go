@@ -318,7 +318,6 @@ func (e *Engine) executeAction(
 			Slot:      slot,
 			Recipient: normDest,
 			Body:      body,
-			Confirmed: true,
 		})
 		base.DurationMS = time.Since(start).Milliseconds()
 		if sendErr != nil {
