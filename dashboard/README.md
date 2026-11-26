@@ -68,7 +68,7 @@ go build ./cmd/mudi-dashboard
 GitHub Actions (`.github/workflows/ci.yml`) publishes multi-architecture (`linux/amd64`, `linux/arm64`) images to `ghcr.io/zeroclover/zero-mudi7`:
 
 - **`master` pushes and `master` manual dispatches**: own `:latest` and `:master`, and also publish `:sha-<short>`.
-- **Semantic version release tags (`v<major>.<minor>.<patch>`, such as `v0.1.0` or `v1.2.0-rc.1`, without `+build` metadata)**: publish `:<version>` (e.g. `:0.1.0`, `:1.2.0-rc.1`) and `:sha-<short>` without modifying `:latest` or `:master`. Push at most 3 tags at a time (`<=3`) so GitHub triggers a workflow run for every tag:
+- **Semantic version release tags (`v<major>.<minor>.<patch>`, such as `v0.1.0` or `v1.2.0-rc.1`, up to 128 ASCII characters after `v`, without `+build` metadata)**: publish `:<version>` (e.g. `:0.1.0`, `:1.2.0-rc.1`) and `:sha-<short>` without modifying `:latest` or `:master`. Push at most 3 tags at a time (`<=3`) so GitHub triggers a workflow run for every tag:
   ```sh
   git tag v0.1.0
   git push origin v0.1.0
