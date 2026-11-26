@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
@@ -102,9 +102,15 @@ export function SmsPage({
   const [deleting, setDeleting] = useState(false);
 
   const isMac = useMemo(() => isMacPlatform(), []);
-  const timelineEndRef = useRef<HTMLDivElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const timelineContentRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const prevScrollKeyRef = useRef<{ peer: string | null; count: number }>({ peer: null, count: 0 });
+  const pinnedToBottomRef = useRef(true);
+  const prevScrollKeyRef = useRef<{
+    peer: string | null;
+    lastId: string | null;
+    mobileShown: boolean;
+  }>({ peer: null, lastId: null, mobileShown: false });
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query), 150);
@@ -206,29 +212,56 @@ export function SmsPage({
     ? slotOverridesByPeer[activeConversation.peer] ?? activeConversation.latestSlot
     : 1;
 
-  // Auto-resize composer textarea cleanly
-  useEffect(() => {
+  // Auto-resize composer textarea before paint so timeline clientHeight settles first
+  useLayoutEffect(() => {
     const el = composerRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [activeDraft, selectedPeer]);
 
-  // Auto-scroll timeline on thread switch or new messages arriving/sent
-  useEffect(() => {
+  // Keep timeline scrolled to the true bottom (including bottom padding) on thread switch,
+  // mobile drill-in, or new bottom message arrival without scrolling outer ancestors.
+  useLayoutEffect(() => {
     const peer = activeConversation?.peer ?? null;
-    const count = activeConversation?.messages.length ?? 0;
+    const lastId = activeConversation?.latestMessage.id ?? null;
     const prev = prevScrollKeyRef.current;
+    const el = timelineRef.current;
 
-    if (peer && timelineEndRef.current) {
-      if (prev.peer !== peer) {
-        timelineEndRef.current.scrollIntoView({ behavior: "auto", block: "end" });
-      } else if (count > prev.count) {
-        timelineEndRef.current.scrollIntoView({ behavior: "smooth", block: "end" });
+    if (peer && el) {
+      const switchedThread = prev.peer !== peer;
+      const enteredMobileThread = mobileShowThread && !prev.mobileShown;
+      const newBottomMessage = prev.peer === peer && lastId !== null && lastId !== prev.lastId;
+
+      if (switchedThread || enteredMobileThread) {
+        pinnedToBottomRef.current = true;
+        el.scrollTop = el.scrollHeight;
+      } else if (newBottomMessage) {
+        pinnedToBottomRef.current = true;
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
       }
     }
-    prevScrollKeyRef.current = { peer, count };
-  }, [activeConversation?.peer, activeConversation?.messages.length]);
+    prevScrollKeyRef.current = { peer, lastId, mobileShown: mobileShowThread };
+  }, [activeConversation?.peer, activeConversation?.latestMessage.id, mobileShowThread]);
+
+  // Keep bottom pinned (with full bottom padding) if composer height or message layout changes
+  // while the user is already at the bottom of the timeline.
+  useEffect(() => {
+    const container = timelineRef.current;
+    const content = timelineContentRef.current;
+    if (!container || !content || typeof ResizeObserver === "undefined") return;
+
+    const syncIfPinned = () => {
+      if (pinnedToBottomRef.current) {
+        container.scrollTop = container.scrollHeight;
+      }
+    };
+
+    const observer = new ResizeObserver(syncIfPinned);
+    observer.observe(container);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [activeConversation?.peer]);
 
   const hasActiveFilters =
     slotFilter !== "all" || dirFilter !== "all" || unreadOnly || query.trim() !== "";
@@ -797,10 +830,16 @@ export function SmsPage({
 
               {/* Bubble Message Timeline */}
               <div
-                className="flex-1 overflow-y-auto bg-slate-50/50 px-4 py-4 dark:bg-slate-950/25 sm:px-6"
+                ref={timelineRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  pinnedToBottomRef.current =
+                    el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+                }}
+                className="flex-1 overflow-y-auto bg-slate-50/50 px-4 dark:bg-slate-950/25 sm:px-6"
                 data-testid="message-timeline"
               >
-                <div className="mx-auto flex max-w-3xl flex-col">
+                <div ref={timelineContentRef} className="mx-auto flex max-w-3xl flex-col pt-4 pb-5">
                   {activeConversation.messages.map((m, idx) => {
                     const prev = idx > 0 ? activeConversation.messages[idx - 1] : null;
                     const currDate = getMessageDate(m);
@@ -843,7 +882,6 @@ export function SmsPage({
                       </div>
                     );
                   })}
-                  <div ref={timelineEndRef} />
                 </div>
               </div>
 
