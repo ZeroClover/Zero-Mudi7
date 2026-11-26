@@ -307,7 +307,7 @@ export function RouterSettingsPage({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">Router Multi-Path Pool & Inbound Webhook</h1>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
             Priority-ordered SSH endpoints (LAN → Tailscale → WAN) with Dropbear-safe keepalive and automatic failback.
           </p>
         </div>
@@ -324,20 +324,20 @@ export function RouterSettingsPage({
       </div>
 
       {poolStatus?.shell_mismatch_warning && (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200">
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200">
           Shell consistency warning: enabled router paths mix <code>sh</code> and <code>bash</code> credentials.
         </div>
       )}
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
-        <div className="rounded-lg border border-blue-500/40 bg-blue-950/30 px-4 py-2.5 text-xs text-blue-200">
+        <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-800 dark:border-blue-500/40 dark:bg-blue-950/30 dark:text-blue-200">
           Switch Status: <strong>{poolStatus.switch_status.state}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
         </div>
       )}
 
       {error && (
-        <div className="rounded-lg border border-red-500/40 bg-red-950/30 px-4 py-2.5 text-xs text-red-300">
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
           {error}
         </div>
       )}
@@ -384,7 +384,7 @@ export function RouterSettingsPage({
               return (
                 <div
                   key={ep.credential_id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60"
                 >
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
@@ -398,11 +398,11 @@ export function RouterSettingsPage({
                       >
                         {health}
                       </Badge>
-                      <span className="font-mono text-xs text-slate-400">
+                      <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
                         {rt?.rtt_ms !== null && rt?.rtt_ms !== undefined ? `${rt.rtt_ms} ms` : "unprobed"}
                       </span>
                     </div>
-                    <div className="font-mono text-xs text-slate-400">
+                    <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
                       {cred ? `${cred.config.username}@${cred.config.host}:${cred.config.port} (${cred.config.shell})` : ""}
                       {rt?.last_error ? ` • ${rt.last_error}` : ""}
                     </div>
@@ -426,7 +426,13 @@ export function RouterSettingsPage({
                     >
                       <ArrowDown className="h-4 w-4" />
                     </Button>
-                    <Button variant="ghost" size="icon" className="text-red-400" onClick={() => removePath(idx)} disabled={saving}>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+                      onClick={() => removePath(idx)}
+                      disabled={saving}
+                    >
                       <Trash2 className="h-4 w-4" />
                     </Button>
                   </div>

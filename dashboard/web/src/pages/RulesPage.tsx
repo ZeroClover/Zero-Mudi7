@@ -401,7 +401,7 @@ export function RulesPage({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">SMS Automation Rules</h1>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
             Authoritative Go RE2 wirefilter expression engine with bidirectional Cloudflare-style DNF builder.
           </p>
         </div>
@@ -412,7 +412,7 @@ export function RulesPage({
       </div>
 
       {error && (
-        <div className="rounded-lg border border-red-500/40 bg-red-950/30 px-4 py-2 text-xs text-red-300">
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
           {error}
         </div>
       )}
@@ -430,7 +430,7 @@ export function RulesPage({
             rules.map((r, idx) => (
               <div
                 key={r.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60"
               >
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -444,7 +444,7 @@ export function RulesPage({
                     </Badge>
                     {!r.is_dnf && <Badge variant="secondary">Raw AST</Badge>}
                   </div>
-                  <div className="font-mono text-xs text-slate-400">{r.expression}</div>
+                  <div className="font-mono text-xs text-slate-500 dark:text-slate-400">{r.expression}</div>
                 </div>
                 <div className="flex items-center gap-2">
                   <Switch checked={r.enabled} onCheckedChange={(v) => toggleRuleEnabled(r, v)} />
@@ -457,7 +457,12 @@ export function RulesPage({
                   <Button variant="outline" size="sm" onClick={() => openEditRule(r)}>
                     Edit
                   </Button>
-                  <Button variant="ghost" size="icon" className="text-red-400" onClick={() => deleteRule(r.id)}>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+                    onClick={() => deleteRule(r.id)}
+                  >
                     <Trash2 className="h-4 w-4" />
                   </Button>
                 </div>
@@ -497,7 +502,7 @@ export function RulesPage({
               ) : (
                 auditLogs.map((l) => (
                   <TableRow key={l.id}>
-                    <TableCell className="font-mono text-xs text-slate-400">
+                    <TableCell className="font-mono text-xs text-slate-500 dark:text-slate-400">
                       {new Date(l.created_at).toLocaleString()}
                     </TableCell>
                     <TableCell className="text-xs">{l.rule_name}</TableCell>
@@ -542,11 +547,11 @@ export function RulesPage({
         <form onSubmit={saveRule} className="space-y-5">
           <div className="grid gap-3 sm:grid-cols-4">
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs text-slate-300">Rule Name</label>
+              <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Rule Name</label>
               <Input value={ruleName} onChange={(e) => setRuleName(e.target.value)} required placeholder="e.g. Low Data SIM Failover" />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-slate-300">Max Triggers / Window</label>
+              <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Max Triggers / Window</label>
               <div className="flex gap-1.5">
                 <Input type="number" value={rateLimitCount} onChange={(e) => setRateLimitCount(e.target.value)} />
                 <Input type="number" value={rateLimitWindow} onChange={(e) => setRateLimitWindow(e.target.value)} title="Window seconds" />
@@ -565,9 +570,9 @@ export function RulesPage({
           </div>
 
           {/* Cloudflare-style Bidirectional Visual Builder / Raw Expression Editor */}
-          <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4">
+          <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950/60">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs font-semibold text-slate-200">Condition Expression</div>
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">Condition Expression</div>
               <div className="flex items-center gap-2">
                 <Button
                   type="button"
@@ -589,7 +594,7 @@ export function RulesPage({
             </div>
 
             {!isDNF && editorMode === "raw" && (
-              <div className="rounded border border-amber-500/30 bg-amber-950/30 px-3 py-1.5 text-xs text-amber-200">
+              <div className="rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200">
                 Expression uses nested non-DNF logic; it remains editable in Raw Expression Editor without data loss.
               </div>
             )}
@@ -597,19 +602,19 @@ export function RulesPage({
             {editorMode === "visual" ? (
               <div className="space-y-3">
                 {dnf.groups.map((grp, gIdx) => (
-                  <div key={gIdx} className="space-y-2 rounded-md border border-slate-800 bg-slate-900/70 p-3">
-                    {gIdx > 0 && <div className="text-[11px] font-bold text-blue-400">OR</div>}
+                  <div key={gIdx} className="space-y-2 rounded-md border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/70">
+                    {gIdx > 0 && <div className="text-[11px] font-bold text-blue-600 dark:text-blue-400">OR</div>}
                     {grp.leaves.map((lf, lIdx) => {
                       const fMeta = FIELDS.find((f) => f.name === lf.field) || FIELDS[0];
                       const isBool = fMeta.type === "Bool";
                       const isIn = lf.operator === "in";
                       return (
                         <div key={lIdx} className="flex flex-wrap items-center gap-2">
-                          <span className="w-8 text-[11px] font-semibold text-slate-400">
+                          <span className="w-8 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                             {lIdx === 0 ? "If" : "And"}
                           </span>
                           {!isBool && (
-                            <label className="flex items-center gap-1 text-xs text-slate-300">
+                            <label className="flex items-center gap-1 text-xs text-slate-700 dark:text-slate-300">
                               <input
                                 type="checkbox"
                                 checked={lf.negated}
@@ -761,7 +766,7 @@ export function RulesPage({
                               syncFromDNF(next);
                             }}
                           >
-                            <Trash2 className="h-3.5 w-3.5 text-slate-400" />
+                            <Trash2 className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
                           </Button>
                         </div>
                       );
@@ -792,7 +797,7 @@ export function RulesPage({
                 >
                   + Or
                 </Button>
-                <div className="rounded bg-slate-900 px-3 py-2 font-mono text-xs text-slate-300">
+                <div className="rounded border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-700 dark:border-transparent dark:bg-slate-900 dark:text-slate-300">
                   Preview: {expression}
                 </div>
               </div>
@@ -807,7 +812,7 @@ export function RulesPage({
             )}
 
             {diagError && (
-              <div className="rounded border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-300">
+              <div className="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300">
                 Syntax/Type Error [{diagError.start}:{diagError.end}]: {diagError.message}
               </div>
             )}
@@ -816,7 +821,7 @@ export function RulesPage({
           {/* Multi-Action Configurator */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
-              <div className="text-xs font-semibold text-slate-200">Ordered Actions</div>
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">Ordered Actions</div>
               <div className="flex flex-wrap gap-1.5">
                 <Button
                   type="button"
@@ -858,7 +863,7 @@ export function RulesPage({
             </div>
 
             {actions.map((act, idx) => (
-              <div key={idx} className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs">
+              <div key={idx} className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950/60">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Badge variant="outline">Action #{idx + 1}: {act.type}</Badge>
@@ -875,7 +880,7 @@ export function RulesPage({
                     variant="ghost"
                     onClick={() => setActions(actions.filter((_, i) => i !== idx))}
                   >
-                    <Trash2 className="h-3.5 w-3.5 text-red-400" />
+                    <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
                   </Button>
                 </div>
 
@@ -1020,8 +1025,10 @@ export function RulesPage({
                       return (
                         <label
                           key={w.id}
-                          className={`flex cursor-pointer items-center gap-1.5 rounded border px-2.5 py-1 ${
-                            selected ? "border-blue-500 bg-blue-950/40" : "border-slate-700"
+                          className={`flex cursor-pointer items-center gap-1.5 rounded border px-2.5 py-1 transition-colors ${
+                            selected
+                              ? "border-blue-500 bg-blue-50 text-blue-900 dark:bg-blue-950/40 dark:text-slate-100"
+                              : "border-slate-300 bg-white dark:border-slate-700 dark:bg-transparent"
                           }`}
                         >
                           <input
@@ -1082,7 +1089,7 @@ export function RulesPage({
       >
         <div className="space-y-4 text-xs">
           <div className="space-y-2">
-            <label className="block text-slate-300">Historical Inbound SMS (Optional — search, page older rows, or enter direct SMS ID)</label>
+            <label className="block text-slate-700 dark:text-slate-300">Historical Inbound SMS (Optional — search, page older rows, or enter direct SMS ID)</label>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <Input
                 value={drySmsSearch}
@@ -1109,7 +1116,7 @@ export function RulesPage({
               ))}
             </Select>
             {drySmsHasMore && (
-              <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
                 <span>Loaded {recentSMS.length} matching messages</span>
                 <Button
                   type="button"
@@ -1142,9 +1149,9 @@ export function RulesPage({
           </Button>
 
           {dryResult && (
-            <div className="space-y-3 rounded-md border border-slate-800 bg-slate-950 p-3">
+            <div className="space-y-3 rounded-md border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
               {!dryResult.valid ? (
-                <div className="text-red-300">
+                <div className="text-red-700 dark:text-red-300">
                   Invalid expression [{dryResult.diagnostic?.start}:{dryResult.diagnostic?.end}]: {dryResult.diagnostic?.message}
                 </div>
               ) : (
@@ -1154,34 +1161,34 @@ export function RulesPage({
                       {dryResult.matched ? "MATCHED" : "NOT MATCHED"}
                     </Badge>
                     {dryResult.captures.length > 0 && (
-                      <span className="font-mono text-slate-300">Captures: {JSON.stringify(dryResult.captures)}</span>
+                      <span className="font-mono text-slate-700 dark:text-slate-300">Captures: {JSON.stringify(dryResult.captures)}</span>
                     )}
                   </div>
                   <div className="space-y-1">
                     {dryResult.trace.map((tr, i) => (
                       <div key={i} className="flex items-center justify-between font-mono text-[11px]">
                         <span>{tr.expression}</span>
-                        <span className={tr.result ? "text-emerald-400" : "text-slate-500"}>
+                        <span className={tr.result ? "text-emerald-600 dark:text-emerald-400" : "text-slate-500"}>
                           {tr.result ? "true" : "false"}
                         </span>
                       </div>
                     ))}
                   </div>
-                  <div className="space-y-2 border-t border-slate-800 pt-2">
+                  <div className="space-y-2 border-t border-slate-200 pt-2 dark:border-slate-800">
                     {dryResult.action_previews.map((ap, i) => (
-                      <div key={i} className="rounded border border-slate-800 p-2">
+                      <div key={i} className="rounded border border-slate-200 bg-white p-2 dark:border-slate-800 dark:bg-transparent">
                         <div className="font-semibold">
-                          #{ap.action_index + 1} {ap.action_type} — <span className="text-blue-300">{ap.status}</span>
+                          #{ap.action_index + 1} {ap.action_type} — <span className="text-blue-700 dark:text-blue-300">{ap.status}</span>
                         </div>
-                        {ap.detail && <div className="text-slate-400">{ap.detail}</div>}
-                        {ap.body_preview && <div className="mt-1 font-mono text-slate-300">{ap.body_preview}</div>}
+                        {ap.detail && <div className="text-slate-500 dark:text-slate-400">{ap.detail}</div>}
+                        {ap.body_preview && <div className="mt-1 font-mono text-slate-700 dark:text-slate-300">{ap.body_preview}</div>}
                         {ap.webhooks?.map((w, wi) => (
-                          <div key={wi} className="mt-1 space-y-0.5 font-mono text-[11px] text-slate-300">
+                          <div key={wi} className="mt-1 space-y-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
                             <div>
                               {w.method} {w.url_preview} • payload: {w.body_preview}
                             </div>
                             {w.header_names && w.header_names.length > 0 && (
-                              <div className="text-slate-400">
+                              <div className="text-slate-500 dark:text-slate-400">
                                 non-secret headers: {w.header_names.join(", ")}
                               </div>
                             )}

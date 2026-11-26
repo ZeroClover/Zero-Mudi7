@@ -4,8 +4,28 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Mudi 7 Dashboard</title>
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("mudi7-theme");
+          var prefersDark =
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var resolved =
+            pref === "light" || pref === "dark"
+              ? pref
+              : prefersDark
+                ? "dark"
+                : "light";
+          var root = document.documentElement;
+          root.classList.toggle("dark", resolved === "dark");
+          root.dataset.theme = resolved;
+          root.style.colorScheme = resolved;
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-slate-950 text-slate-100 antialiased">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

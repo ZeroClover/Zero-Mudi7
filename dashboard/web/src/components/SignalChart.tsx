@@ -31,13 +31,13 @@ export function SignalChart({ samples, title }: { samples: SignalSample[]; title
   const latest = samples[samples.length - 1];
 
   return (
-    <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+    <div className="rounded-lg border border-slate-200/90 bg-white p-3 shadow-xs dark:border-slate-800 dark:bg-slate-950/60 dark:shadow-none">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span className="font-medium text-slate-300">{title}</span>
+        <span className="font-medium text-slate-700 dark:text-slate-300">{title}</span>
         <div className="flex items-center gap-3 text-[11px]">
-          <span className="text-blue-400">RSRP: {latest?.rsrp ?? "N/A"} dBm</span>
-          <span className="text-emerald-400">SINR: {latest?.sinr ?? "N/A"} dB</span>
-          <span className="text-amber-400">RSRQ: {latest?.rsrq ?? "N/A"} dB</span>
+          <span className="text-blue-600 dark:text-blue-400">RSRP: {latest?.rsrp ?? "N/A"} dBm</span>
+          <span className="text-emerald-600 dark:text-emerald-400">SINR: {latest?.sinr ?? "N/A"} dB</span>
+          <span className="text-amber-600 dark:text-amber-400">RSRQ: {latest?.rsrq ?? "N/A"} dB</span>
         </div>
       </div>
       {samples.length === 0 ? (
@@ -46,12 +46,12 @@ export function SignalChart({ samples, title }: { samples: SignalSample[]; title
         </div>
       ) : (
         <svg viewBox={`0 0 ${width} ${height}`} className="h-32 w-full overflow-visible">
-          <line x1={pad} y1={pad} x2={width - pad} y2={pad} stroke="#1e293b" strokeDasharray="3 3" />
-          <line x1={pad} y1={height / 2} x2={width - pad} y2={height / 2} stroke="#1e293b" strokeDasharray="3 3" />
-          <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="#1e293b" />
-          {rsrpPath && <path d={rsrpPath} fill="none" stroke="#60a5fa" strokeWidth="2" />}
-          {sinrPath && <path d={sinrPath} fill="none" stroke="#34d399" strokeWidth="2" />}
-          {rsrqPath && <path d={rsrqPath} fill="none" stroke="#fbbf24" strokeWidth="1.5" strokeDasharray="4 2" />}
+          <line x1={pad} y1={pad} x2={width - pad} y2={pad} stroke="var(--chart-grid)" strokeDasharray="3 3" />
+          <line x1={pad} y1={height / 2} x2={width - pad} y2={height / 2} stroke="var(--chart-grid)" strokeDasharray="3 3" />
+          <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="var(--chart-baseline)" />
+          {rsrpPath && <path d={rsrpPath} fill="none" stroke="var(--chart-rsrp)" strokeWidth="2" />}
+          {sinrPath && <path d={sinrPath} fill="none" stroke="var(--chart-sinr)" strokeWidth="2" />}
+          {rsrqPath && <path d={rsrqPath} fill="none" stroke="var(--chart-rsrq)" strokeWidth="1.5" strokeDasharray="4 2" />}
         </svg>
       )}
     </div>

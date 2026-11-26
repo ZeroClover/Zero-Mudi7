@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import type { SSEStatus } from "@/lib/sse";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { apiFetch } from "@/lib/api";
 
 interface LayoutProps {
@@ -47,13 +48,13 @@ export function Layout({
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/90 backdrop-blur">
+    <div className="min-h-screen bg-[var(--page-bg)] text-slate-900 dark:text-slate-100">
+      <header className="sticky top-0 z-30 border-b border-slate-200/90 bg-white/85 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-6">
             <div className="flex items-center gap-2">
-              <Activity className="h-5 w-5 text-blue-400" />
-              <span className="text-sm font-bold tracking-wide text-slate-100">Mudi 7 Home Lab</span>
+              <Activity className="h-5 w-5 text-blue-600 dark:text-blue-400" />
+              <span className="text-sm font-bold tracking-wide text-slate-900 dark:text-slate-100">Mudi 7 Home Lab</span>
             </div>
             <nav className="flex flex-wrap items-center gap-1">
               {navItems.map((item) => {
@@ -65,10 +66,10 @@ export function Layout({
                     end={item.to === "/"}
                     className={({ isActive }) =>
                       cn(
-                        "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                        "inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors",
                         isActive
-                          ? "bg-blue-600/20 text-blue-300 border border-blue-500/30"
-                          : "text-slate-400 hover:bg-slate-900 hover:text-slate-100",
+                          ? "border-blue-200/90 bg-blue-50 text-blue-700 dark:border-blue-500/30 dark:bg-blue-600/20 dark:text-blue-300"
+                          : "border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-900 dark:hover:text-slate-100",
                       )
                     }
                   >
@@ -80,7 +81,7 @@ export function Layout({
             </nav>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge variant={routerConnected ? (isFallbackPath ? "warning" : "success") : "destructive"}>
               {routerConnected
                 ? `Router: ${activePathName || "Connected"}${isFallbackPath ? " (Fallback)" : ""}`
@@ -89,6 +90,7 @@ export function Layout({
             <Badge variant={sseStatus === "connected" ? "default" : "secondary"}>
               SSE: {sseStatus}
             </Badge>
+            <ThemeSwitcher />
             {!authDisabled && (
               <Button variant="ghost" size="sm" onClick={handleLogout}>
                 <LogOut className="h-3.5 w-3.5" />

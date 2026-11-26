@@ -25,7 +25,7 @@ export function Switch({
       onClick={() => onCheckedChange(!checked)}
       className={cn(
         "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-50",
-        checked ? "bg-blue-600" : "bg-slate-700",
+        checked ? "bg-blue-600" : "bg-slate-300 dark:bg-slate-700",
       )}
     >
       <span
@@ -47,15 +47,20 @@ export function Table({ className, ...props }: React.TableHTMLAttributes<HTMLTab
 }
 
 export function TableHeader({ className, ...props }: React.HTMLAttributes<HTMLTableSectionElement>) {
-  return <thead className={cn("border-b border-slate-800 text-xs uppercase text-slate-400", className)} {...props} />;
+  return (
+    <thead
+      className={cn("border-b border-slate-200 text-xs uppercase text-slate-500 dark:border-slate-800 dark:text-slate-400", className)}
+      {...props}
+    />
+  );
 }
 
 export function TableBody({ className, ...props }: React.HTMLAttributes<HTMLTableSectionElement>) {
-  return <tbody className={cn("divide-y divide-slate-800/70", className)} {...props} />;
+  return <tbody className={cn("divide-y divide-slate-200/80 dark:divide-slate-800/70", className)} {...props} />;
 }
 
 export function TableRow({ className, ...props }: React.HTMLAttributes<HTMLTableRowElement>) {
-  return <tr className={cn("hover:bg-slate-800/40", className)} {...props} />;
+  return <tr className={cn("hover:bg-slate-50 dark:hover:bg-slate-800/40", className)} {...props} />;
 }
 
 export function TableHead({ className, ...props }: React.ThHTMLAttributes<HTMLTableCellElement>) {

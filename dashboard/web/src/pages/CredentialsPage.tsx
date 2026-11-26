@@ -305,7 +305,7 @@ export function CredentialsPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">Credential Vault</h1>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
             AES-256-GCM encrypted write-only SSH and Webhook credentials with server-side duplication.
           </p>
         </div>
@@ -326,17 +326,17 @@ export function CredentialsPage() {
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-lg border border-red-500/40 bg-red-950/40 px-4 py-2.5 text-xs text-red-300">
+        <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300">
           <ShieldAlert className="h-4 w-4 shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
       {loading ? (
-        <p className="text-sm text-slate-400">Loading credentials...</p>
+        <p className="text-sm text-slate-500 dark:text-slate-400">Loading credentials...</p>
       ) : items.length === 0 ? (
         <Card>
-          <CardContent className="py-10 text-center text-sm text-slate-400">
+          <CardContent className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
             No credentials yet. Create an SSH credential for your Mudi 7 router or a Webhook channel.
           </CardContent>
         </Card>
@@ -350,9 +350,9 @@ export function CredentialsPage() {
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-2">
                       {c.type === "ssh" ? (
-                        <KeyRound className="h-4 w-4 text-blue-400" />
+                        <KeyRound className="h-4 w-4 text-blue-600 dark:text-blue-400" />
                       ) : (
-                        <Webhook className="h-4 w-4 text-emerald-400" />
+                        <Webhook className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                       )}
                       <CardTitle className="text-base">{c.name}</CardTitle>
                     </div>
@@ -399,14 +399,14 @@ export function CredentialsPage() {
                   </div>
 
                   {c.type === "ssh" && c.secret_meta.public_key_fingerprint && (
-                    <div className="text-[11px] text-slate-400 font-mono">
+                    <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                       Key FP: {c.secret_meta.public_key_fingerprint}
                     </div>
                   )}
 
                   {c.used_by.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                      <span className="text-slate-400">Used by:</span>
+                      <span className="text-slate-500 dark:text-slate-400">Used by:</span>
                       {c.used_by.map((ref) => (
                         <Badge key={`${ref.kind}-${ref.id}`} variant="warning">
                           {ref.name}
@@ -419,10 +419,10 @@ export function CredentialsPage() {
                     <div
                       className={`rounded-md border px-3 py-1.5 text-xs ${
                         tr.testing
-                          ? "border-slate-700 bg-slate-800/50 text-slate-300"
+                          ? "border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-300"
                           : tr.ok
-                            ? "border-emerald-500/30 bg-emerald-950/30 text-emerald-300"
-                            : "border-red-500/30 bg-red-950/30 text-red-300"
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-300"
+                            : "border-red-200 bg-red-50 text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-300"
                       }`}
                     >
                       {tr.testing
@@ -448,7 +448,12 @@ export function CredentialsPage() {
                         Reset Host Key
                       </Button>
                     )}
-                    <Button variant="ghost" size="sm" className="text-red-400 hover:text-red-300" onClick={() => handleDelete(c)}>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+                      onClick={() => handleDelete(c)}
+                    >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
                   </div>
@@ -477,7 +482,7 @@ export function CredentialsPage() {
       >
         <form onSubmit={submitForm} className="space-y-4">
           <div>
-            <label className="mb-1 block text-xs text-slate-300">Name</label>
+            <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Name</label>
             <Input value={name} onChange={(e) => setName(e.target.value)} required placeholder="e.g. Mudi 7 - LAN" />
           </div>
 
@@ -485,21 +490,21 @@ export function CredentialsPage() {
             <>
               <div className="grid grid-cols-3 gap-3">
                 <div className="col-span-2">
-                  <label className="mb-1 block text-xs text-slate-300">Host</label>
+                  <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Host</label>
                   <Input value={host} onChange={(e) => setHost(e.target.value)} required placeholder="192.168.42.1" />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-300">Port</label>
+                  <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Port</label>
                   <Input type="number" value={port} onChange={(e) => setPort(e.target.value)} />
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="mb-1 block text-xs text-slate-300">Username</label>
+                  <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Username</label>
                   <Input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="root" />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-300">Shell</label>
+                  <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Shell</label>
                   <Select value={shell} onChange={(e) => setShell(e.target.value)}>
                     <option value="sh">sh (Router Default)</option>
                     <option value="bash">bash</option>
@@ -514,9 +519,9 @@ export function CredentialsPage() {
               <SecretFieldEditor label="Key Passphrase (Optional)" state={sshPassphrase} onChange={setSshPassphrase} multiline={false} isPassword />
 
               <div>
-                <div className="mb-1 flex items-center justify-between text-xs text-slate-300">
+                <div className="mb-1 flex items-center justify-between text-xs text-slate-700 dark:text-slate-300">
                   <span>Pinned Host Public Key (Optional TOFU override)</span>
-                  {knownHostFP && <span className="font-mono text-[10px] text-slate-400">{knownHostFP}</span>}
+                  {knownHostFP && <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">{knownHostFP}</span>}
                 </div>
                 <Input
                   value={knownHostKey}
@@ -524,7 +529,7 @@ export function CredentialsPage() {
                   placeholder="ssh-ed25519 AAAA... (leave empty for TOFU)"
                 />
                 {modalMode === "edit" && knownHostFP && (
-                  <label className="mt-1.5 flex items-center gap-2 text-xs text-slate-400">
+                  <label className="mt-1.5 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
                     <input type="checkbox" checked={resetHostKey} onChange={(e) => setResetHostKey(e.target.checked)} />
                     Reset pinned host key on save
                   </label>
@@ -535,7 +540,7 @@ export function CredentialsPage() {
             <>
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="mb-1 block text-xs text-slate-300">Method</label>
+                  <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Method</label>
                   <Select value={whMethod} onChange={(e) => setWhMethod(e.target.value)}>
                     <option value="POST">POST</option>
                     <option value="PUT">PUT</option>
@@ -543,7 +548,7 @@ export function CredentialsPage() {
                   </Select>
                 </div>
                 <div className="col-span-2">
-                  <label className="mb-1 block text-xs text-slate-300">Auth Type</label>
+                  <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Auth Type</label>
                   <Select value={whAuthType} onChange={(e) => setWhAuthType(e.target.value)}>
                     <option value="none">None (URL-embedded or open)</option>
                     <option value="bearer">Bearer Token</option>
@@ -574,16 +579,16 @@ export function CredentialsPage() {
               {whAuthType === "basic" && (
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="mb-1 block text-xs text-slate-300">Basic User</label>
+                    <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Basic User</label>
                     <Input value={whBasicUser} onChange={(e) => setWhBasicUser(e.target.value)} />
                   </div>
                   <SecretFieldEditor label="Basic Password" state={whBasicPass} onChange={setWhBasicPass} multiline={false} isPassword />
                 </div>
               )}
 
-              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-slate-300">Encrypted Secret Headers (Write-Only)</label>
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">Encrypted Secret Headers (Write-Only)</label>
                   <Button
                     type="button"
                     size="sm"
@@ -601,7 +606,7 @@ export function CredentialsPage() {
                 ) : (
                   <div className="space-y-2">
                     {whSecretHeaders.map((sh, idx) => (
-                      <div key={idx} className="space-y-1.5 rounded border border-slate-800 bg-slate-900/60 p-2">
+                      <div key={idx} className="space-y-1.5 rounded border border-slate-200 bg-white p-2 dark:border-slate-800 dark:bg-slate-900/60">
                         <div className="flex flex-wrap items-center gap-2">
                           <Input
                             value={sh.key}
@@ -625,8 +630,10 @@ export function CredentialsPage() {
                                     next[idx] = { ...sh, mode: m };
                                     setWhSecretHeaders(next);
                                   }}
-                                  className={`rounded px-2 py-0.5 capitalize ${
-                                    sh.mode === m ? "bg-blue-600 text-white" : "bg-slate-800 text-slate-400 hover:text-slate-200"
+                                  className={`rounded px-2 py-0.5 capitalize transition-colors ${
+                                    sh.mode === m
+                                      ? "bg-blue-600 text-white"
+                                      : "bg-slate-100 text-slate-600 hover:text-slate-900 dark:bg-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                                   }`}
                                 >
                                   {m === "inherit" ? "Keep" : m}
@@ -641,7 +648,7 @@ export function CredentialsPage() {
                               variant="ghost"
                               onClick={() => setWhSecretHeaders(whSecretHeaders.filter((_, i) => i !== idx))}
                             >
-                              <Trash2 className="h-3.5 w-3.5 text-red-400" />
+                              <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
                             </Button>
                           )}
                         </div>
@@ -671,12 +678,12 @@ export function CredentialsPage() {
               </div>
 
               <div>
-                <label className="mb-1 block text-xs text-slate-300">Non-Secret Headers (Key: Value per line)</label>
+                <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Non-Secret Headers (Key: Value per line)</label>
                 <Textarea value={whHeadersText} onChange={(e) => setWhHeadersText(e.target.value)} rows={2} placeholder="X-Source: mudi7" />
               </div>
 
               <div>
-                <label className="mb-1 block text-xs text-slate-300">Body Template (Optional JSON)</label>
+                <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">Body Template (Optional JSON)</label>
                 <Textarea
                   value={whBodyTemplate}
                   onChange={(e) => setWhBodyTemplate(e.target.value)}
@@ -687,7 +694,7 @@ export function CredentialsPage() {
             </>
           )}
 
-          {formError && <p className="text-xs text-red-400">{formError}</p>}
+          {formError && <p className="text-xs text-red-600 dark:text-red-400">{formError}</p>}
 
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="ghost" onClick={() => setModalOpen(false)}>
@@ -719,9 +726,9 @@ function SecretFieldEditor({
   placeholder?: string;
 }) {
   return (
-    <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+    <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <label className="text-xs font-medium text-slate-300">{label}</label>
+        <label className="text-xs font-medium text-slate-700 dark:text-slate-300">{label}</label>
         {!state.present ? (
           <span className="text-[11px] text-slate-500">Not set</span>
         ) : (
@@ -731,8 +738,10 @@ function SecretFieldEditor({
                 key={m}
                 type="button"
                 onClick={() => onChange({ ...state, mode: m })}
-                className={`rounded px-2 py-0.5 capitalize ${
-                  state.mode === m ? "bg-blue-600 text-white" : "bg-slate-800 text-slate-400 hover:text-slate-200"
+                className={`rounded px-2 py-0.5 capitalize transition-colors ${
+                  state.mode === m
+                    ? "bg-blue-600 text-white"
+                    : "bg-slate-200/80 text-slate-600 hover:text-slate-900 dark:bg-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                 }`}
               >
                 {m === "inherit" ? "Keep Existing" : m}

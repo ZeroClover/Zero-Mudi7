@@ -1,7 +1,36 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
+    color-scheme: light;
+    --page-bg: #f4f6f9;
+    --page-fg: #0f172a;
+    --background: 216 33% 97%;
+    --foreground: 222.2 47.4% 11.2%;
+    --card: 0 0% 100%;
+    --card-foreground: 222.2 47.4% 11.2%;
+    --primary: 221.2 83.2% 53.3%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 210 40% 96.1%;
+    --secondary-foreground: 222.2 47.4% 11.2%;
+    --muted: 210 40% 96.1%;
+    --muted-foreground: 215.4 16.3% 46.9%;
+    --destructive: 0 72.2% 50.6%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 214.3 31.8% 91.4%;
+    --ring: 221.2 83.2% 53.3%;
+    --chart-grid: #e2e8f0;
+    --chart-baseline: #cbd5e1;
+    --chart-rsrp: #2563eb;
+    --chart-sinr: #059669;
+    --chart-rsrq: #d97706;
+  }
+
+  :root.dark {
+    color-scheme: dark;
+    --page-bg: #020617;
+    --page-fg: #f8fafc;
     --background: 222.2 84% 4.9%;
     --foreground: 210 40% 98%;
     --card: 222.2 84% 6.5%;
@@ -16,11 +45,20 @@
     --destructive-foreground: 210 40% 98%;
     --border: 217.2 32.6% 17.5%;
     --ring: 224.3 76.3% 48%;
+    --chart-grid: #1e293b;
+    --chart-baseline: #1e293b;
+    --chart-rsrp: #60a5fa;
+    --chart-sinr: #34d399;
+    --chart-rsrq: #fbbf24;
   }
 
   body {
     font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background-color: #020617;
-    color: #f8fafc;
+    background-color: var(--page-bg);
+    color: var(--page-fg);
+  }
+
+  input[type="checkbox"] {
+    accent-color: #2563eb;
   }
 }

@@ -258,7 +258,7 @@ export function CellularPage({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">Cellular Network & Dual-SIM Control</h1>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
             {snapshot?.available
               ? `${snapshot.modem_name} • ${snapshot.standby_type === 1 ? "DSDS Dual Standby" : "Single Standby"} • Updated ${new Date(snapshot.updated_at).toLocaleTimeString()}`
               : "Configure a router SSH path in Router Pool to begin cellular polling."}
@@ -273,14 +273,14 @@ export function CellularPage({
       </div>
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
-        <div className="rounded-lg border border-blue-500/40 bg-blue-950/30 px-4 py-2.5 text-xs text-blue-200">
+        <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-800 dark:border-blue-500/40 dark:bg-blue-950/30 dark:text-blue-200">
           Slot Transition State: <strong>{poolStatus.switch_status.state}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
         </div>
       )}
 
       {actionError && (
-        <div className="flex items-center gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-4 py-2.5 text-xs text-red-300">
+        <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
           <ShieldAlert className="h-4 w-4 shrink-0" />
           <span>{actionError}</span>
         </div>
@@ -301,7 +301,10 @@ export function CellularPage({
             );
           }
           return (
-            <Card key={sl.slot} className={sl.active_data ? "border-blue-500/40" : ""}>
+            <Card
+              key={sl.slot}
+              className={sl.active_data ? "border-blue-400/80 ring-1 ring-blue-500/15 dark:border-blue-500/40 dark:ring-0" : ""}
+            >
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -321,31 +324,31 @@ export function CellularPage({
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3 text-xs">
-                <div className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <div className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-lg border border-slate-200/80 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
                   <div>
-                    <div className="text-slate-400">ICCID</div>
+                    <div className="text-slate-500 dark:text-slate-400">ICCID</div>
                     <MaskedValue value={sl.iccid} />
                   </div>
                   <div>
-                    <div className="text-slate-400">IMSI</div>
+                    <div className="text-slate-500 dark:text-slate-400">IMSI</div>
                     <MaskedValue value={sl.imsi} />
                   </div>
                   <div>
-                    <div className="text-slate-400">IMEI</div>
+                    <div className="text-slate-500 dark:text-slate-400">IMEI</div>
                     <MaskedValue value={sl.imei} />
                   </div>
                   <div>
-                    <div className="text-slate-400">MSISDN</div>
+                    <div className="text-slate-500 dark:text-slate-400">MSISDN</div>
                     <MaskedValue value={sl.msisdn} kind="phone" emptyText="Unset" />
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-slate-300">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
                   <div>
                     Traffic: <strong className="font-mono">{formatBytes(sl.traffic_total_bytes)}</strong>
                   </div>
                   {sl.active_data && snapshot && (
-                    <div className="font-mono text-emerald-300">
+                    <div className="font-mono text-emerald-700 dark:text-emerald-300">
                       ↓ {formatSpeed(snapshot.wan_speed_rx_bps)} • ↑ {formatSpeed(snapshot.wan_speed_tx_bps)}
                     </div>
                   )}
@@ -379,25 +382,25 @@ export function CellularPage({
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Cpu className="h-4 w-4 text-blue-400" />
+              <Cpu className="h-4 w-4 text-blue-600 dark:text-blue-400" />
               Network Session & Failover
             </CardTitle>
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-xs">
             <div>
-              <div className="text-slate-400">L3 Interface / Proto</div>
+              <div className="text-slate-500 dark:text-slate-400">L3 Interface / Proto</div>
               <div className="font-mono">
                 {snapshot?.network?.l3_device || "—"} ({snapshot?.network?.proto || "—"})
               </div>
             </div>
             <div>
-              <div className="text-slate-400">Active APN</div>
+              <div className="text-slate-500 dark:text-slate-400">Active APN</div>
               <div className="font-mono">
                 {slots.find((s) => s.active_data)?.apn || snapshot?.qos?.apn || "—"}
               </div>
             </div>
             <div>
-              <div className="text-slate-400">IPv4 / Gateways</div>
+              <div className="text-slate-500 dark:text-slate-400">IPv4 / Gateways</div>
               <div className="font-mono">
                 {snapshot?.network?.ipv4?.join(", ") || "—"} /{" "}
                 {(snapshot?.network?.gateways?.length
@@ -406,23 +409,23 @@ export function CellularPage({
               </div>
             </div>
             <div>
-              <div className="text-slate-400">IPv6 Addresses</div>
+              <div className="text-slate-500 dark:text-slate-400">IPv6 Addresses</div>
               <div className="font-mono break-all">
                 {snapshot?.network?.ipv6?.length ? snapshot.network.ipv6.join(", ") : "—"}
               </div>
             </div>
             <div>
-              <div className="text-slate-400">DNS Servers</div>
+              <div className="text-slate-500 dark:text-slate-400">DNS Servers</div>
               <div className="font-mono">{snapshot?.network?.dns?.join(", ") || "—"}</div>
             </div>
             <div>
-              <div className="text-slate-400">Session Uptime</div>
+              <div className="text-slate-500 dark:text-slate-400">Session Uptime</div>
               <div className="font-mono">
                 {snapshot?.network?.up ? formatUptime(snapshot.network.uptime) : "Down"}
               </div>
             </div>
             <div>
-              <div className="text-slate-400">Failover Mode</div>
+              <div className="text-slate-500 dark:text-slate-400">Failover Mode</div>
               <div>
                 {snapshot?.failover?.enable_switch
                   ? `Enabled (interval ${snapshot.failover.failover_interval}s)`
@@ -430,7 +433,7 @@ export function CellularPage({
               </div>
             </div>
             <div>
-              <div className="text-slate-400">Slot Priority</div>
+              <div className="text-slate-500 dark:text-slate-400">Slot Priority</div>
               <div className="font-mono">[{snapshot?.failover?.slot_priority?.join(", ") || "—"}]</div>
             </div>
           </CardContent>
@@ -439,19 +442,19 @@ export function CellularPage({
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Signal className="h-4 w-4 text-emerald-400" />
+              <Signal className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
               Carrier QoS & AMBR ({snapshot?.qos?.rat || "Pending"})
             </CardTitle>
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-xs">
             <div>
-              <div className="text-slate-400">RAT / Duplex / Band</div>
+              <div className="text-slate-500 dark:text-slate-400">RAT / Duplex / Band</div>
               <div className="font-mono">
                 {snapshot?.qos?.rat || "—"} / {snapshot?.qos?.duplex || "—"} / {snapshot?.qos?.band || "—"}
               </div>
             </div>
             <div>
-              <div className="text-slate-400">PLMN / ARFCN</div>
+              <div className="text-slate-500 dark:text-slate-400">PLMN / ARFCN</div>
               <div className="font-mono">
                 {snapshot?.qos?.plmn || "—"} / {snapshot?.qos?.arfcn || "—"}
               </div>
@@ -459,14 +462,14 @@ export function CellularPage({
             {snapshot?.qos?.rat === "NR5G-SA" ? (
               <>
                 <div>
-                  <div className="text-slate-400">5QI / QFI</div>
-                  <div className="font-mono text-sm font-semibold text-emerald-300">
+                  <div className="text-slate-500 dark:text-slate-400">5QI / QFI</div>
+                  <div className="font-mono text-sm font-semibold text-emerald-700 dark:text-emerald-300">
                     5QI {snapshot?.qos?.five_qi ?? "—"} / QFI {snapshot?.qos?.qfi ?? "—"}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-400">{snapshot?.qos?.ambr_label || "Session-AMBR"}</div>
-                  <div className="font-mono text-sm font-semibold text-blue-300">
+                  <div className="text-slate-500 dark:text-slate-400">{snapshot?.qos?.ambr_label || "Session-AMBR"}</div>
+                  <div className="font-mono text-sm font-semibold text-blue-700 dark:text-blue-300">
                     DL {snapshot?.qos?.ambr_download || "—"} / UL {snapshot?.qos?.ambr_upload || "—"}
                   </div>
                 </div>
@@ -474,14 +477,14 @@ export function CellularPage({
             ) : (
               <>
                 <div>
-                  <div className="text-slate-400">QCI</div>
-                  <div className="font-mono text-sm font-semibold text-emerald-300">
+                  <div className="text-slate-500 dark:text-slate-400">QCI</div>
+                  <div className="font-mono text-sm font-semibold text-emerald-700 dark:text-emerald-300">
                     QCI {snapshot?.qos?.qci ?? "—"}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-400">{snapshot?.qos?.ambr_label || "APN-AMBR"}</div>
-                  <div className="font-mono text-sm font-semibold text-blue-300">
+                  <div className="text-slate-500 dark:text-slate-400">{snapshot?.qos?.ambr_label || "APN-AMBR"}</div>
+                  <div className="font-mono text-sm font-semibold text-blue-700 dark:text-blue-300">
                     DL {snapshot?.qos?.ambr_download || "—"} / UL {snapshot?.qos?.ambr_upload || "—"}
                   </div>
                 </div>
@@ -503,11 +506,11 @@ export function CellularPage({
           <CardContent className="space-y-3 text-xs">
             <div className="flex flex-wrap gap-6">
               <div>
-                <div className="text-slate-400">eUICC EID</div>
+                <div className="text-slate-500 dark:text-slate-400">eUICC EID</div>
                 <MaskedValue value={snapshot?.esim?.eid} />
               </div>
               <div>
-                <div className="text-slate-400">Available eUICC Memory</div>
+                <div className="text-slate-500 dark:text-slate-400">Available eUICC Memory</div>
                 <div className="font-mono">{snapshot?.esim?.free_memory_display || "Unavailable"}</div>
               </div>
             </div>
@@ -562,7 +565,7 @@ export function CellularPage({
             <CardDescription>Sentinel values (-32768) render as N/A.</CardDescription>
           </div>
           <div className="flex items-center gap-2 text-xs">
-            <span className="text-slate-400">NR gNB ID Bits:</span>
+            <span className="text-slate-500 dark:text-slate-400">NR gNB ID Bits:</span>
             <Select
               value={String(gnbBits)}
               onChange={(e) => setGnbBits(Number(e.target.value))}
@@ -663,13 +666,13 @@ export function CellularPage({
       >
         <div className="space-y-4 text-xs">
           {targetSlotSnap && !targetSlotSnap.registered && (
-            <div className="rounded-md border border-amber-500/40 bg-amber-950/30 p-3 text-amber-200">
+            <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-amber-800 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200">
               Warning: Slot {switchTarget} does not appear registered (ICCID empty or status {targetSlotSnap.sim_status}). Switching may time out.
             </div>
           )}
 
           {snapshot?.failover?.enable_switch && (
-            <div className="rounded-md border border-slate-800 bg-slate-950/60 p-3 text-slate-300">
+            <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
               Automatic Failover is currently <strong>enabled</strong> (priority [{snapshot.failover.slot_priority?.join(", ")}]).
               <label className="mt-2 flex items-center gap-2">
                 <input type="checkbox" checked={pinPriority} onChange={(e) => setPinPriority(e.target.checked)} />
@@ -697,7 +700,7 @@ export function CellularPage({
         description="Reconfigures Slot 2 hardware SIM interface."
       >
         <div className="space-y-4 text-xs">
-          <p className="text-slate-300">
+          <p className="text-slate-700 dark:text-slate-300">
             Are you sure you want to change Slot 2 to{" "}
             <strong>{targetSlotType === 1 ? "Built-In eSIM (type=1)" : "Physical SIM (type=0)"}</strong>?
           </p>
