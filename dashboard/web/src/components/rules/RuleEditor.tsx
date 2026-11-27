@@ -424,7 +424,7 @@ export function RuleEditor({
               <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Execution Mode
               </label>
-              <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="grid gap-3 sm:grid-cols-2">
                 <button
                   type="button"
                   onClick={() => onChangeRuleKind("trigger")}
@@ -517,9 +517,9 @@ export function RuleEditor({
               </div>
             ) : (
               <div className="space-y-3">
-                <div className="grid gap-3 sm:grid-cols-2">
+                <div className="grid items-end gap-3 sm:grid-cols-2">
                   <div>
-                    <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    <label className="mb-1.5 flex min-h-4 items-center text-xs font-medium text-slate-700 dark:text-slate-300">
                       Schedule Frequency
                     </label>
                     <RuleSelect
@@ -541,7 +541,7 @@ export function RuleEditor({
                   </div>
 
                   <div>
-                    <div className="mb-1.5 flex items-center gap-1">
+                    <div className="mb-1.5 flex min-h-4 items-center gap-1">
                       <label
                         htmlFor="cron-expression-input"
                         className="text-xs font-medium text-slate-700 dark:text-slate-300"
@@ -551,6 +551,7 @@ export function RuleEditor({
                       <HelpPopover
                         text="5-field cron (min hour dom month dow, no seconds) or descriptors (@daily, @hourly, @every 1m). Minimum interval: 1 minute."
                         label="Cron syntax help"
+                        className="-my-1"
                       />
                     </div>
                     <Input
