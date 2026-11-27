@@ -598,6 +598,42 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Live HTTP server serving the real dashboard /healthz endpoint for router-side SSH curl checks.
+	liveDashSrv := httptest.NewServer(mux)
+	t.Cleanup(liveDashSrv.Close)
+
+	// Subpath reverse-proxy test server serving /mudi/healthz.
+	subpathSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mudi/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(subpathSrv.Close)
+
+	// Non-dashboard HTTP server returning 200 HTML on /healthz (must NOT pass healthz validation).
+	wrongBodySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html><body>Not Dashboard</body></html>`))
+	}))
+	t.Cleanup(wrongBodySrv.Close)
+
+	// Closed local port for fast, deterministic unreachable callback URL testing.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+	unreachableCallbackURL := "http://" + closedAddr + "/api/webhooks/router/sms"
+	reachableCallbackURL := liveDashSrv.URL + "/api/webhooks/router/sms"
+	subpathCallbackURL := subpathSrv.URL + "/mudi/api/webhooks/router/sms"
+	wrongBodyCallbackURL := wrongBodySrv.URL + "/api/webhooks/router/sms"
+
 	doReq := func(method, target, body string) *httptest.ResponseRecorder {
 		var rBody io.Reader
 		if body != "" {
@@ -615,6 +651,9 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 	// Disconnected router -> 502 Bad Gateway
 	if rec := doReq(http.MethodGet, "/api/router/webhook/status", ""); rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 when no router endpoint connected, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/api/router/webhook/check", fmt.Sprintf(`{"urls":[%q]}`, reachableCallbackURL)); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on check when no router endpoint connected, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
 	// Connect mock SSH router
@@ -686,18 +725,64 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 				t.Fatalf("expected 409 restoring stock state, got %d (%s)", rec.Code, rec.Body.String())
 			}
 
-			// Deploy with invalid URLs -> 400 Bad Request
+			// Deploy & Check with invalid URLs -> 400 Bad Request
 			if rec := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["ftp://bad.example/hook"]}`); rec.Code != http.StatusBadRequest {
 				t.Fatalf("expected 400 on invalid URL scheme, got %d (%s)", rec.Code, rec.Body.String())
 			}
 			if rec := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":[]}`); rec.Code != http.StatusBadRequest {
 				t.Fatalf("expected 400 on empty URLs, got %d (%s)", rec.Code, rec.Body.String())
 			}
+			if rec := doReq(http.MethodPost, "/api/router/webhook/check", `{"urls":[]}`); rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 on check with empty URLs, got %d (%s)", rec.Code, rec.Body.String())
+			}
 
-			// 2. Deploy -> modified (and bearer secret passed via stdin, never in SSH command line)
+			// Pre-deploy reachability check: unreachable URL and non-dashboard 200 HTML both fail;
+			// Deploy refuses with 422 and leaves router files untouched.
+			checkUnreachRec := doReq(http.MethodPost, "/api/router/webhook/check", fmt.Sprintf(`{"urls":[%q,%q]}`, unreachableCallbackURL, wrongBodyCallbackURL))
+			if checkUnreachRec.Code != http.StatusOK {
+				t.Fatalf("check unreachable failed: %d (%s)", checkUnreachRec.Code, checkUnreachRec.Body.String())
+			}
+			var checkRep HookReachabilityReport
+			if err := json.Unmarshal(checkUnreachRec.Body.Bytes(), &checkRep); err != nil {
+				t.Fatal(err)
+			}
+			if checkRep.Reachable || checkRep.ReachableCount != 0 || checkRep.TotalCount != 2 || len(checkRep.Results) != 2 {
+				t.Fatalf("expected 0/2 reachable report, got %+v", checkRep)
+			}
+			if checkRep.Results[1].StatusCode != http.StatusOK || checkRep.Results[1].Reachable {
+				t.Fatalf("expected non-dashboard 200 HTML to fail healthz JSON validation, got %+v", checkRep.Results[1])
+			}
+
+			blockedRec := doReq(http.MethodPost, "/api/router/webhook/deploy", fmt.Sprintf(`{"urls":[%q]}`, unreachableCallbackURL))
+			if blockedRec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("expected 422 when callback /healthz is unreachable, got %d (%s)", blockedRec.Code, blockedRec.Body.String())
+			}
+			var blockedPayload struct {
+				Error        string                 `json:"error"`
+				Reachability HookReachabilityReport `json:"reachability"`
+				Status       HookStatus             `json:"status"`
+			}
+			if err := json.Unmarshal(blockedRec.Body.Bytes(), &blockedPayload); err != nil {
+				t.Fatal(err)
+			}
+			if blockedPayload.Reachability.Reachable || len(blockedPayload.Reachability.Results) != 1 || blockedPayload.Status.State != HookStateStock {
+				t.Fatalf("unexpected 422 blocked deploy payload: %+v", blockedPayload)
+			}
+			if _, err := os.Stat(hookFile); !os.IsNotExist(err) {
+				t.Fatalf("expected no hook script created when pre-deploy healthz check failed")
+			}
+			if _, err := os.Stat(backup); !os.IsNotExist(err) {
+				t.Fatalf("expected no backup created when pre-deploy healthz check failed")
+			}
+			if curBytes, err := os.ReadFile(fwd); err != nil || sha256Hex(curBytes) != tc.origHex {
+				t.Fatalf("expected /etc/forward untouched when pre-deploy healthz check failed")
+			}
+
+			// 2. Deploy -> modified when at least one callback /healthz URL is reachable
+			// (URL 1 unreachable + URL 2 reachable; bearer secret and URLs stay off SSH command line)
 			seenCmds = nil
 			curSecret := wh.Secret()
-			deployBody := `{"urls":["http://192.0.2.10:8080/api/webhooks/router/sms","http://100.64.0.2:8080/api/webhooks/router/sms"]}`
+			deployBody := fmt.Sprintf(`{"urls":[%q,%q]}`, unreachableCallbackURL, reachableCallbackURL)
 			rec = doReq(http.MethodPost, "/api/router/webhook/deploy", deployBody)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("deploy failed status=%d body=%s", rec.Code, rec.Body.String())
@@ -705,6 +790,9 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 			for _, cmd := range seenCmds {
 				if strings.Contains(cmd, curSecret) {
 					t.Fatalf("webhook bearer secret leaked in SSH command line")
+				}
+				if strings.Contains(cmd, liveDashSrv.URL) {
+					t.Fatalf("healthz URL leaked in SSH command line")
 				}
 			}
 			st = HookStatus{}
@@ -717,7 +805,10 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 			if st.TokenInSync == nil || !*st.TokenInSync {
 				t.Fatalf("expected token_in_sync=true after deploy, got %+v", st)
 			}
-			if len(st.DeployedURLs) != 2 || st.DeployedURLs[0] != "http://192.0.2.10:8080/api/webhooks/router/sms" {
+			if st.Reachability == nil || !st.Reachability.Reachable || st.Reachability.ReachableCount != 1 || st.Reachability.TotalCount != 2 {
+				t.Fatalf("expected partial 1/2 reachability report on deploy, got %+v", st.Reachability)
+			}
+			if len(st.DeployedURLs) != 2 || st.DeployedURLs[0] != unreachableCallbackURL || st.DeployedURLs[1] != reachableCallbackURL {
 				t.Fatalf("unexpected deployed_urls: %+v", st.DeployedURLs)
 			}
 			if info, err := os.Stat(hookFile); err != nil || info.Mode().Perm() != 0o700 {
@@ -740,7 +831,8 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 				t.Fatalf("expected 2 saved URLs, got %+v", whPayload.URLs)
 			}
 
-			// 3. Rotate secret -> Inspect reports modified with token_in_sync=false; Update Hook syncs it
+			// 3. Rotate secret -> Inspect reports modified with token_in_sync=false;
+			// Update Hook refuses unreachable URLs (422) without overwriting the hook, and succeeds with subpath /healthz URL.
 			if rec := doReq(http.MethodPost, "/api/router/webhook/rotate", `{}`); rec.Code != http.StatusOK {
 				t.Fatalf("rotate failed: %d", rec.Code)
 			}
@@ -751,14 +843,21 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 				t.Fatalf("expected modified with token_in_sync=false after rotate, got %+v", st)
 			}
 
-			rec = doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["https://dash.example/api/webhooks/router/sms"]}`)
+			if rec := doReq(http.MethodPost, "/api/router/webhook/deploy", fmt.Sprintf(`{"urls":[%q]}`, unreachableCallbackURL)); rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("expected 422 updating modified hook with unreachable URL, got %d (%s)", rec.Code, rec.Body.String())
+			}
+
+			rec = doReq(http.MethodPost, "/api/router/webhook/deploy", fmt.Sprintf(`{"urls":[%q]}`, subpathCallbackURL))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("update hook failed: %d (%s)", rec.Code, rec.Body.String())
 			}
 			st = HookStatus{}
 			_ = json.Unmarshal(rec.Body.Bytes(), &st)
-			if st.State != HookStateModified || st.TokenInSync == nil || !*st.TokenInSync || len(st.DeployedURLs) != 1 || st.DeployedURLs[0] != "https://dash.example/api/webhooks/router/sms" {
+			if st.State != HookStateModified || st.TokenInSync == nil || !*st.TokenInSync || len(st.DeployedURLs) != 1 || st.DeployedURLs[0] != subpathCallbackURL {
 				t.Fatalf("unexpected status after update hook: %+v", st)
+			}
+			if st.Reachability == nil || !st.Reachability.Reachable || st.Reachability.Results[0].HealthzURL != subpathSrv.URL+"/mudi/healthz" {
+				t.Fatalf("expected subpath healthz check result, got %+v", st.Reachability)
 			}
 
 			// 4. Restore -> stock with exact original SHA256 and hook/backup removed
@@ -798,7 +897,7 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 				if s.State != HookStateIneligible {
 					t.Fatalf("[%s] expected ineligible, got %+v", label, s)
 				}
-				if dep := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["http://192.0.2.10:8080/api/webhooks/router/sms"]}`); dep.Code != http.StatusConflict {
+				if dep := doReq(http.MethodPost, "/api/router/webhook/deploy", fmt.Sprintf(`{"urls":[%q]}`, reachableCallbackURL)); dep.Code != http.StatusConflict {
 					t.Fatalf("[%s] expected 409 on deploy, got %d (%s)", label, dep.Code, dep.Body.String())
 				}
 				if res := doReq(http.MethodPost, "/api/router/webhook/restore", `{}`); res.Code != http.StatusConflict {
@@ -836,7 +935,7 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 				_ = os.WriteFile(fwd, []byte(tc.content), 0o755)
 				_ = os.Remove(backup)
 				_ = os.Remove(hookFile)
-				dep := doReq(http.MethodPost, "/api/router/webhook/deploy", `{"urls":["http://192.0.2.10:8080/api/webhooks/router/sms"]}`)
+				dep := doReq(http.MethodPost, "/api/router/webhook/deploy", fmt.Sprintf(`{"urls":[%q]}`, reachableCallbackURL))
 				if dep.Code != http.StatusOK {
 					t.Fatalf("setup deploy failed: %d", dep.Code)
 				}
@@ -862,6 +961,33 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 				_ = os.WriteFile(fwd, buildModifiedForward([]byte(tc.content), expectedHookLine(hookFile)), 0o755)
 			})
 		})
+	}
+}
+
+func TestDeriveHealthzURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"http://100.64.0.2:8080/api/webhooks/router/sms", "http://100.64.0.2:8080/healthz"},
+		{"http://100.64.0.2:8080/api/webhooks/router/sms/", "http://100.64.0.2:8080/healthz"},
+		{"https://dash.example/mudi/api/webhooks/router/sms?foo=1#frag", "https://dash.example/mudi/healthz"},
+		{"https://dash.example/mudi/api/webhooks/router/sms/", "https://dash.example/mudi/healthz"},
+		{"http://[fd7a:115c:a1e0::1]:8080/api/webhooks/router/sms", "http://[fd7a:115c:a1e0::1]:8080/healthz"},
+		{"https://dash.example/custom-hook", "https://dash.example/healthz"},
+		{"http://192.168.8.20:8080", "http://192.168.8.20:8080/healthz"},
+	}
+	for _, tc := range cases {
+		got, err := DeriveHealthzURL(tc.in)
+		if err != nil {
+			t.Fatalf("DeriveHealthzURL(%q) error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("DeriveHealthzURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if _, err := DeriveHealthzURL("ftp://bad.example/api/webhooks/router/sms"); err == nil {
+		t.Fatal("expected error for unsupported scheme")
 	}
 }
 

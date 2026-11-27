@@ -1,5 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowDown, ArrowUp, Plus, RefreshCw, RotateCcw, RotateCw, Trash2, Upload, Webhook } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Trash2,
+  Upload,
+  Webhook,
+} from "lucide-react";
 import { ApiError, apiFetch } from "@/lib/api";
 import {
   formatEndpointHealth,
@@ -18,6 +31,22 @@ import type { CredentialView } from "./CredentialsPage";
 
 type WebhookHookState = "stock" | "modified" | "ineligible";
 
+interface WebhookReachabilityResult {
+  callback_url: string;
+  healthz_url: string;
+  reachable: boolean;
+  status_code?: number;
+  latency_ms: number;
+  error?: string;
+}
+
+interface WebhookReachabilityReport {
+  reachable: boolean;
+  reachable_count: number;
+  total_count: number;
+  results: WebhookReachabilityResult[];
+}
+
 interface WebhookHookStatus {
   state: WebhookHookState;
   reason?: string;
@@ -31,6 +60,7 @@ interface WebhookHookStatus {
   backup_present: boolean;
   deployed_urls?: string[];
   token_in_sync?: boolean;
+  reachability?: WebhookReachabilityReport;
 }
 
 export interface EndpointStatus {
@@ -89,9 +119,11 @@ export function RouterSettingsPage({
   const [whSecret, setWhSecret] = useState("");
   const [whURLsText, setWhURLsText] = useState("");
   const [whLoading, setWhLoading] = useState(false);
-  const [whWorking, setWhWorking] = useState<"deploy" | "restore" | "rotate" | null>(null);
+  const [whWorking, setWhWorking] = useState<"check" | "deploy" | "restore" | "rotate" | null>(null);
   const [whError, setWhError] = useState("");
   const [whNotice, setWhNotice] = useState("");
+  const [whReachability, setWhReachability] = useState<WebhookReachabilityReport | null>(null);
+  const [whDeployBlocked, setWhDeployBlocked] = useState(false);
   const [hookStatus, setHookStatus] = useState<WebhookHookStatus | null>(null);
 
   const loadCreds = useCallback(async () => {
@@ -189,10 +221,28 @@ export function RouterSettingsPage({
     return null;
   };
 
+  const extractReachabilityFromApiError = (err: unknown): WebhookReachabilityReport | null => {
+    if (err instanceof ApiError && err.data && typeof err.data === "object" && "reachability" in err.data) {
+      const candidate = (err.data as { reachability?: WebhookReachabilityReport }).reachability;
+      if (candidate && typeof candidate.reachable === "boolean" && Array.isArray(candidate.results)) {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
+  const parseCallbackURLs = () =>
+    whURLsText
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
   const loadWebhookState = async () => {
     setWhLoading(true);
     setWhError("");
     setWhNotice("");
+    setWhReachability(null);
+    setWhDeployBlocked(false);
     setHookStatus(null);
     let savedURLs: string[] = [];
     try {
@@ -227,6 +277,30 @@ export function RouterSettingsPage({
     void loadWebhookState();
   };
 
+  const checkHookReachability = async () => {
+    const urls = parseCallbackURLs();
+    if (urls.length === 0) {
+      setWhError("Enter at least one callback URL before checking reachability.");
+      return;
+    }
+    setWhWorking("check");
+    setWhError("");
+    setWhNotice("");
+    setWhDeployBlocked(false);
+    try {
+      const report = await apiFetch<WebhookReachabilityReport>("/api/router/webhook/check", {
+        method: "POST",
+        body: JSON.stringify({ urls }),
+      });
+      setWhReachability(report);
+    } catch (e) {
+      setWhReachability(null);
+      setWhError(e instanceof Error ? e.message : "Failed to check callback URL reachability from router");
+    } finally {
+      setWhWorking(null);
+    }
+  };
+
   const rotateSecret = async () => {
     setWhWorking("rotate");
     setWhError("");
@@ -254,10 +328,7 @@ export function RouterSettingsPage({
   };
 
   const deployHook = async () => {
-    const urls = whURLsText
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const urls = parseCallbackURLs();
     if (urls.length === 0) {
       setWhError("Enter at least one callback URL before deploying.");
       return;
@@ -266,12 +337,14 @@ export function RouterSettingsPage({
     setWhWorking("deploy");
     setWhError("");
     setWhNotice("");
+    setWhDeployBlocked(false);
     try {
       const st = await apiFetch<WebhookHookStatus>("/api/router/webhook/deploy", {
         method: "POST",
         body: JSON.stringify({ urls }),
       });
       setHookStatus(st);
+      setWhReachability(st.reachability ?? null);
       if (st.deployed_urls && st.deployed_urls.length > 0) {
         setWhURLsText(st.deployed_urls.join("\n"));
       }
@@ -283,7 +356,13 @@ export function RouterSettingsPage({
     } catch (e) {
       const fresh = extractStatusFromApiError(e);
       if (fresh) setHookStatus(fresh);
-      setWhError(e instanceof Error ? e.message : "Failed to deploy webhook hook");
+      const reach = extractReachabilityFromApiError(e);
+      if (reach) {
+        setWhReachability(reach);
+        setWhDeployBlocked(true);
+      } else {
+        setWhError(e instanceof Error ? e.message : "Failed to deploy webhook hook");
+      }
     } finally {
       setWhWorking(null);
     }
@@ -293,6 +372,8 @@ export function RouterSettingsPage({
     setWhWorking("restore");
     setWhError("");
     setWhNotice("");
+    setWhReachability(null);
+    setWhDeployBlocked(false);
     try {
       const st = await apiFetch<WebhookHookStatus>("/api/router/webhook/restore", {
         method: "POST",
@@ -576,37 +657,138 @@ export function RouterSettingsPage({
                     <Textarea
                       rows={3}
                       value={whURLsText}
-                      onChange={(e) => setWhURLsText(e.target.value)}
+                      onChange={(e) => {
+                        setWhURLsText(e.target.value);
+                        setWhReachability(null);
+                        setWhDeployBlocked(false);
+                      }}
                       className="font-mono text-xs"
                       disabled={whWorking !== null}
                     />
+                    <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Before deploying, Mudi 7 tests each URL&apos;s <code className="font-mono">/healthz</code>{" "}
+                      endpoint over SSH. Use an address directly reachable from Mudi 7 (for example a Tailscale IP if
+                      Dashboard sits behind a 3rd-party router).
+                    </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                    {hookStatus.state === "stock" && (
-                      <Button size="sm" onClick={deployHook} disabled={whWorking !== null}>
-                        <Upload className="h-3.5 w-3.5" />
-                        {whWorking === "deploy" ? "Deploying..." : "Deploy Hook"}
-                      </Button>
-                    )}
+                  {whReachability && (
+                    <div
+                      className={
+                        !whReachability.reachable
+                          ? "space-y-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200"
+                          : whReachability.reachable_count < whReachability.total_count
+                            ? "space-y-2.5 rounded-lg border border-amber-200 bg-amber-50/80 p-3.5 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/25 dark:text-amber-200"
+                            : "space-y-2.5 rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-950/30 dark:text-emerald-200"
+                      }
+                    >
+                      <div className="flex items-start gap-2">
+                        {!whReachability.reachable || whReachability.reachable_count < whReachability.total_count ? (
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                        ) : (
+                          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        )}
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="font-medium">
+                            {!whReachability.reachable
+                              ? whDeployBlocked
+                                ? "Deployment aborted: Mudi 7 cannot reach Dashboard /healthz"
+                                : "Warning: Mudi 7 cannot reach Dashboard /healthz"
+                              : whReachability.reachable_count < whReachability.total_count
+                                ? `Partial reachability (${whReachability.reachable_count}/${whReachability.total_count} callback URLs reachable from Mudi 7)`
+                                : `Router reachability verified (${whReachability.reachable_count}/${whReachability.total_count})`}
+                          </div>
+                          {!whReachability.reachable && (
+                            <p className="text-[11px] leading-relaxed opacity-90">
+                              {whDeployBlocked
+                                ? "No configured callback URL was reachable from Mudi 7 over SSH, so router files were not modified. "
+                                : "No configured callback URL was reachable from Mudi 7 over SSH; deployment will be blocked until at least one URL succeeds. "}
+                              When Dashboard runs behind a 3rd-party router downstream of Mudi 7, Mudi 7 cannot connect
+                              back to its local LAN IP—enter a Tailscale IP or another router-reachable address and
+                              retry.
+                            </p>
+                          )}
+                          {whReachability.reachable &&
+                            whReachability.reachable_count < whReachability.total_count && (
+                              <p className="text-[11px] leading-relaxed opacity-90">
+                                At least one callback URL succeeded from Mudi 7, so the hook can wake Dashboard via the
+                                reachable path(s) while skipping unreachable entries.
+                              </p>
+                            )}
+                        </div>
+                      </div>
 
-                    {hookStatus.state === "modified" && (
-                      <>
-                        <Button
-                          size="sm"
-                          variant="destructive"
-                          onClick={restoreHook}
-                          disabled={whWorking !== null}
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          {whWorking === "restore" ? "Restoring..." : "Restore"}
-                        </Button>
+                      <div className="space-y-1.5 border-t border-current/15 pt-2">
+                        {whReachability.results.map((item, idx) => (
+                          <div
+                            key={`${item.callback_url}-${idx}`}
+                            className="space-y-0.5 rounded-md bg-white/60 px-2.5 py-1.5 dark:bg-slate-950/40"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="break-all font-mono text-[11px] text-slate-800 dark:text-slate-200">
+                                {item.healthz_url}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <Badge variant={item.reachable ? "success" : "warning"}>
+                                  {item.reachable
+                                    ? `Reachable${item.status_code ? ` (${item.status_code})` : ""}`
+                                    : item.status_code
+                                      ? `HTTP ${item.status_code}`
+                                      : "Unreachable"}
+                                </Badge>
+                                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                  {item.latency_ms} ms
+                                </span>
+                              </div>
+                            </div>
+                            {item.error && (
+                              <div className="break-all font-mono text-[11px] text-amber-800 dark:text-amber-300">
+                                {item.error}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={checkHookReachability}
+                      disabled={whWorking !== null}
+                    >
+                      <Activity className={`h-3.5 w-3.5 ${whWorking === "check" ? "animate-pulse" : ""}`} />
+                      {whWorking === "check" ? "Checking..." : "Check Reachability"}
+                    </Button>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {hookStatus.state === "stock" && (
                         <Button size="sm" onClick={deployHook} disabled={whWorking !== null}>
                           <Upload className="h-3.5 w-3.5" />
-                          {whWorking === "deploy" ? "Updating..." : "Update Hook"}
+                          {whWorking === "deploy" ? "Checking & Deploying..." : "Deploy Hook"}
                         </Button>
-                      </>
-                    )}
+                      )}
+
+                      {hookStatus.state === "modified" && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            onClick={restoreHook}
+                            disabled={whWorking !== null}
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            {whWorking === "restore" ? "Restoring..." : "Restore"}
+                          </Button>
+                          <Button size="sm" onClick={deployHook} disabled={whWorking !== null}>
+                            <Upload className="h-3.5 w-3.5" />
+                            {whWorking === "deploy" ? "Checking & Updating..." : "Update Hook"}
+                          </Button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 </>
               )}

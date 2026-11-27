@@ -1,13 +1,16 @@
 package router
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"path"
 	"strconv"
@@ -32,23 +35,45 @@ const (
 	HookBaselineStock   = "stock"
 	HookBaselinePatched = "sms-email-forward-format"
 
-	maxHookProbeFileBytes = 1024 * 1024
+	maxHookProbeFileBytes     = 1024 * 1024
+	healthzProbeMaxBytes      = 64 * 1024
+	healthzProbePerURLTimeout = 8 * time.Second
+	defaultHealthzProbeCmd    = `if [ -x /usr/bin/timeout ]; then exec /usr/bin/timeout 6 /usr/bin/curl -sS -i --connect-timeout 2 --max-time 4 -K -; else exec /usr/bin/curl -sS -i --connect-timeout 2 --max-time 4 -K -; fi`
 )
+
+// HookReachabilityResult describes the router-side /healthz probe result for a single callback URL.
+type HookReachabilityResult struct {
+	CallbackURL string `json:"callback_url"`
+	HealthzURL  string `json:"healthz_url"`
+	Reachable   bool   `json:"reachable"`
+	StatusCode  int    `json:"status_code,omitempty"`
+	LatencyMS   int64  `json:"latency_ms"`
+	Error       string `json:"error,omitempty"`
+}
+
+// HookReachabilityReport summarizes router-side /healthz reachability across all ordered callback URLs.
+type HookReachabilityReport struct {
+	Reachable      bool                     `json:"reachable"`
+	ReachableCount int                      `json:"reachable_count"`
+	TotalCount     int                      `json:"total_count"`
+	Results        []HookReachabilityResult `json:"results"`
+}
 
 // HookStatus describes the live router file inspection result for the inbound SMS wakeup hook.
 type HookStatus struct {
-	State             string   `json:"state"`
-	Reason            string   `json:"reason,omitempty"`
-	Baseline          string   `json:"baseline,omitempty"`
-	FirmwareVersion   string   `json:"firmware_version,omitempty"`
-	RomForwardSHA256  string   `json:"rom_forward_sha256,omitempty"`
-	ForwardSHA256     string   `json:"forward_sha256,omitempty"`
-	ExpectedStockSHA  string   `json:"expected_stock_sha256"`
-	ExpectedPatchSHA  string   `json:"expected_patched_sha256"`
-	HookScriptPresent bool     `json:"hook_script_present"`
-	BackupPresent     bool     `json:"backup_present"`
-	DeployedURLs      []string `json:"deployed_urls,omitempty"`
-	TokenInSync       *bool    `json:"token_in_sync,omitempty"`
+	State             string                  `json:"state"`
+	Reason            string                  `json:"reason,omitempty"`
+	Baseline          string                  `json:"baseline,omitempty"`
+	FirmwareVersion   string                  `json:"firmware_version,omitempty"`
+	RomForwardSHA256  string                  `json:"rom_forward_sha256,omitempty"`
+	ForwardSHA256     string                  `json:"forward_sha256,omitempty"`
+	ExpectedStockSHA  string                  `json:"expected_stock_sha256"`
+	ExpectedPatchSHA  string                  `json:"expected_patched_sha256"`
+	HookScriptPresent bool                    `json:"hook_script_present"`
+	BackupPresent     bool                    `json:"backup_present"`
+	DeployedURLs      []string                `json:"deployed_urls,omitempty"`
+	TokenInSync       *bool                   `json:"token_in_sync,omitempty"`
+	Reachability      *HookReachabilityReport `json:"reachability,omitempty"`
 }
 
 // HookValidationError indicates invalid operator input such as malformed callback URLs.
@@ -66,25 +91,36 @@ type HookStateError struct {
 
 func (e *HookStateError) Error() string { return e.Message }
 
+// HookReachabilityError indicates that the router could not reach any configured callback /healthz URL.
+type HookReachabilityError struct {
+	Message      string
+	Reachability HookReachabilityReport
+	Status       HookStatus
+}
+
+func (e *HookReachabilityError) Error() string { return e.Message }
+
 type hookTargetConfig struct {
-	romForwardPath string
-	forwardPath    string
-	backupPath     string
-	hookScriptPath string
-	glVersionPath  string
-	stockSHA256    string
-	patchedSHA256  string
+	romForwardPath  string
+	forwardPath     string
+	backupPath      string
+	hookScriptPath  string
+	glVersionPath   string
+	stockSHA256     string
+	patchedSHA256   string
+	healthzProbeCmd string
 }
 
 func defaultHookTargetConfig() hookTargetConfig {
 	return hookTargetConfig{
-		romForwardPath: "/rom/etc/forward",
-		forwardPath:    "/etc/forward",
-		backupPath:     "/etc/forward.pre-mudi-dashboard",
-		hookScriptPath: "/etc/mudi7-dashboard-hook.sh",
-		glVersionPath:  "/etc/glversion",
-		stockSHA256:    KnownStockForwardSHA256,
-		patchedSHA256:  KnownPatchedForwardSHA256,
+		romForwardPath:  "/rom/etc/forward",
+		forwardPath:     "/etc/forward",
+		backupPath:      "/etc/forward.pre-mudi-dashboard",
+		hookScriptPath:  "/etc/mudi7-dashboard-hook.sh",
+		glVersionPath:   "/etc/glversion",
+		stockSHA256:     KnownStockForwardSHA256,
+		patchedSHA256:   KnownPatchedForwardSHA256,
+		healthzProbeCmd: defaultHealthzProbeCmd,
 	}
 }
 
@@ -139,8 +175,22 @@ func (m *HookManager) Inspect(ctx context.Context) (HookStatus, error) {
 	return classifyHookState(snap, secret, m.target), nil
 }
 
-// Deploy installs the inbound SMS wakeup hook (when stock) or updates the deployed hook script
-// (when modified) over SSH, refusing ineligible router states without touching device files.
+// CheckReachability tests over SSH whether the Mudi 7 router can reach the Dashboard /healthz URL
+// derived from each configured callback URL.
+func (m *HookManager) CheckReachability(ctx context.Context, urls []string) (HookReachabilityReport, error) {
+	if m.connector == nil {
+		return HookReachabilityReport{}, ErrNoRouterEndpoint
+	}
+	cleanURLs, err := NormalizeHookURLs(urls)
+	if err != nil {
+		return HookReachabilityReport{}, err
+	}
+	return m.checkReachabilityNormalized(ctx, cleanURLs)
+}
+
+// Deploy verifies router file eligibility and router-to-dashboard /healthz reachability over SSH,
+// then installs the inbound SMS wakeup hook (when stock) or updates the deployed hook script
+// (when modified), refusing ineligible or unreachable targets without touching device files.
 func (m *HookManager) Deploy(ctx context.Context, urls []string) (HookStatus, error) {
 	if m.connector == nil {
 		return HookStatus{}, ErrNoRouterEndpoint
@@ -173,6 +223,18 @@ func (m *HookManager) Deploy(ctx context.Context, urls []string) (HookStatus, er
 		}
 	}
 
+	reachability, err := m.checkReachabilityNormalized(ctx, cleanURLs)
+	if err != nil {
+		return HookStatus{}, err
+	}
+	if !reachability.Reachable {
+		return st, &HookReachabilityError{
+			Message:      fmt.Sprintf("router could not reach any callback /healthz URL (%d/%d reachable); deployment aborted", reachability.ReachableCount, reachability.TotalCount),
+			Reachability: reachability,
+			Status:       st,
+		}
+	}
+
 	expectedCurSHA := sha256Hex(snap.forward.content)
 	if err := m.writeHookScript(ctx, expectedCurSHA, hookScript); err != nil {
 		return m.handleMutationError(ctx, secret, err)
@@ -198,7 +260,9 @@ func (m *HookManager) Deploy(ctx context.Context, urls []string) (HookStatus, er
 	if err != nil {
 		return HookStatus{}, err
 	}
-	return classifyHookState(postSnap, secret, m.target), nil
+	postSt := classifyHookState(postSnap, secret, m.target)
+	postSt.Reachability = &reachability
+	return postSt, nil
 }
 
 // Restore surgically restores /etc/forward from its verified pre-hook backup and removes
@@ -620,6 +684,180 @@ func classifyHookState(snap routerFileSnapshot, currentSecret string, cfg hookTa
 		st.Reason = "Inbound SMS webhook hook is deployed and active on the router."
 	}
 	return st
+}
+
+// DeriveHealthzURL converts an inbound SMS webhook callback URL into its corresponding
+// Dashboard /healthz URL, preserving any reverse-proxy path prefix before /api/webhooks/router/sms.
+func DeriveHealthzURL(callbackURL string) (string, error) {
+	probeURL, _, err := deriveHealthzURLs(callbackURL)
+	return probeURL, err
+}
+
+func deriveHealthzURLs(callbackURL string) (probeURL string, displayURL string, err error) {
+	raw := strings.TrimSpace(callbackURL)
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", "", &HookValidationError{Message: fmt.Sprintf("invalid callback URL %q: must be an http:// or https:// URL with a host", raw)}
+	}
+	hz := *parsed
+	p := strings.TrimSuffix(hz.Path, "/")
+	const smsWebhookPath = "/api/webhooks/router/sms"
+	if strings.HasSuffix(p, smsWebhookPath) {
+		prefix := strings.TrimRight(strings.TrimSuffix(p, smsWebhookPath), "/")
+		hz.Path = prefix + "/healthz"
+	} else {
+		hz.Path = "/healthz"
+	}
+	hz.RawPath = ""
+	hz.RawQuery = ""
+	hz.Fragment = ""
+	probe := hz.String()
+	display := probe
+	if hz.User != nil {
+		display = hz.Redacted()
+	}
+	return probe, display, nil
+}
+
+func (m *HookManager) checkReachabilityNormalized(ctx context.Context, cleanURLs []string) (HookReachabilityReport, error) {
+	report := HookReachabilityReport{
+		TotalCount: len(cleanURLs),
+		Results:    make([]HookReachabilityResult, 0, len(cleanURLs)),
+	}
+	memo := make(map[string]HookReachabilityResult, len(cleanURLs))
+
+	for _, cbURL := range cleanURLs {
+		probeURL, displayHealthzURL, err := deriveHealthzURLs(cbURL)
+		if err != nil {
+			return HookReachabilityReport{}, err
+		}
+		if prev, ok := memo[probeURL]; ok {
+			cp := prev
+			cp.CallbackURL = redactCallbackDisplayURL(cbURL)
+			cp.HealthzURL = displayHealthzURL
+			if cp.Reachable {
+				report.ReachableCount++
+			}
+			report.Results = append(report.Results, cp)
+			continue
+		}
+
+		res, err := m.probeHealthzURL(ctx, cbURL)
+		if err != nil {
+			return HookReachabilityReport{}, err
+		}
+		memo[probeURL] = res
+		if res.Reachable {
+			report.ReachableCount++
+		}
+		report.Results = append(report.Results, res)
+	}
+	report.Reachable = report.ReachableCount > 0
+	return report, nil
+}
+
+func (m *HookManager) probeHealthzURL(ctx context.Context, callbackURL string) (HookReachabilityResult, error) {
+	probeURL, displayHealthzURL, err := deriveHealthzURLs(callbackURL)
+	if err != nil {
+		return HookReachabilityResult{}, err
+	}
+	displayCallbackURL := redactCallbackDisplayURL(callbackURL)
+
+	curlCfg, err := buildCurlProbeConfig(HTTPProbeRequest{
+		Method: http.MethodGet,
+		URL:    probeURL,
+	})
+	if err != nil {
+		return HookReachabilityResult{}, &HookValidationError{Message: fmt.Sprintf("invalid healthz URL derived from %q: %v", displayCallbackURL, err)}
+	}
+
+	probeCmd := m.target.healthzProbeCmd
+	if probeCmd == "" {
+		probeCmd = defaultHealthzProbeCmd
+	}
+
+	perURLCtx, cancel := context.WithTimeout(ctx, healthzProbePerURLTimeout)
+	defer cancel()
+
+	start := time.Now()
+	stdout, stderr, _, _, exitCode, runErr := m.connector.OpenShellSession(perURLCtx, probeCmd, strings.NewReader(curlCfg), healthzProbeMaxBytes)
+	latencyMS := time.Since(start).Milliseconds()
+
+	res := HookReachabilityResult{
+		CallbackURL: displayCallbackURL,
+		HealthzURL:  displayHealthzURL,
+		LatencyMS:   latencyMS,
+	}
+
+	if exitCode == -1 {
+		return HookReachabilityResult{}, m.formatSSHError("check webhook reachability over SSH", stderr, runErr)
+	}
+	if exitCode == 127 {
+		return HookReachabilityResult{}, fmt.Errorf("check webhook reachability over SSH: /usr/bin/curl is not available on target router")
+	}
+	if exitCode != 0 {
+		res.Error = m.formatHealthzCurlError(stderr, exitCode)
+		return res, nil
+	}
+
+	br := bufio.NewReader(bytes.NewReader(stdout))
+	statusCode, contentEncoding, hdrErr := parseHTTPResponseHeaders(br)
+	if hdrErr != nil || statusCode <= 0 {
+		res.Error = "invalid HTTP response from /healthz"
+		return res, nil
+	}
+	res.StatusCode = statusCode
+	if statusCode != http.StatusOK {
+		res.Error = fmt.Sprintf("HTTP %d from /healthz (expected 200 OK)", statusCode)
+		return res, nil
+	}
+
+	body, _, bodyErr := ReadProbeBody(br, contentEncoding)
+	if bodyErr != nil || !isValidHealthzBody(body) {
+		res.Error = `unexpected /healthz response body (expected Dashboard JSON {"status":"ok"})`
+		return res, nil
+	}
+
+	res.Reachable = true
+	return res, nil
+}
+
+func (m *HookManager) formatHealthzCurlError(stderr []byte, exitCode int) string {
+	msg := strings.TrimSpace(string(stderr))
+	if msg != "" {
+		lines := strings.Split(msg, "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			if trimmed := strings.TrimSpace(lines[i]); trimmed != "" {
+				msg = trimmed
+				break
+			}
+		}
+		if m.redactor != nil {
+			msg = m.redactor.ScrubString(msg)
+		}
+		return msg
+	}
+	if exitCode == 124 || exitCode == 143 {
+		return "connection timed out on router"
+	}
+	return fmt.Sprintf("curl exited with status %d", exitCode)
+}
+
+func isValidHealthzBody(body string) bool {
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		return false
+	}
+	return payload.Status == "ok"
+}
+
+func redactCallbackDisplayURL(raw string) string {
+	if parsed, err := url.Parse(raw); err == nil && parsed.User != nil {
+		return parsed.Redacted()
+	}
+	return raw
 }
 
 // NormalizeHookURLs trims, validates, and deduplicates ordered callback URLs.
