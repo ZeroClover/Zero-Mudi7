@@ -7,8 +7,7 @@ import (
 )
 
 const (
-	TypeSSH     = "ssh"
-	TypeWebhook = "webhook"
+	TypeSSH = "ssh"
 
 	ModeInherit = "inherit"
 	ModeReplace = "replace"
@@ -75,47 +74,23 @@ type SSHSecret struct {
 	Passphrase string `json:"passphrase,omitempty"`
 }
 
-// WebhookConfig stores non-secret webhook HTTP template settings.
-type WebhookConfig struct {
-	Method       string            `json:"method"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	BodyTemplate string            `json:"body_template,omitempty"`
-}
-
-// WebhookSecret stores encrypted webhook URL, auth credentials, and secret headers.
-type WebhookSecret struct {
-	URL           string            `json:"url"`
-	AuthType      string            `json:"auth_type"` // none | bearer | basic | header
-	Token         string            `json:"token,omitempty"`
-	BasicUser     string            `json:"basic_user,omitempty"`
-	BasicPass     string            `json:"basic_pass,omitempty"`
-	SecretHeaders map[string]string `json:"secret_headers,omitempty"`
-}
-
-// SecretMeta describes non-sensitive presence flags and fingerprints exposed in API responses.
+// SecretMeta describes non-sensitive SSH secret presence flags and fingerprints exposed in API responses.
 type SecretMeta struct {
-	HasPassword             bool     `json:"has_password,omitempty"`
-	HasPrivateKey           bool     `json:"has_private_key,omitempty"`
-	HasPassphrase           bool     `json:"has_passphrase,omitempty"`
-	PublicKeyFingerprint    string   `json:"public_key_fingerprint,omitempty"`
-	KnownHostKeyFingerprint string   `json:"known_host_key_fingerprint,omitempty"`
-	HasURL                  bool     `json:"has_url,omitempty"`
-	URLPreview              string   `json:"url_preview,omitempty"`
-	AuthType                string   `json:"auth_type,omitempty"`
-	HasToken                bool     `json:"has_token,omitempty"`
-	BasicUser               string   `json:"basic_user,omitempty"`
-	HasBasicPass            bool     `json:"has_basic_pass,omitempty"`
-	SecretHeaderKeys        []string `json:"secret_header_keys,omitempty"`
+	HasPassword             bool   `json:"has_password,omitempty"`
+	HasPrivateKey           bool   `json:"has_private_key,omitempty"`
+	HasPassphrase           bool   `json:"has_passphrase,omitempty"`
+	PublicKeyFingerprint    string `json:"public_key_fingerprint,omitempty"`
+	KnownHostKeyFingerprint string `json:"known_host_key_fingerprint,omitempty"`
 }
 
-// Reference identifies a consumer referencing a credential.
+// Reference identifies an active consumer referencing an SSH credential.
 type Reference struct {
 	Kind string `json:"kind"` // router_endpoint | automation_rule
 	ID   string `json:"id"`
 	Name string `json:"name"`
 }
 
-// CredentialView is the safe write-only-secret API representation of a credential.
+// CredentialView is the safe write-only-secret API representation of an SSH credential.
 type CredentialView struct {
 	ID         string          `json:"id"`
 	Name       string          `json:"name"`
@@ -129,14 +104,12 @@ type CredentialView struct {
 
 // SaveRequest represents POST /api/credentials (create or duplicate) and PUT /api/credentials/:id.
 type SaveRequest struct {
-	Name               string                 `json:"name"`
-	Type               string                 `json:"type"`
-	SourceCredentialID string                 `json:"source_credential_id,omitempty"`
-	SSHConfig          *SSHConfig             `json:"ssh_config,omitempty"`
-	SSHSecrets         *SSHSecretsInput       `json:"ssh_secrets,omitempty"`
-	WebhookConfig      *WebhookConfig         `json:"webhook_config,omitempty"`
-	WebhookSecrets     *WebhookSecretsInput   `json:"webhook_secrets,omitempty"`
-	ResetHostKey       bool                   `json:"reset_host_key,omitempty"`
+	Name               string           `json:"name"`
+	Type               string           `json:"type"`
+	SourceCredentialID string           `json:"source_credential_id,omitempty"`
+	SSHConfig          *SSHConfig       `json:"ssh_config,omitempty"`
+	SSHSecrets         *SSHSecretsInput `json:"ssh_secrets,omitempty"`
+	ResetHostKey       bool             `json:"reset_host_key,omitempty"`
 }
 
 // SSHSecretsInput describes SSH secret updates with inherit/replace/clear modes.
@@ -146,35 +119,22 @@ type SSHSecretsInput struct {
 	Passphrase *SecretInput `json:"passphrase,omitempty"`
 }
 
-// WebhookSecretsInput describes Webhook secret updates with inherit/replace/clear modes.
-type WebhookSecretsInput struct {
-	URL           *SecretInput            `json:"url,omitempty"`
-	AuthType      string                  `json:"auth_type,omitempty"`
-	Token         *SecretInput            `json:"token,omitempty"`
-	BasicUser     *string                 `json:"basic_user,omitempty"`
-	BasicPass     *SecretInput            `json:"basic_pass,omitempty"`
-	SecretHeaders map[string]*SecretInput `json:"secret_headers,omitempty"`
-}
-
 // DecryptedCredential is used strictly server-side by connectors, testers, and action runners.
 type DecryptedCredential struct {
-	ID            string
-	Name          string
-	Type          string
-	SSHConfig     *SSHConfig
-	SSHSecret     *SSHSecret
-	WebhookConfig *WebhookConfig
-	WebhookSecret *WebhookSecret
-	SecretMeta    SecretMeta
-	CreatedAt     string
-	UpdatedAt     string
+	ID         string
+	Name       string
+	Type       string
+	SSHConfig  *SSHConfig
+	SSHSecret  *SSHSecret
+	SecretMeta SecretMeta
+	CreatedAt  string
+	UpdatedAt  string
 }
 
-// TestResult reports live SSH or Webhook test outcomes without exposing secret URLs or tokens.
+// TestResult reports live SSH test outcomes without exposing secrets.
 type TestResult struct {
 	OK                 bool   `json:"ok"`
 	RTTMS              int64  `json:"rtt_ms"`
-	StatusCode         int    `json:"status_code,omitempty"`
 	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
 	HostKeyPinned      bool   `json:"host_key_pinned,omitempty"`
 	Message            string `json:"message,omitempty"`

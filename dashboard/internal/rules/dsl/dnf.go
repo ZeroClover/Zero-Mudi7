@@ -23,21 +23,28 @@ type DNFGroup struct {
 
 // DNFModel is the structured bidirectional representation used by the Visual Expression Builder.
 type DNFModel struct {
-	Groups []DNFGroup `json:"groups"`
+	MatchAll bool       `json:"match_all,omitempty"`
+	Groups   []DNFGroup `json:"groups"`
 }
 
 // ParseResponse is returned by POST /api/rules/parse.
 type ParseResponse struct {
-	Valid               bool        `json:"valid"`
-	IsDNF               bool        `json:"is_dnf"`
-	NormalizedExpression string     `json:"normalized_expression,omitempty"`
-	DNF                 *DNFModel   `json:"dnf,omitempty"`
-	Diagnostic          *Diagnostic `json:"diagnostic,omitempty"`
+	Valid                bool        `json:"valid"`
+	IsDNF                bool        `json:"is_dnf"`
+	NormalizedExpression string      `json:"normalized_expression,omitempty"`
+	DNF                  *DNFModel   `json:"dnf,omitempty"`
+	Diagnostic           *Diagnostic `json:"diagnostic,omitempty"`
 }
 
 // ToDNF converts a parsed AST into a Visual Builder DNFModel if it strictly conforms to DNF
-// (OR of ANDs of normalized leaf predicates). Returns (nil, false) for nested non-DNF trees.
+// (unconditional `true`, or OR of ANDs of normalized leaf predicates). Returns (nil, false) for nested non-DNF trees.
 func ToDNF(root Node) (*DNFModel, bool) {
+	if lit, ok := unwrapParens(root).(*LiteralNode); ok && lit.Type == TypeBool {
+		if b, ok := lit.Value.(bool); ok && b {
+			return &DNFModel{MatchAll: true, Groups: []DNFGroup{}}, true
+		}
+		return nil, false
+	}
 	orBranches := flattenLogical(root, "or")
 	groups := make([]DNFGroup, 0, len(orBranches))
 	for _, br := range orBranches {
@@ -144,8 +151,24 @@ func extractFieldOrTransform(n Node) (field string, transform string, ok bool) {
 	}
 }
 
-// FromDNF serializes a Visual Builder DNFModel into a canonical wirefilter expression and validates it.
+// FromDNF serializes a Visual Builder DNFModel into a canonical wirefilter expression using legacy inbound_sms defaults.
 func FromDNF(model DNFModel) (string, *Diagnostic) {
+	return FromDNFForContext(model, ParseContext{
+		Kind:                 KindTrigger,
+		TriggerSource:        TriggerSourceInboundSMS,
+		SkipOutboundIDLookup: true,
+	})
+}
+
+// FromDNFForContext serializes a Visual Builder DNFModel into a canonical wirefilter expression
+// and validates it against the supplied ParseContext.
+func FromDNFForContext(model DNFModel, pctx ParseContext) (string, *Diagnostic) {
+	if model.MatchAll {
+		if _, diag := ParseForContext("true", pctx); diag != nil {
+			return "", diag
+		}
+		return "true", nil
+	}
 	if len(model.Groups) == 0 {
 		return "", &Diagnostic{Message: "at least one OR group is required"}
 	}
@@ -169,7 +192,7 @@ func FromDNF(model DNFModel) (string, *Diagnostic) {
 		groupStrs = append(groupStrs, joined)
 	}
 	expr := strings.Join(groupStrs, " or ")
-	if _, diag := Parse(expr); diag != nil {
+	if _, diag := ParseForContext(expr, pctx); diag != nil {
 		return "", diag
 	}
 	return expr, nil
@@ -180,10 +203,12 @@ func formatDNFLeaf(lf DNFLeaf) (string, error) {
 	if lf.Transform != "" {
 		lhs = fmt.Sprintf("%s(%s)", lf.Transform, lf.Field)
 	}
-	var core string
 	switch lf.Operator {
 	case "bool":
-		core = lhs
+		if lf.Negated {
+			return "not " + lhs, nil
+		}
+		return lhs, nil
 	case "in":
 		items, ok := toAnySlice(lf.Value)
 		if !ok || len(items) == 0 {
@@ -193,20 +218,23 @@ func formatDNFLeaf(lf DNFLeaf) (string, error) {
 		for _, it := range items {
 			parts = append(parts, formatLiteral(it))
 		}
-		core = fmt.Sprintf("%s in {%s}", lhs, strings.Join(parts, " "))
+		if lf.Negated {
+			return fmt.Sprintf("%s not in {%s}", lhs, strings.Join(parts, " ")), nil
+		}
+		return fmt.Sprintf("%s in {%s}", lhs, strings.Join(parts, " ")), nil
 	case "matches":
 		strVal := fmt.Sprintf("%v", lf.Value)
-		core = fmt.Sprintf("%s matches %s", lhs, formatRegexLiteral(strVal))
-	default:
-		core = fmt.Sprintf("%s %s %s", lhs, lf.Operator, formatLiteral(lf.Value))
-	}
-	if lf.Negated {
-		if lf.Operator == "bool" {
-			return "not " + core, nil
+		if lf.Negated {
+			return fmt.Sprintf("%s not matches %s", lhs, formatRegexLiteral(strVal)), nil
 		}
-		return fmt.Sprintf("not (%s)", core), nil
+		return fmt.Sprintf("%s matches %s", lhs, formatRegexLiteral(strVal)), nil
+	default:
+		core := fmt.Sprintf("%s %s %s", lhs, lf.Operator, formatLiteral(lf.Value))
+		if lf.Negated {
+			return fmt.Sprintf("not (%s)", core), nil
+		}
+		return core, nil
 	}
-	return core, nil
 }
 
 func formatLiteral(v any) string {

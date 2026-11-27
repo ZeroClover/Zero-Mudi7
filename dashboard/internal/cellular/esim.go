@@ -2,6 +2,7 @@ package cellular
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -23,7 +24,10 @@ func (c *Collector) RefreshESIM(ctx context.Context) (*ESIMStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	status := ParseESIMResponse(string(out), true, time.Now().UTC())
+	status, err := ParseESIMResponse(string(out), true, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
 
 	c.registerSensitiveESIM(status)
 	c.mu.Lock()
@@ -59,7 +63,9 @@ func (c *Collector) registerSensitiveESIM(status *ESIMStatus) {
 }
 
 // ParseESIMResponse parses modem.get_profile_info and optional LPA info2 JSON outputs.
-func ParseESIMResponse(raw string, enabled bool, now time.Time) *ESIMStatus {
+// Returns an explicit error whenever PROFILE_INFO is unreadable, returns a non-zero err_code
+// (e.g. err_code 20002057 in Physical SIM mode), or omits/nulls profile_list.
+func ParseESIMResponse(raw string, enabled bool, now time.Time) (*ESIMStatus, error) {
 	sections := splitSections(raw)
 	st := &ESIMStatus{
 		Supported:         true,
@@ -78,44 +84,63 @@ func ParseESIMResponse(raw string, enabled bool, now time.Time) *ESIMStatus {
 		Enable  int    `json:"enable"`
 		Enabled bool   `json:"enabled"`
 	}
-	var profWrap struct {
-		Result struct {
-			EID             string       `json:"eid"`
-			ICCID           string       `json:"iccid"`
-			ProfileList     []rawProfile `json:"profile_list"`
-			SeedProfileList []rawProfile `json:"seed_profile_list"`
-		} `json:"result"`
+	type rawResult struct {
+		ErrCode         int           `json:"err_code"`
+		ErrMsg          string        `json:"err_msg"`
+		EID             string        `json:"eid"`
+		ICCID           string        `json:"iccid"`
+		ProfileList     *[]rawProfile `json:"profile_list"`
+		SeedProfileList []rawProfile  `json:"seed_profile_list"`
 	}
-	if err := parseSectionJSON(sections["PROFILE_INFO"], &profWrap); err == nil {
-		st.EID = profWrap.Result.EID
-		st.ActiveICCID = profWrap.Result.ICCID
-		for _, p := range profWrap.Result.ProfileList {
-			name := p.Name
-			if name == "" {
-				name = p.Nick
-			}
-			isEnabled := p.Enabled || p.Enable == 1 || p.State == 1 || (st.ActiveICCID != "" && p.ICCID == st.ActiveICCID)
-			st.Profiles = append(st.Profiles, ESIMProfile{
-				Name:    name,
-				ICCID:   p.ICCID,
-				State:   p.State,
-				Enabled: isEnabled,
-			})
+	var profWrap struct {
+		ErrCode int        `json:"err_code"`
+		ErrMsg  string     `json:"err_msg"`
+		Result  *rawResult `json:"result"`
+	}
+	if err := parseSectionJSON(sections["PROFILE_INFO"], &profWrap); err != nil {
+		return nil, fmt.Errorf("esim profile_info unreadable: %w", err)
+	}
+	if profWrap.ErrCode != 0 {
+		return nil, fmt.Errorf("esim profile_info error %d: %s", profWrap.ErrCode, profWrap.ErrMsg)
+	}
+	if profWrap.Result == nil {
+		return nil, errors.New("esim profile_info missing result")
+	}
+	if profWrap.Result.ErrCode != 0 {
+		return nil, fmt.Errorf("esim profile_info error %d: %s", profWrap.Result.ErrCode, profWrap.Result.ErrMsg)
+	}
+	if profWrap.Result.ProfileList == nil {
+		return nil, errors.New("esim profile_info missing profile_list")
+	}
+
+	st.EID = profWrap.Result.EID
+	st.ActiveICCID = profWrap.Result.ICCID
+	for _, p := range *profWrap.Result.ProfileList {
+		name := p.Name
+		if name == "" {
+			name = p.Nick
 		}
-		for _, p := range profWrap.Result.SeedProfileList {
-			name := p.Name
-			if name == "" {
-				name = p.Nick
-			}
-			isEnabled := p.Enabled || p.Enable == 1 || p.State == 1
-			st.SeedProfiles = append(st.SeedProfiles, ESIMProfile{
-				Name:    name,
-				ICCID:   p.ICCID,
-				State:   p.State,
-				Enabled: isEnabled,
-				IsSeed:  true,
-			})
+		isEnabled := p.Enabled || p.Enable == 1 || p.State == 1 || (st.ActiveICCID != "" && p.ICCID == st.ActiveICCID)
+		st.Profiles = append(st.Profiles, ESIMProfile{
+			Name:    name,
+			ICCID:   p.ICCID,
+			State:   p.State,
+			Enabled: isEnabled,
+		})
+	}
+	for _, p := range profWrap.Result.SeedProfileList {
+		name := p.Name
+		if name == "" {
+			name = p.Nick
 		}
+		isEnabled := p.Enabled || p.Enable == 1 || p.State == 1
+		st.SeedProfiles = append(st.SeedProfiles, ESIMProfile{
+			Name:    name,
+			ICCID:   p.ICCID,
+			State:   p.State,
+			Enabled: isEnabled,
+			IsSeed:  true,
+		})
 	}
 
 	var lpa struct {
@@ -139,7 +164,7 @@ func ParseESIMResponse(raw string, enabled bool, now time.Time) *ESIMStatus {
 			st.FreeMemoryDisplay = formatBytes(v)
 		}
 	}
-	return st
+	return st, nil
 }
 
 func formatBytes(b int64) string {

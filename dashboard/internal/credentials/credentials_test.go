@@ -129,12 +129,23 @@ func setupVaultTestEnv(t *testing.T) (*Service, *Handler, *redact.Redactor) {
 	return svc, h, red
 }
 
-func TestCredentialVaultCreateDuplicateAndRedaction(t *testing.T) {
+func TestCredentialVaultSSHOnlyCreateDuplicateAndConflict(t *testing.T) {
 	svc, h, _ := setupVaultTestEnv(t)
 	mux := http.NewServeMux()
 	h.Register(mux)
 
 	keyPEM, _ := genEd25519KeyPEM(t)
+
+	// Reject webhook and any non-ssh type with HTTP 400 Bad Request
+	for _, badType := range []string{"webhook", "api_key"} {
+		badReq := httptest.NewRequest(http.MethodPost, "/api/credentials", bytes.NewBufferString(`{"name":"LegacyWH","type":"`+badType+`"}`))
+		badReq.Header.Set("Content-Type", "application/json")
+		badRec := httptest.NewRecorder()
+		mux.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected HTTP 400 for type=%q on /api/credentials, got %d (%s)", badType, badRec.Code, badRec.Body.String())
+		}
+	}
 
 	// Reject SSH without password or private_key
 	if _, err := svc.Create(SaveRequest{
@@ -191,58 +202,14 @@ func TestCredentialVaultCreateDuplicateAndRedaction(t *testing.T) {
 		t.Fatal("expected private key to be inherited server-side")
 	}
 
-	// Webhook with opaque token-bearing URL and placeholder URL
-	wh1, err := svc.Create(SaveRequest{
-		Name: "Notify Hook",
-		Type: TypeWebhook,
-		WebhookSecrets: &WebhookSecretsInput{
-			URL: &SecretInput{Mode: ModeReplace, Value: "https://hooks.example.com/v1/SYNTHETIC_TOKEN/notify"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("create webhook 1: %v", err)
-	}
-	if wh1.SecretMeta.URLPreview != "https://hooks.example.com/•••" {
-		t.Fatalf("unexpected url_preview: %q", wh1.SecretMeta.URLPreview)
-	}
-
-	whDup, err := svc.Create(SaveRequest{
-		Name:               "Notify Hook Copy",
-		SourceCredentialID: wh1.ID,
-		WebhookSecrets: &WebhookSecretsInput{
-			URL: &SecretInput{Mode: ModeInherit},
-		},
-	})
-	if err != nil {
-		t.Fatalf("duplicate webhook: %v", err)
-	}
-	// API response must never expose plaintext URL or token
-	rawJSON, _ := json.Marshal([]*CredentialView{wh1, whDup})
-	if strings.Contains(string(rawJSON), "SYNTHETIC_TOKEN") || strings.Contains(string(rawJSON), "/notify") {
-		t.Fatalf("API response leaked webhook URL secret: %s", string(rawJSON))
-	}
-
-	// Malformed webhook URL with opaque token must return HTTP 400 without echoing the URL/token
-	badPayload := `{"name":"BadWH","type":"webhook","webhook_secrets":{"url":{"mode":"replace","value":"https://api.example.invalid/botSECRET_OPAQUE_999/%ZZ"}}}`
-	badReq := httptest.NewRequest(http.MethodPost, "/api/credentials", bytes.NewBufferString(badPayload))
-	badReq.Header.Set("Content-Type", "application/json")
-	badRec := httptest.NewRecorder()
-	mux.ServeHTTP(badRec, badReq)
-	if badRec.Code != http.StatusBadRequest {
-		t.Fatalf("expected HTTP 400 on malformed webhook URL, got %d: %s", badRec.Code, badRec.Body.String())
-	}
-	if strings.Contains(badRec.Body.String(), "SECRET_OPAQUE_999") || strings.Contains(badRec.Body.String(), "%ZZ") {
-		t.Fatalf("malformed webhook URL error echoed secret URL in 400 response: %s", badRec.Body.String())
-	}
-
-	// Verify update notification fires and 409 Conflict blocks delete when referenced
+	// Verify update callback fires
 	var updatedID string
 	svc.OnUpdate(func(id string) { updatedID = id })
-	if _, err := svc.Update(wh1.ID, SaveRequest{Name: "Notify Hook Renamed"}); err != nil {
+	if _, err := svc.Update(sshCreated.ID, SaveRequest{Name: "Mudi 7 - LAN Updated"}); err != nil {
 		t.Fatal(err)
 	}
-	if updatedID != wh1.ID {
-		t.Fatalf("expected update callback for %s, got %s", wh1.ID, updatedID)
+	if updatedID != sshCreated.ID {
+		t.Fatalf("expected update callback for %s, got %s", sshCreated.ID, updatedID)
 	}
 
 	// Insert router_endpoint referencing dupSSH -> DELETE returns 409 Conflict
@@ -257,7 +224,7 @@ func TestCredentialVaultCreateDuplicateAndRedaction(t *testing.T) {
 	}
 }
 
-func TestCredentialSSHTOFUHostPinningAndWebhookTestRedaction(t *testing.T) {
+func TestCredentialSSHTOFUHostPinningAndPoolShellValidation(t *testing.T) {
 	svc, _, red := setupVaultTestEnv(t)
 
 	clientKeyPEM, clientSigner := genEd25519KeyPEM(t)
@@ -282,7 +249,7 @@ func TestCredentialSSHTOFUHostPinningAndWebhookTestRedaction(t *testing.T) {
 		t.Fatalf("expected first TOFU SSH test to pass & pin, got res=%+v err=%v", res1, err)
 	}
 
-	// Point another server with different host key at a second port, update host key manually or test mismatch
+	// Mismatched host key rejected
 	host2, port2 := startTestSSHServer(t, hostSigner2, "root", "", clientSigner.PublicKey())
 	pinnedAuthorized := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostSigner1.PublicKey())))
 	if _, err := svc.Update(sshCred.ID, SaveRequest{
@@ -303,42 +270,6 @@ func TestCredentialSSHTOFUHostPinningAndWebhookTestRedaction(t *testing.T) {
 	resAfterReset, err := TestCredential(context.Background(), svc, red, sshCred.ID)
 	if err != nil || !resAfterReset.OK {
 		t.Fatalf("expected test after host key reset to succeed, got %+v err=%v", resAfterReset, err)
-	}
-
-	// Webhook test success + error redaction
-	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/botSECRET_WEBHOOK_TOKEN/sendMessage" {
-			http.Error(w, "bad path", http.StatusBadRequest)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer httpSrv.Close()
-
-	whCred, err := svc.Create(SaveRequest{
-		Name: "Live Webhook",
-		Type: TypeWebhook,
-		WebhookSecrets: &WebhookSecretsInput{
-			URL:   &SecretInput{Mode: ModeReplace, Value: httpSrv.URL + "/bot{{secret.token}}/sendMessage"},
-			Token: &SecretInput{Mode: ModeReplace, Value: "SECRET_WEBHOOK_TOKEN"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	whRes, err := TestCredential(context.Background(), svc, red, whCred.ID)
-	if err != nil || !whRes.OK || whRes.StatusCode != 200 {
-		t.Fatalf("expected webhook test 200, got %+v err=%v", whRes, err)
-	}
-
-	// Closed server error must never leak secret token
-	httpSrv.Close()
-	whFail, err := TestCredential(context.Background(), svc, red, whCred.ID)
-	if err != nil || whFail.OK {
-		t.Fatalf("expected webhook test failure on closed server, got %+v err=%v", whFail, err)
-	}
-	if strings.Contains(whFail.Message, "SECRET_WEBHOOK_TOKEN") {
-		t.Fatalf("webhook failure message leaked secret token: %s", whFail.Message)
 	}
 
 	// Changing shell to zsh/fish must be rejected while credential is in router_endpoints

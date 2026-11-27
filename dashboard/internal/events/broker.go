@@ -18,15 +18,16 @@ type Event struct {
 // Broker manages active SSE subscribers and non-blocking event fan-out.
 type Broker struct {
 	mu          sync.RWMutex
-	subscribers map[chan []byte]struct{}
+	subscribers map[chan []byte]chan struct{}
 	count       atomic.Int64
 	onCount     func(int64)
+	authCheck   func(*http.Request) bool
 }
 
 // NewBroker creates an SSE Broker.
 func NewBroker() *Broker {
 	return &Broker{
-		subscribers: make(map[chan []byte]struct{}),
+		subscribers: make(map[chan []byte]chan struct{}),
 	}
 }
 
@@ -37,6 +38,15 @@ func (b *Broker) SetOnCountChange(fn func(int64)) {
 	b.onCount = fn
 }
 
+// SetAuthCheck registers an optional request authenticator invoked after Subscribe()
+// and before streaming begins, closing any race between middleware authentication
+// and a concurrent session-epoch revocation + DisconnectAll().
+func (b *Broker) SetAuthCheck(fn func(*http.Request) bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.authCheck = fn
+}
+
 // SubscriberCount returns the number of active SSE clients.
 func (b *Broker) SubscriberCount() int64 {
 	return b.count.Load()
@@ -44,9 +54,15 @@ func (b *Broker) SubscriberCount() int64 {
 
 // Subscribe registers a new client channel and returns an unsubscribe cleanup function.
 func (b *Broker) Subscribe() (<-chan []byte, func()) {
+	ch, _, cleanup := b.subscribeWithRevoke()
+	return ch, cleanup
+}
+
+func (b *Broker) subscribeWithRevoke() (<-chan []byte, <-chan struct{}, func()) {
 	ch := make(chan []byte, 64)
+	revoked := make(chan struct{})
 	b.mu.Lock()
-	b.subscribers[ch] = struct{}{}
+	b.subscribers[ch] = revoked
 	newCount := b.count.Add(1)
 	cb := b.onCount
 	b.mu.Unlock()
@@ -56,8 +72,9 @@ func (b *Broker) Subscribe() (<-chan []byte, func()) {
 
 	cleanup := func() {
 		b.mu.Lock()
-		if _, ok := b.subscribers[ch]; ok {
+		if rev, ok := b.subscribers[ch]; ok {
 			delete(b.subscribers, ch)
+			close(rev)
 			close(ch)
 			newCount := b.count.Add(-1)
 			cb := b.onCount
@@ -69,7 +86,29 @@ func (b *Broker) Subscribe() (<-chan []byte, func()) {
 		}
 		b.mu.Unlock()
 	}
-	return ch, cleanup
+	return ch, revoked, cleanup
+}
+
+// DisconnectAll immediately revokes and closes all active SSE subscriber streams
+// without draining buffered frames.
+func (b *Broker) DisconnectAll() {
+	b.mu.Lock()
+	removed := int64(len(b.subscribers))
+	if removed == 0 {
+		b.mu.Unlock()
+		return
+	}
+	for ch, rev := range b.subscribers {
+		delete(b.subscribers, ch)
+		close(rev)
+		close(ch)
+	}
+	newCount := b.count.Add(-removed)
+	cb := b.onCount
+	b.mu.Unlock()
+	if cb != nil {
+		cb(newCount)
+	}
 }
 
 // Publish broadcasts an event to all active subscribers without blocking on slow clients.
@@ -98,13 +137,31 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ch, revoked, unsubscribe := b.subscribeWithRevoke()
+	defer unsubscribe()
+
+	b.mu.RLock()
+	authCheck := b.authCheck
+	b.mu.RUnlock()
+	if authCheck != nil && !authCheck(r) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+		return
+	}
+	select {
+	case <-revoked:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+		return
+	default:
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-
-	ch, unsubscribe := b.Subscribe()
-	defer unsubscribe()
 
 	_, _ = w.Write([]byte("event: connected\ndata: {}\n\n"))
 	flusher.Flush()
@@ -114,17 +171,34 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
+		case <-revoked:
+			return
+		default:
+		}
+		select {
 		case <-r.Context().Done():
+			return
+		case <-revoked:
 			return
 		case msg, open := <-ch:
 			if !open {
 				return
+			}
+			select {
+			case <-revoked:
+				return
+			default:
 			}
 			if _, err := w.Write(msg); err != nil {
 				return
 			}
 			flusher.Flush()
 		case <-heartbeat.C:
+			select {
+			case <-revoked:
+				return
+			default:
+			}
 			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
 				return
 			}

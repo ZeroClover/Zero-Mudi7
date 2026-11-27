@@ -3,13 +3,9 @@ package credentials
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -95,7 +91,6 @@ func DialSSH(ctx context.Context, svc *Service, dc *DecryptedCredential, timeout
 		return nil, "", false, err
 	}
 
-	// Ensure cancellation during SSH handshake closes the TCP connection promptly.
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -126,7 +121,7 @@ func DialSSH(ctx context.Context, svc *Service, dc *DecryptedCredential, timeout
 	return client, hostFP, pinnedNow, nil
 }
 
-// TestCredential performs a live connectivity probe for an ssh or webhook credential.
+// TestCredential performs a live SSH connectivity probe.
 func TestCredential(ctx context.Context, svc *Service, redactor *redact.Redactor, id string) (*TestResult, error) {
 	dc, err := svc.GetDecrypted(id)
 	if err != nil {
@@ -134,190 +129,64 @@ func TestCredential(ctx context.Context, svc *Service, redactor *redact.Redactor
 	}
 
 	start := time.Now()
-	switch dc.Type {
-	case TypeSSH:
-		testCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		client, hostFP, pinnedNow, err := DialSSH(testCtx, svc, dc, 10*time.Second)
-		if err != nil {
-			return &TestResult{
-				OK:      false,
-				RTTMS:   time.Since(start).Milliseconds(),
-				Message: scrubDiag(redactor, err.Error()),
-			}, nil
-		}
-		done := make(chan struct{})
-		defer close(done)
-		go func() {
-			select {
-			case <-testCtx.Done():
-				_ = client.Close()
-			case <-done:
-			}
-		}()
-		defer func() { _ = client.Close() }()
-
-		sess, err := client.NewSession()
-		if err != nil {
-			msg := err.Error()
-			if testCtx.Err() != nil {
-				msg = testCtx.Err().Error()
-			}
-			return &TestResult{
-				OK:                 false,
-				RTTMS:              time.Since(start).Milliseconds(),
-				HostKeyFingerprint: hostFP,
-				HostKeyPinned:      pinnedNow,
-				Message:            scrubDiag(redactor, msg),
-			}, nil
-		}
-		defer func() { _ = sess.Close() }()
-
-		if err := sess.Run("true"); err != nil {
-			msg := err.Error()
-			if testCtx.Err() != nil {
-				msg = testCtx.Err().Error()
-			}
-			return &TestResult{
-				OK:                 false,
-				RTTMS:              time.Since(start).Milliseconds(),
-				HostKeyFingerprint: hostFP,
-				HostKeyPinned:      pinnedNow,
-				Message:            scrubDiag(redactor, msg),
-			}, nil
-		}
-
+	testCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	client, hostFP, pinnedNow, err := DialSSH(testCtx, svc, dc, 10*time.Second)
+	if err != nil {
 		return &TestResult{
-			OK:                 true,
+			OK:      false,
+			RTTMS:   time.Since(start).Milliseconds(),
+			Message: scrubDiag(redactor, err.Error()),
+		}, nil
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-testCtx.Done():
+			_ = client.Close()
+		case <-done:
+		}
+	}()
+	defer func() { _ = client.Close() }()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		msg := err.Error()
+		if testCtx.Err() != nil {
+			msg = testCtx.Err().Error()
+		}
+		return &TestResult{
+			OK:                 false,
 			RTTMS:              time.Since(start).Milliseconds(),
 			HostKeyFingerprint: hostFP,
 			HostKeyPinned:      pinnedNow,
-			Message:            "SSH connection and command probe succeeded",
+			Message:            scrubDiag(redactor, msg),
 		}, nil
-
-	case TypeWebhook:
-		return testWebhook(ctx, redactor, dc, start), nil
-	default:
-		return nil, fmt.Errorf("unsupported credential type %q", dc.Type)
 	}
-}
+	defer func() { _ = sess.Close() }()
 
-func testWebhook(ctx context.Context, redactor *redact.Redactor, dc *DecryptedCredential, start time.Time) *TestResult {
-	targetURL := RenderTestWebhookURL(dc.WebhookSecret.URL, dc.WebhookSecret.Token)
-	var bodyReader io.Reader
-	if dc.WebhookConfig.Method != http.MethodGet {
-		bodyStr := dc.WebhookConfig.BodyTemplate
-		if strings.TrimSpace(bodyStr) == "" {
-			payload, _ := json.Marshal(map[string]any{
-				"event":   "credential_test",
-				"message": "Mudi 7 Dashboard webhook connectivity test",
-			})
-			bodyReader = bytes.NewReader(payload)
-		} else {
-			rendered := reTemplateToken.ReplaceAllString(bodyStr, "test")
-			bodyReader = strings.NewReader(rendered)
-		}
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, dc.WebhookConfig.Method, targetURL, bodyReader)
-	if err != nil {
+	if err := sess.Run("true"); err != nil {
 		msg := err.Error()
-		var uErr *url.Error
-		if errors.As(err, &uErr) && uErr.Err != nil {
-			msg = uErr.Err.Error()
+		if testCtx.Err() != nil {
+			msg = testCtx.Err().Error()
 		}
 		return &TestResult{
-			OK:      false,
-			RTTMS:   time.Since(start).Milliseconds(),
-			Message: scrubDiag(redactor, msg),
-		}
+			OK:                 false,
+			RTTMS:              time.Since(start).Milliseconds(),
+			HostKeyFingerprint: hostFP,
+			HostKeyPinned:      pinnedNow,
+			Message:            scrubDiag(redactor, msg),
+		}, nil
 	}
-	if dc.WebhookConfig.Method != http.MethodGet {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	ApplyWebhookHeaders(req, dc.WebhookConfig, dc.WebhookSecret)
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		msg := err.Error()
-		var uErr *url.Error
-		if errors.As(err, &uErr) && uErr.Err != nil {
-			msg = uErr.Err.Error()
-		}
-		return &TestResult{
-			OK:      false,
-			RTTMS:   time.Since(start).Milliseconds(),
-			Message: scrubDiag(redactor, msg),
-		}
-	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-
-	ok := resp.StatusCode >= 200 && resp.StatusCode < 400
-	msg := fmt.Sprintf("Webhook responded with HTTP %d", resp.StatusCode)
 	return &TestResult{
-		OK:         ok,
-		RTTMS:      time.Since(start).Milliseconds(),
-		StatusCode: resp.StatusCode,
-		Message:    msg,
-	}
-}
-
-// RenderTestWebhookURL substitutes {{secret.token}} raw and replaces sample event placeholders with safe test values.
-func RenderTestWebhookURL(rawURL, token string) string {
-	idx := strings.IndexByte(rawURL, '?')
-	pathPart := rawURL
-	queryPart := ""
-	if idx >= 0 {
-		pathPart = rawURL[:idx]
-		queryPart = rawURL[idx+1:]
-	}
-	replacePart := func(part string, escapeFn func(string) string) string {
-		return reTemplateToken.ReplaceAllStringFunc(part, func(tok string) string {
-			inner := strings.TrimSpace(tok[2 : len(tok)-2])
-			if inner == "secret.token" {
-				return token
-			}
-			return escapeFn("test")
-		})
-	}
-	out := replacePart(pathPart, url.PathEscape)
-	if idx >= 0 {
-		out += "?" + replacePart(queryPart, url.QueryEscape)
-	}
-	return out
-}
-
-// ApplyWebhookHeaders attaches non-secret headers, secret headers, and auth credentials to an HTTP request.
-func ApplyWebhookHeaders(req *http.Request, cfg *WebhookConfig, sec *WebhookSecret) {
-	for k, v := range cfg.Headers {
-		if strings.TrimSpace(k) != "" {
-			req.Header.Set(k, v)
-		}
-	}
-	for k, v := range sec.SecretHeaders {
-		if strings.TrimSpace(k) != "" {
-			req.Header.Set(k, v)
-		}
-	}
-	switch sec.AuthType {
-	case "bearer":
-		if sec.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+sec.Token)
-		}
-	case "basic":
-		if sec.BasicUser != "" || sec.BasicPass != "" {
-			req.SetBasicAuth(sec.BasicUser, sec.BasicPass)
-		}
-	case "header":
-		if sec.Token != "" && req.Header.Get("Authorization") == "" {
-			req.Header.Set("Authorization", sec.Token)
-		}
-	}
+		OK:                 true,
+		RTTMS:              time.Since(start).Milliseconds(),
+		HostKeyFingerprint: hostFP,
+		HostKeyPinned:      pinnedNow,
+		Message:            "SSH connection and command probe succeeded",
+	}, nil
 }
 
 func scrubDiag(redactor *redact.Redactor, msg string) string {

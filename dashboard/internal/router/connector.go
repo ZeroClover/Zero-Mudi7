@@ -75,15 +75,15 @@ type SwitchStatus struct {
 
 // PoolStatus represents the full multi-path connector snapshot exposed via /api/router/status and SSE.
 type PoolStatus struct {
-	Connected             bool             `json:"connected"`
-	ActiveEndpointID      string           `json:"active_endpoint_id,omitempty"`
-	ActiveCredentialID    string           `json:"active_credential_id,omitempty"`
-	ActiveCredentialName  string           `json:"active_credential_name,omitempty"`
-	ActiveShell           string           `json:"active_shell,omitempty"`
-	IsFallbackPath        bool             `json:"is_fallback_path"`
-	ShellMismatchWarning  bool             `json:"shell_mismatch_warning"`
-	SwitchStatus          SwitchStatus     `json:"switch_status"`
-	Endpoints             []EndpointStatus `json:"endpoints"`
+	Connected            bool             `json:"connected"`
+	ActiveEndpointID     string           `json:"active_endpoint_id,omitempty"`
+	ActiveCredentialID   string           `json:"active_credential_id,omitempty"`
+	ActiveCredentialName string           `json:"active_credential_name,omitempty"`
+	ActiveShell          string           `json:"active_shell,omitempty"`
+	IsFallbackPath       bool             `json:"is_fallback_path"`
+	ShellMismatchWarning bool             `json:"shell_mismatch_warning"`
+	SwitchStatus         SwitchStatus     `json:"switch_status"`
+	Endpoints            []EndpointStatus `json:"endpoints"`
 }
 
 type managedConn struct {
@@ -197,6 +197,11 @@ type Connector struct {
 	onTopology func()
 	probeNowCh chan struct{}
 	closed     atomic.Bool
+
+	// Optional overrides for active HTTP probe timings/command (zero values use production defaults).
+	probeSSHDeadline time.Duration
+	probeCloseGrace  time.Duration
+	probeExecCmd     string
 }
 
 // NewConnector initializes the multi-path router SSH connector from persisted router_endpoints.
@@ -880,13 +885,27 @@ func (c *Connector) acquireActiveConn() *managedConn {
 	return mc
 }
 
+// IsConnected reports whether the connector currently holds an active, non-retired router SSH session.
+func (c *Connector) IsConnected() bool {
+	mc := c.acquireActiveConn()
+	if mc == nil {
+		return false
+	}
+	mc.release()
+	return true
+}
+
 func (c *Connector) clearActiveConn() {
 	c.connMu.Lock()
 	old := c.activeConn
 	c.activeConn = nil
 	c.connMu.Unlock()
 	if old != nil {
-		old.retire()
+		if c.closed.Load() {
+			old.forceClose()
+		} else {
+			old.retire()
+		}
 	}
 	c.stateMu.Lock()
 	c.activeID = ""

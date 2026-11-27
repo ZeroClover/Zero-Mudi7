@@ -7,14 +7,17 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
+
+	"github.com/google/uuid"
 
 	"zero-mudi7/dashboard/internal/auth"
 	"zero-mudi7/dashboard/internal/cellular"
 	"zero-mudi7/dashboard/internal/config"
-	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/credentials"
+	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/db"
 	"zero-mudi7/dashboard/internal/events"
 	"zero-mudi7/dashboard/internal/redact"
@@ -22,6 +25,7 @@ import (
 	"zero-mudi7/dashboard/internal/rules"
 	"zero-mudi7/dashboard/internal/server"
 	"zero-mudi7/dashboard/internal/sms"
+	"zero-mudi7/dashboard/internal/webhooks"
 )
 
 func main() {
@@ -51,12 +55,12 @@ func run() error {
 	}
 	defer func() { _ = sqlDB.Close() }()
 
-	authMgr, err := auth.NewManager(sqlDB, vault, cfg.DashboardPassword, cfg.AuthDisabled)
+	broker := events.NewBroker()
+	authMgr, err := auth.NewManager(sqlDB, vault, cfg.DashboardPassword, cfg.AuthDisabled, cfg.ResetDashboardPassword, broker, redactor, logger)
 	if err != nil {
 		return err
 	}
 
-	broker := events.NewBroker()
 	credSvc := credentials.NewService(sqlDB, vault, redactor)
 	credHandler := credentials.NewHandler(credSvc, redactor)
 
@@ -102,22 +106,38 @@ func run() error {
 	})
 
 	ruleStore := rules.NewStore(sqlDB)
+	webhooksSvc := webhooks.NewService(sqlDB, vault, redactor)
+	webhooksSvc.SetRefLookup(ruleStore)
+	webhooksHandler := webhooks.NewHandler(webhooksSvc, redactor)
+
+	refMutationMu := &sync.Mutex{}
+	credSvc.SetMutationLock(refMutationMu)
+	webhooksSvc.SetMutationLock(refMutationMu)
+
 	cellCollector.SetSwitchAuditHook(func(kind string, _ int, _ int, outcome cellular.SwitchOutcome) {
 		status := "success"
 		if !outcome.OK {
 			status = "failed"
 		}
 		_ = ruleStore.InsertAudit(rules.AuditEntry{
-			RuleName:   "manual_control",
-			ActionType: kind,
-			Status:     status,
-			DurationMS: outcome.DurationMS,
-			ErrorCode:  outcome.ErrorCode,
+			ExecutionID: uuid.NewString(),
+			TriggerType: rules.TriggerTypeManualControl,
+			TriggerRef:  "",
+			RuleName:    "manual_control",
+			ActionType:  kind,
+			Status:      status,
+			DurationMS:  outcome.DurationMS,
+			ErrorCode:   outcome.ErrorCode,
 		})
 	})
+
 	shellRunner := rules.NewShellRunnerWithLimit(connector, credSvc, cfg.ShellMaxOutputBytes)
-	ruleEngine := rules.NewEngine(ruleStore, smsStore, credSvc, cellCollector, smsSender, shellRunner, broker, redactor, logger)
-	ruleHandler := rules.NewHandler(ruleStore, ruleEngine)
+	ruleEngine := rules.NewEngine(ruleStore, smsStore, credSvc, webhooksSvc, connector, cellCollector, smsSender, shellRunner, broker, redactor, logger)
+	cronSched := rules.NewCronScheduler(ruleStore, ruleEngine, broker, logger)
+	ruleHandler := rules.NewHandler(ruleStore, ruleEngine, webhooksSvc, cronSched)
+	ruleHandler.SetMutationLock(refMutationMu)
+
+	webhooksSvc.SetOnInboundTrigger(ruleEngine.OnInboundWebhook)
 
 	smsSyncer.SetAutomationHooks(
 		func(ctx context.Context, msg sms.Message) {
@@ -129,14 +149,16 @@ func run() error {
 	)
 
 	handler, err := server.New(server.Handlers{
-		Auth:           authMgr,
-		Broker:         broker,
-		WebhookHandler: inboundWH.HandleWebhook,
+		Auth:                  authMgr,
+		Broker:                broker,
+		WebhookHandler:        inboundWH.HandleWebhook,
+		InboundWebhookHandler: webhooksHandler.HandleInboundTrigger,
 		RegisterAPI: func(apiMux *http.ServeMux) {
 			credHandler.Register(apiMux)
 			routerHandler.Register(apiMux)
 			cellHandler.Register(apiMux)
 			smsHandler.Register(apiMux)
+			webhooksHandler.Register(apiMux)
 			ruleHandler.Register(apiMux)
 		},
 	})
@@ -147,14 +169,17 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	webhooksSvc.SetBaseContext(ctx)
 	connector.Start(ctx)
 	scheduler.Start(ctx)
 	smsSyncer.Start(ctx)
+	cronSched.Start(ctx)
 
 	httpSrv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	errCh := make(chan error, 1)

@@ -150,6 +150,8 @@ export function formatAuditStatus(status?: string | null): string {
 
 const ERROR_CODE_LABELS: Record<string, string> = {
   cellular_snapshot_unavailable: "Cellular Snapshot Unavailable",
+  esim_status_unavailable: "eSIM Status Unavailable",
+  skipped_overlap: "Overlap Skipped",
   rate_limited: "Rate Limited",
   skipped_stale: "Stale SMS",
   sender_unavailable: "Sender Unavailable",
@@ -164,6 +166,8 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   runner_unavailable: "Runner Unavailable",
   unsupported_action: "Unsupported Action",
   invalid_webhook_credential: "Invalid Webhook Credential",
+  invalid_outbound_webhook: "Invalid Outbound Webhook",
+  webhooks_service_unavailable: "Webhooks Service Unavailable",
   invalid_webhook_url: "Invalid Webhook URL",
   webhook_request_failed: "Webhook Request Failed",
   webhook_http_error: "Webhook HTTP Error",
@@ -189,6 +193,7 @@ const ACTION_TYPE_LABELS: Record<string, string> = {
   send_sms: "Send SMS",
   switch_sim: "Switch SIM",
   webhook: "Webhook",
+  schedule: "Schedule",
   manual_switch: "Manual SIM Switch",
   set_slot_type: "Set Slot Mode",
   rule_evaluation: "Rule Evaluation",
@@ -198,6 +203,31 @@ const ACTION_TYPE_LABELS: Record<string, string> = {
 export function formatActionType(actionType?: string | null): string {
   if (!actionType) return "—";
   return ACTION_TYPE_LABELS[actionType] || humanizeToken(actionType);
+}
+
+const TRIGGER_TYPE_LABELS: Record<string, string> = {
+  inbound_sms: "Inbound SMS",
+  inbound_webhook: "Inbound Webhook",
+  schedule: "Scheduled",
+  manual_control: "Manual Control",
+};
+
+export function formatTriggerType(triggerType?: string | null): string {
+  if (!triggerType) return "—";
+  return TRIGGER_TYPE_LABELS[triggerType] || humanizeToken(triggerType);
+}
+
+const SCHEDULE_PRESET_LABELS: Record<string, string> = {
+  daily: "Daily",
+  hourly: "Hourly",
+  every_10m: "Every 10 minutes",
+  every_minute: "Every minute",
+  custom: "Custom Cron",
+};
+
+export function formatSchedulePreset(preset?: string | null): string {
+  if (!preset) return "Custom Cron";
+  return SCHEDULE_PRESET_LABELS[preset] || humanizeToken(preset);
 }
 
 const SYSTEM_RULE_NAME_LABELS: Record<string, string> = {

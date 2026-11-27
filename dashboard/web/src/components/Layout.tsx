@@ -4,8 +4,8 @@ import {
   KeyRound,
   LogOut,
   MessageSquare,
-  Network,
   Radio,
+  Settings,
   Workflow,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -29,9 +29,9 @@ interface LayoutProps {
 const navItems = [
   { to: "/", label: "Cellular", icon: Radio },
   { to: "/sms", label: "SMS Center", icon: MessageSquare },
-  { to: "/rules", label: "Automation", icon: Workflow },
+  { to: "/automation", label: "Automation", icon: Workflow },
   { to: "/credentials", label: "Credentials", icon: KeyRound },
-  { to: "/router", label: "Router Pool", icon: Network },
+  { to: "/settings", label: "Settings", icon: Settings },
 ];
 
 export function Layout({

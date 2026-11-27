@@ -21,13 +21,14 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"zero-mudi7/dashboard/internal/cellular"
-	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/credentials"
+	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/db"
 	"zero-mudi7/dashboard/internal/events"
 	"zero-mudi7/dashboard/internal/redact"
 	"zero-mudi7/dashboard/internal/router"
 	"zero-mudi7/dashboard/internal/sms"
+	"zero-mudi7/dashboard/internal/webhooks"
 )
 
 func startRealExecSSHServer(t *testing.T, observedCmds *[]string, mu *sync.Mutex) (string, int) {
@@ -184,6 +185,7 @@ func startMockUbusSSHServer(t *testing.T, handler func(cmd string) (string, uint
 
 func setupEngineTestEnv(t *testing.T) (
 	*credentials.Service,
+	*webhooks.Service,
 	*router.Connector,
 	*cellular.Collector,
 	*sms.Store,
@@ -200,6 +202,7 @@ func setupEngineTestEnv(t *testing.T) (
 	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
 	broker := events.NewBroker()
 	credSvc := credentials.NewService(sqlDB, vault, red)
+	whSvc := webhooks.NewService(sqlDB, vault, red)
 	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.DefaultConnectorConfig(60))
 	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
 	cell := cellular.NewCollector(conn, sched, broker, red)
@@ -207,13 +210,14 @@ func setupEngineTestEnv(t *testing.T) (
 	smsSyncer := sms.NewSyncer(smsStore, conn, cell, broker, red, logger, 5*time.Second, 10*time.Minute)
 	smsSender := sms.NewSender(smsStore, conn, cell, broker, red, smsSyncer)
 	ruleStore := NewStore(sqlDB)
+	whSvc.SetRefLookup(ruleStore)
 	runner := NewShellRunner(conn, credSvc)
-	engine := NewEngine(ruleStore, smsStore, credSvc, cell, smsSender, runner, broker, red, logger)
-	return credSvc, conn, cell, smsStore, ruleStore, engine
+	engine := NewEngine(ruleStore, smsStore, credSvc, whSvc, conn, cell, smsSender, runner, broker, red, logger)
+	return credSvc, whSvc, conn, cell, smsStore, ruleStore, engine
 }
 
 func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) {
-	credSvc, conn, _, _, ruleStore, engine := setupEngineTestEnv(t)
+	credSvc, whSvc, conn, _, _, ruleStore, engine := setupEngineTestEnv(t)
 
 	var hits atomic.Int32
 	var receivedRequestURI string
@@ -231,18 +235,18 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 	}))
 	defer whSrv.Close()
 
-	whCred, err := credSvc.Create(credentials.SaveRequest{
-		Name: "Webhook Channel",
-		Type: credentials.TypeWebhook,
-		WebhookConfig: &credentials.WebhookConfig{
+	whCred, err := whSvc.CreateOutbound(webhooks.OutboundSaveRequest{
+		Name:   "Webhook Channel",
+		RuleID: "webhook_channel",
+		Config: &webhooks.OutboundConfig{
 			Method:       http.MethodPost,
 			Headers:      map[string]string{"X-Custom": "ok"},
 			BodyTemplate: `{"sender":"{{sms.sender}}","msg":"{{sms.body}}"}`,
 		},
-		WebhookSecrets: &credentials.WebhookSecretsInput{
-			URL:           &credentials.SecretInput{Mode: credentials.ModeReplace, Value: whSrv.URL + "/{{secret.token}}/{{sms.sender}}?body={{sms.body}}"},
-			Token:         &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "SECRET_WEBHOOK_KEY"},
-			SecretHeaders: map[string]*credentials.SecretInput{"X-Secret-Auth": {Mode: credentials.ModeReplace, Value: "TOP_SECRET"}},
+		Secrets: &webhooks.OutboundSecretsInput{
+			URL:           &webhooks.SecretInput{Mode: webhooks.ModeReplace, Value: whSrv.URL + "/{{secret.token}}/{{sms.sender}}?body={{sms.body}}"},
+			Token:         &webhooks.SecretInput{Mode: webhooks.ModeReplace, Value: "SECRET_WEBHOOK_KEY"},
+			SecretHeaders: map[string]*webhooks.SecretInput{"X-Secret-Auth": {Mode: webhooks.ModeReplace, Value: "TOP_SECRET"}},
 		},
 	})
 	if err != nil {
@@ -411,14 +415,23 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 	})
 	// Direct executeAction check with populated selfSnap for blocked_self_msisdn
 	selfEV := EventValues{}
+	selfMsg := sms.Message{ID: "sms-guard-2", Slot: 1}
 	selfEntry := engine.executeAction(
 		context.Background(),
-		sms.Message{ID: "sms-guard-2", Slot: 1},
+		"exec-self-1",
+		TriggerTypeInboundSMS,
+		"sms-guard-2",
+		"sms-guard-2",
+		1,
 		&selfSnap,
 		*guardRule,
 		0,
 		ActionConfig{Type: "send_sms", Recipient: "+15550101111", SlotMode: "slot_1", Template: "loop"},
 		&selfEV,
+		&selfMsg,
+		nil,
+		"",
+		time.Time{},
 	)
 	if selfEntry.ErrorCode != "blocked_self_msisdn" {
 		t.Fatalf("expected blocked_self_msisdn, got %+v", selfEntry)
@@ -447,7 +460,7 @@ func TestAdversarialShellRunnerPOSIXAndContainerIsolation(t *testing.T) {
 	var observedCmds []string
 	host, port := startRealExecSSHServer(t, &observedCmds, &mu)
 
-	credSvc, _, _, _, _, engine := setupEngineTestEnv(t)
+	credSvc, _, _, _, _, _, engine := setupEngineTestEnv(t)
 	runner := engine.runner
 
 	ev := EventValues{
@@ -547,11 +560,13 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 	logger := redact.NewLogger(&logBuf, "debug", red)
 	broker := events.NewBroker()
 	credSvc := credentials.NewService(sqlDB, vault, red)
+	whSvc := webhooks.NewService(sqlDB, vault, red)
 	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.DefaultConnectorConfig(60))
 	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
 	cellCol := cellular.NewCollector(conn, sched, broker, red)
 	smsStore := sms.NewStore(sqlDB)
 	ruleStore := NewStore(sqlDB)
+	whSvc.SetRefLookup(ruleStore)
 
 	// Multi-webhook failing HTTP status must NOT be overwritten by a succeeding channel's 200
 	srvFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -563,23 +578,23 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 	}))
 	defer srvOK.Close()
 
-	whFail, _ := credSvc.Create(credentials.SaveRequest{
-		Name: "WH-Fail",
-		Type: credentials.TypeWebhook,
-		WebhookSecrets: &credentials.WebhookSecretsInput{
-			URL:           &credentials.SecretInput{Mode: credentials.ModeReplace, Value: srvFail.URL + "/fail"},
-			SecretHeaders: map[string]*credentials.SecretInput{"X-Top-Secret": {Mode: credentials.ModeReplace, Value: "s3cr3t"}},
+	whFail, _ := whSvc.CreateOutbound(webhooks.OutboundSaveRequest{
+		Name:   "WH-Fail",
+		RuleID: "wh_fail",
+		Secrets: &webhooks.OutboundSecretsInput{
+			URL:           &webhooks.SecretInput{Mode: webhooks.ModeReplace, Value: srvFail.URL + "/fail"},
+			SecretHeaders: map[string]*webhooks.SecretInput{"X-Top-Secret": {Mode: webhooks.ModeReplace, Value: "s3cr3t"}},
 		},
-		WebhookConfig: &credentials.WebhookConfig{
+		Config: &webhooks.OutboundConfig{
 			Method:  http.MethodPost,
 			Headers: map[string]string{"X-Non-Secret": "ok"},
 		},
 	})
-	whOK, _ := credSvc.Create(credentials.SaveRequest{
-		Name: "WH-OK",
-		Type: credentials.TypeWebhook,
-		WebhookSecrets: &credentials.WebhookSecretsInput{
-			URL: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: srvOK.URL + "/ok"},
+	whOK, _ := whSvc.CreateOutbound(webhooks.OutboundSaveRequest{
+		Name:   "WH-OK",
+		RuleID: "wh_ok",
+		Secrets: &webhooks.OutboundSecretsInput{
+			URL: &webhooks.SecretInput{Mode: webhooks.ModeReplace, Value: srvOK.URL + "/ok"},
 		},
 	})
 
@@ -642,7 +657,7 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 	})
 	_, _ = conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: mCred.ID, Enabled: true}})
 
-	engine := NewEngine(ruleStore, smsStore, credSvc, cellCol, nil, NewShellRunner(conn, credSvc), broker, red, logger)
+	engine := NewEngine(ruleStore, smsStore, credSvc, whSvc, conn, cellCol, nil, NewShellRunner(conn, credSvc), broker, red, logger)
 
 	// Dry-Run must omit secret header keys from header_names
 	dr := engine.DryRun(context.Background(), DryRunRequest{
@@ -757,8 +772,10 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 	smsSyncer := sms.NewSyncer(smsStore, conn, cellCol, broker, red, logger, 5*time.Second, 10*time.Minute)
 	smsSender := sms.NewSender(smsStore, conn, cellCol, broker, red, smsSyncer)
 	ruleStore := NewStore(sqlDB)
+	whSvc := webhooks.NewService(sqlDB, vault, red)
+	whSvc.SetRefLookup(ruleStore)
 	runner := NewShellRunner(conn, credSvc)
-	engine := NewEngine(ruleStore, smsStore, credSvc, cellCol, smsSender, runner, broker, red, logger)
+	engine := NewEngine(ruleStore, smsStore, credSvc, whSvc, conn, cellCol, smsSender, runner, broker, red, logger)
 
 	const mockInboundSpool = "From: +15550105555\nFrom_TOA: 91 international\nSent: 26-11-25 17:59:58\nReceived: 26-11-25 17:59:58\nSlot: 1\nAlphabet: UTF-8\n\nPRIVATE_OTP_987654"
 	var mu sync.Mutex
@@ -816,14 +833,23 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 
 	// 1. Direct executeAction(send_sms) with an empty invalidated snapshot still enforces cached self-MSISDN guard
 	evSelf := EventValues{}
+	msgSelf := sms.Message{ID: "sms-self-cached", Slot: 1}
 	selfEntry := engine.executeAction(
 		context.Background(),
-		sms.Message{ID: "sms-self-cached", Slot: 1},
+		"exec-self-cached",
+		TriggerTypeInboundSMS,
+		"sms-self-cached",
+		"sms-self-cached",
+		1,
 		&cellular.Snapshot{},
 		Rule{ID: "r-self", Name: "Self"},
 		0,
 		ActionConfig{Type: "send_sms", Recipient: "+15550101111", SlotMode: "slot_1", Template: "hi"},
 		&evSelf,
+		&msgSelf,
+		nil,
+		"",
+		time.Time{},
 	)
 	if selfEntry.ErrorCode != "blocked_self_msisdn" {
 		t.Fatalf("expected cached self-MSISDN guard to block even with empty snap, got %+v", selfEntry)
@@ -944,16 +970,25 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 		},
 	}
 	evTimeout := EventValues{CellularActiveSlot: 2}
+	msgTimeout := sms.Message{ID: "sms-timeout-seq", Slot: 2}
 	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer timeoutCancel()
 	timeOutEntry := engine.executeAction(
 		timeoutCtx,
-		sms.Message{ID: "sms-timeout-seq", Slot: 2},
+		"exec-timeout-seq",
+		TriggerTypeInboundSMS,
+		"sms-timeout-seq",
+		"sms-timeout-seq",
+		2,
 		&snapPreTimeout,
 		Rule{ID: "r-to", Name: "TimeoutRule"},
 		0,
 		ActionConfig{Type: "switch_sim", SwitchTarget: "slot_1"},
 		&evTimeout,
+		&msgTimeout,
+		nil,
+		"",
+		time.Time{},
 	)
 	if timeOutEntry.ErrorCode != "switch_timeout" {
 		t.Fatalf("expected switch_timeout entry, got %+v", timeOutEntry)
@@ -961,14 +996,23 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 	if snapPreTimeout.Available || snapPreTimeout.CurrentSimSlot != 0 {
 		t.Fatalf("expected timed-out switch_sim to invalidate snapshot for subsequent actions, got %+v", snapPreTimeout)
 	}
+	msgFollow := sms.Message{ID: "sms-timeout-seq", Slot: 1}
 	followUpSend := engine.executeAction(
 		context.Background(),
-		sms.Message{ID: "sms-timeout-seq", Slot: 1},
+		"exec-timeout-seq",
+		TriggerTypeInboundSMS,
+		"sms-timeout-seq",
+		"sms-timeout-seq",
+		1,
 		&snapPreTimeout,
 		Rule{ID: "r-to", Name: "TimeoutRule"},
 		1,
 		ActionConfig{Type: "send_sms", Recipient: "+15550109999", SlotMode: "active_data_slot", Template: "should-not-send"},
 		&evTimeout,
+		&msgFollow,
+		nil,
+		"",
+		time.Time{},
 	)
 	if followUpSend.ErrorCode != "cellular_snapshot_unavailable" {
 		t.Fatalf("expected post-timeout send_sms on active_data_slot to fail closed with cellular_snapshot_unavailable, got %+v", followUpSend)

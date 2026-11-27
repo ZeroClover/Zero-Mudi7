@@ -11,6 +11,14 @@ import (
 	"github.com/google/uuid"
 
 	"zero-mudi7/dashboard/internal/rules/dsl"
+	"zero-mudi7/dashboard/internal/webhooks"
+)
+
+const (
+	TriggerTypeInboundSMS     = "inbound_sms"
+	TriggerTypeInboundWebhook = "inbound_webhook"
+	TriggerTypeSchedule       = "schedule"
+	TriggerTypeManualControl  = "manual_control"
 )
 
 var (
@@ -18,7 +26,7 @@ var (
 	ErrRuleInvalid  = errors.New("invalid automation rule")
 )
 
-// RuleValidationError wraps a DSL Diagnostic or action validation failure.
+// RuleValidationError wraps a DSL Diagnostic or rule/schedule/action validation failure.
 type RuleValidationError struct {
 	Message    string          `json:"error"`
 	Diagnostic *dsl.Diagnostic `json:"diagnostic,omitempty"`
@@ -34,7 +42,7 @@ type ActionConfig struct {
 	Type string `json:"type"` // send_sms | switch_sim | exec_shell | webhook
 
 	// send_sms
-	Recipient string `json:"recipient,omitempty"` // dialable number or {{sms.sender}}
+	Recipient string `json:"recipient,omitempty"` // dialable number or context template
 	SlotMode  string `json:"slot_mode,omitempty"` // slot_1 | slot_2 | same_as_incoming | active_data_slot
 	Template  string `json:"template,omitempty"`
 
@@ -53,12 +61,17 @@ type ActionConfig struct {
 	WebhookIDs []string `json:"webhook_ids,omitempty"`
 }
 
-// Rule is a persistent SMS automation rule.
+// Rule is a persistent Triggered or Scheduled automation rule.
 type Rule struct {
 	ID                     string         `json:"id"`
 	Name                   string         `json:"name"`
 	Enabled                bool           `json:"enabled"`
 	Priority               int            `json:"priority"`
+	Kind                   string         `json:"kind"`               // trigger | schedule
+	TriggerSource          string         `json:"trigger_source"`     // inbound_sms | inbound_webhook | ""
+	InboundWebhookID       string         `json:"inbound_webhook_id"` // "" (any) or inbound webhook UUID
+	SchedulePreset         string         `json:"schedule_preset"`    // daily | hourly | every_10m | every_minute | custom | ""
+	CronExpression         string         `json:"cron_expression"`    // 5-field cron or descriptor
 	Expression             string         `json:"expression"`
 	StopOnMatch            bool           `json:"stop_on_match"`
 	RateLimitCount         int            `json:"rate_limit_count"`
@@ -67,12 +80,18 @@ type Rule struct {
 	IsDNF                  bool           `json:"is_dnf"`
 	CreatedAt              string         `json:"created_at"`
 	UpdatedAt              string         `json:"updated_at"`
+
+	// RateLimitCountSet marks whether RateLimitCount was explicitly provided (allowing explicit 0 on Triggered rules).
+	RateLimitCountSet bool `json:"-"`
 }
 
 // AuditEntry persists structured non-content outcome metadata for rule/action execution.
-// Raw stdout/stderr, SMS text, phone numbers, and secrets are NEVER stored here.
+// Raw stdout/stderr, SMS/webhook bodies, headers, phone numbers, and secrets are NEVER stored here.
 type AuditEntry struct {
 	ID          string `json:"id"`
+	ExecutionID string `json:"execution_id"`
+	TriggerType string `json:"trigger_type"` // inbound_sms | inbound_webhook | schedule | manual_control
+	TriggerRef  string `json:"trigger_ref"`
 	SMSID       string `json:"sms_id"`
 	RuleID      string `json:"rule_id"`
 	RuleName    string `json:"rule_name"`
@@ -88,6 +107,23 @@ type AuditEntry struct {
 	CreatedAt   string `json:"created_at"`
 }
 
+// AuditFilter controls filtering and pagination on GET /api/rules/audit.
+type AuditFilter struct {
+	Limit       int
+	TriggerType string
+	Status      string
+	RuleID      string
+}
+
+// ExecutionStats summarizes 24h automation executions partitioned exhaustively by execution_id.
+type ExecutionStats struct {
+	Total       int `json:"total"`
+	Success     int `json:"success"`
+	Failed      int `json:"failed"`
+	RateLimited int `json:"rate_limited"`
+	Skipped     int `json:"skipped"`
+}
+
 // Store handles SQLite persistence for automation rules and non-content audit logs.
 type Store struct {
 	db *sql.DB
@@ -101,7 +137,8 @@ func NewStore(db *sql.DB) *Store {
 // ListRules returns all rules ordered by priority ASC, created_at ASC.
 func (s *Store) ListRules() ([]Rule, error) {
 	rows, err := s.db.Query(`
-		SELECT id, name, enabled, priority, expression, stop_on_match,
+		SELECT id, name, enabled, priority, kind, trigger_source, inbound_webhook_id,
+		       schedule_preset, cron_expression, expression, stop_on_match,
 		       rate_limit_count, rate_limit_window_seconds, actions_json,
 		       created_at, updated_at
 		FROM automation_rules
@@ -112,7 +149,7 @@ func (s *Store) ListRules() ([]Rule, error) {
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []Rule
+	out := []Rule{}
 	for rows.Next() {
 		r, err := scanRule(rows)
 		if err != nil {
@@ -120,16 +157,14 @@ func (s *Store) ListRules() ([]Rule, error) {
 		}
 		out = append(out, r)
 	}
-	if out == nil {
-		out = []Rule{}
-	}
 	return out, rows.Err()
 }
 
 // GetRule fetches a single rule by ID.
 func (s *Store) GetRule(id string) (*Rule, error) {
 	row := s.db.QueryRow(`
-		SELECT id, name, enabled, priority, expression, stop_on_match,
+		SELECT id, name, enabled, priority, kind, trigger_source, inbound_webhook_id,
+		       schedule_preset, cron_expression, expression, stop_on_match,
 		       rate_limit_count, rate_limit_window_seconds, actions_json,
 		       created_at, updated_at
 		FROM automation_rules WHERE id = ?
@@ -144,18 +179,76 @@ func (s *Store) GetRule(id string) (*Rule, error) {
 	return &r, nil
 }
 
-// SaveRule validates the rule expression via the authoritative Go DSL parser and saves or updates it.
+// SaveRule validates and persists a rule using SkipOutboundIDLookup=true (for direct internal/test callers).
 func (s *Store) SaveRule(id string, in Rule) (*Rule, error) {
+	return s.SaveRuleWithOutboundIDs(id, in, nil, true)
+}
+
+// SaveRuleWithOutboundIDs validates rule mode, schedule, context-scoped DSL expression (checking OutboundRuleIDs
+// unless skipOutboundLookup is true), rate-limit semantics, and actions before persisting.
+func (s *Store) SaveRuleWithOutboundIDs(id string, in Rule, outboundRuleIDs map[string]struct{}, skipOutboundLookup bool) (*Rule, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, &RuleValidationError{Message: "rule name is required"}
 	}
-	if _, diag := dsl.Parse(in.Expression); diag != nil {
+
+	// Normalize & validate mode (trigger vs schedule)
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	if kind == "" {
+		kind = dsl.KindTrigger
+	}
+	switch kind {
+	case dsl.KindTrigger:
+		src := strings.ToLower(strings.TrimSpace(in.TriggerSource))
+		if src == "" {
+			src = dsl.TriggerSourceInboundSMS
+		}
+		if src != dsl.TriggerSourceInboundSMS && src != dsl.TriggerSourceInboundWebhook {
+			return nil, &RuleValidationError{Message: fmt.Sprintf("unsupported trigger_source %q (expected inbound_sms or inbound_webhook)", in.TriggerSource)}
+		}
+		in.Kind = kind
+		in.TriggerSource = src
+		if src != dsl.TriggerSourceInboundWebhook {
+			in.InboundWebhookID = ""
+		} else {
+			in.InboundWebhookID = strings.TrimSpace(in.InboundWebhookID)
+		}
+		in.SchedulePreset = ""
+		in.CronExpression = ""
+
+	case dsl.KindSchedule:
+		in.Kind = kind
+		in.TriggerSource = ""
+		in.InboundWebhookID = ""
+		in.StopOnMatch = false
+		preset, resolvedExpr, err := ResolveScheduleExpression(in.SchedulePreset, in.CronExpression)
+		if err != nil {
+			return nil, &RuleValidationError{Message: err.Error()}
+		}
+		if _, err := ParseAndValidateCron(resolvedExpr); err != nil {
+			return nil, &RuleValidationError{Message: err.Error()}
+		}
+		in.SchedulePreset = preset
+		in.CronExpression = resolvedExpr
+
+	default:
+		return nil, &RuleValidationError{Message: fmt.Sprintf("unsupported rule kind %q (expected trigger or schedule)", in.Kind)}
+	}
+
+	pctx := dsl.ParseContext{
+		Kind:                 in.Kind,
+		TriggerSource:        in.TriggerSource,
+		OutboundRuleIDs:      outboundRuleIDs,
+		SkipOutboundIDLookup: skipOutboundLookup,
+	}
+	if _, diag := dsl.ParseForContext(in.Expression, pctx); diag != nil {
 		return nil, &RuleValidationError{Message: diag.Message, Diagnostic: diag}
 	}
+
 	if len(in.Actions) == 0 {
 		return nil, &RuleValidationError{Message: "at least one action is required"}
 	}
+	isSMSRule := in.Kind == dsl.KindTrigger && in.TriggerSource == dsl.TriggerSourceInboundSMS
 	for i := range in.Actions {
 		a := &in.Actions[i]
 		switch a.Type {
@@ -164,10 +257,18 @@ func (s *Store) SaveRule(id string, in Rule) (*Rule, error) {
 				return nil, &RuleValidationError{Message: fmt.Sprintf("action %d (send_sms): recipient is required", i+1)}
 			}
 			if a.SlotMode == "" {
-				a.SlotMode = "same_as_incoming"
+				if isSMSRule {
+					a.SlotMode = "same_as_incoming"
+				} else {
+					a.SlotMode = "active_data_slot"
+				}
 			}
 			switch a.SlotMode {
-			case "same_as_incoming", "active_data_slot", "slot_1", "slot_2":
+			case "same_as_incoming":
+				if !isSMSRule {
+					return nil, &RuleValidationError{Message: fmt.Sprintf("action %d (send_sms): slot_mode 'same_as_incoming' is only valid for Inbound SMS trigger rules", i+1)}
+				}
+			case "active_data_slot", "slot_1", "slot_2":
 			default:
 				return nil, &RuleValidationError{Message: fmt.Sprintf("action %d (send_sms): unsupported slot_mode %q", i+1, a.SlotMode)}
 			}
@@ -207,18 +308,15 @@ func (s *Store) SaveRule(id string, in Rule) (*Rule, error) {
 			}
 		case "webhook":
 			if len(a.WebhookIDs) == 0 {
-				return nil, &RuleValidationError{Message: fmt.Sprintf("action %d (webhook): select at least one webhook credential", i+1)}
+				return nil, &RuleValidationError{Message: fmt.Sprintf("action %d (webhook): select at least one outbound webhook", i+1)}
 			}
 		default:
 			return nil, &RuleValidationError{Message: fmt.Sprintf("unsupported action type %q", a.Type)}
 		}
 	}
 
-	if in.RateLimitCount <= 0 {
-		in.RateLimitCount = 5
-	}
-	if in.RateLimitWindowSeconds <= 0 {
-		in.RateLimitWindowSeconds = 300
+	if in.RateLimitCount < 0 {
+		return nil, &RuleValidationError{Message: "rate_limit_count must be >= 0"}
 	}
 
 	var existing *Rule
@@ -233,6 +331,28 @@ func (s *Store) SaveRule(id string, in Rule) (*Rule, error) {
 		}
 	} else if in.Priority <= 0 {
 		in.Priority = s.nextPriority()
+	}
+
+	// Mode-aware rate limit defaults while preserving explicit 0 across create/update.
+	if !in.RateLimitCountSet {
+		if existing != nil {
+			if in.RateLimitCount == 0 {
+				in.RateLimitCount = existing.RateLimitCount
+			}
+		} else if in.RateLimitCount == 0 {
+			if in.Kind == dsl.KindTrigger {
+				in.RateLimitCount = 5
+			} else {
+				in.RateLimitCount = 0
+			}
+		}
+	}
+	if in.RateLimitWindowSeconds <= 0 {
+		if existing != nil && existing.RateLimitWindowSeconds > 0 {
+			in.RateLimitWindowSeconds = existing.RateLimitWindowSeconds
+		} else {
+			in.RateLimitWindowSeconds = 300
+		}
 	}
 
 	actionsBytes, err := json.Marshal(in.Actions)
@@ -253,18 +373,24 @@ func (s *Store) SaveRule(id string, in Rule) (*Rule, error) {
 		id = uuid.NewString()
 		_, err = s.db.Exec(`
 			INSERT INTO automation_rules (
-				id, name, enabled, priority, expression, stop_on_match,
+				id, name, enabled, priority, kind, trigger_source, inbound_webhook_id,
+				schedule_preset, cron_expression, expression, stop_on_match,
 				rate_limit_count, rate_limit_window_seconds, actions_json,
 				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, id, name, en, in.Priority, in.Expression, stop, in.RateLimitCount, in.RateLimitWindowSeconds, string(actionsBytes), now, now)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, id, name, en, in.Priority, in.Kind, in.TriggerSource, in.InboundWebhookID,
+			in.SchedulePreset, in.CronExpression, in.Expression, stop,
+			in.RateLimitCount, in.RateLimitWindowSeconds, string(actionsBytes), now, now)
 	} else {
 		_, err = s.db.Exec(`
 			UPDATE automation_rules
-			SET name = ?, enabled = ?, priority = ?, expression = ?, stop_on_match = ?,
+			SET name = ?, enabled = ?, priority = ?, kind = ?, trigger_source = ?, inbound_webhook_id = ?,
+			    schedule_preset = ?, cron_expression = ?, expression = ?, stop_on_match = ?,
 			    rate_limit_count = ?, rate_limit_window_seconds = ?, actions_json = ?, updated_at = ?
 			WHERE id = ?
-		`, name, en, in.Priority, in.Expression, stop, in.RateLimitCount, in.RateLimitWindowSeconds, string(actionsBytes), now, id)
+		`, name, en, in.Priority, in.Kind, in.TriggerSource, in.InboundWebhookID,
+			in.SchedulePreset, in.CronExpression, in.Expression, stop,
+			in.RateLimitCount, in.RateLimitWindowSeconds, string(actionsBytes), now, id)
 	}
 	if err != nil {
 		return nil, err
@@ -301,56 +427,207 @@ func (s *Store) ReorderRules(orderedIDs []string) error {
 	return tx.Commit()
 }
 
+// OutboundReferences implements webhooks.RefLookup returning action refs keyed by outbound webhook UUID
+// and expression refs keyed by outbound webhook rule_id.
+func (s *Store) OutboundReferences() (map[string][]webhooks.Reference, map[string][]webhooks.Reference, error) {
+	allRules, err := s.ListRules()
+	if err != nil {
+		return nil, nil, err
+	}
+	actionRefs := make(map[string][]webhooks.Reference)
+	exprRefs := make(map[string][]webhooks.Reference)
+
+	for _, r := range allRules {
+		seenAction := make(map[string]struct{})
+		for _, a := range r.Actions {
+			if a.Type == "webhook" {
+				for _, whID := range a.WebhookIDs {
+					whID = strings.TrimSpace(whID)
+					if whID == "" {
+						continue
+					}
+					if _, dup := seenAction[whID]; dup {
+						continue
+					}
+					seenAction[whID] = struct{}{}
+					actionRefs[whID] = append(actionRefs[whID], webhooks.Reference{
+						Kind:  "automation_rule",
+						Usage: "action",
+						ID:    r.ID,
+						Name:  r.Name,
+					})
+				}
+			}
+		}
+
+		ast, diag := dsl.ParseForContext(r.Expression, dsl.ParseContext{
+			Kind:                 r.Kind,
+			TriggerSource:        r.TriggerSource,
+			SkipOutboundIDLookup: true,
+		})
+		if diag == nil && ast != nil {
+			for _, rid := range dsl.ReferencedOutboundRuleIDs(ast) {
+				exprRefs[rid] = append(exprRefs[rid], webhooks.Reference{
+					Kind:  "automation_rule",
+					Usage: "expression",
+					ID:    r.ID,
+					Name:  r.Name,
+				})
+			}
+		}
+	}
+	return actionRefs, exprRefs, nil
+}
+
+// InboundReferences implements webhooks.RefLookup returning trigger refs keyed by inbound webhook UUID.
+func (s *Store) InboundReferences() (map[string][]webhooks.Reference, error) {
+	allRules, err := s.ListRules()
+	if err != nil {
+		return nil, err
+	}
+	refs := make(map[string][]webhooks.Reference)
+	for _, r := range allRules {
+		if r.Kind == dsl.KindTrigger && r.TriggerSource == dsl.TriggerSourceInboundWebhook && r.InboundWebhookID != "" {
+			refs[r.InboundWebhookID] = append(refs[r.InboundWebhookID], webhooks.Reference{
+				Kind:  "automation_rule",
+				Usage: "trigger",
+				ID:    r.ID,
+				Name:  r.Name,
+			})
+		}
+	}
+	return refs, nil
+}
+
 // InsertAudit inserts a structured non-content audit log entry.
 func (s *Store) InsertAudit(e AuditEntry) error {
 	if e.ID == "" {
 		e.ID = uuid.NewString()
+	}
+	if e.ExecutionID == "" {
+		e.ExecutionID = e.ID
+	}
+	if e.TriggerType == "" {
+		if e.RuleName == "manual_control" && e.RuleID == "" && e.SMSID == "" {
+			e.TriggerType = TriggerTypeManualControl
+		} else {
+			e.TriggerType = TriggerTypeInboundSMS
+		}
+	}
+	if e.TriggerRef == "" && e.SMSID != "" {
+		e.TriggerRef = e.SMSID
 	}
 	if e.CreatedAt == "" {
 		e.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	_, err := s.db.Exec(`
 		INSERT INTO automation_audit_logs (
-			id, sms_id, rule_id, rule_name, action_index, action_type, status,
+			id, execution_id, trigger_type, trigger_ref, sms_id, rule_id, rule_name, action_index, action_type, status,
 			duration_ms, exit_code, http_status, stdout_bytes, stderr_bytes, error_code, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, e.ID, e.SMSID, e.RuleID, e.RuleName, e.ActionIndex, e.ActionType, e.Status,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, e.ID, e.ExecutionID, e.TriggerType, e.TriggerRef, e.SMSID, e.RuleID, e.RuleName, e.ActionIndex, e.ActionType, e.Status,
 		e.DurationMS, e.ExitCode, e.HTTPStatus, e.StdoutBytes, e.StderrBytes, e.ErrorCode, e.CreatedAt)
 	return err
 }
 
 // ListAuditLogs returns recent structured non-content audit entries.
 func (s *Store) ListAuditLogs(limit int) ([]AuditEntry, error) {
+	return s.ListAuditLogsFiltered(AuditFilter{Limit: limit})
+}
+
+// ListAuditLogsFiltered returns recent structured non-content audit entries matching optional filters.
+func (s *Store) ListAuditLogsFiltered(f AuditFilter) ([]AuditEntry, error) {
+	limit := f.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.Query(`
-		SELECT id, sms_id, rule_id, rule_name, action_index, action_type, status,
+
+	var where []string
+	var args []any
+	if tt := strings.TrimSpace(f.TriggerType); tt != "" {
+		where = append(where, "trigger_type = ?")
+		args = append(args, tt)
+	}
+	if st := strings.TrimSpace(f.Status); st != "" {
+		where = append(where, "status = ?")
+		args = append(args, st)
+	}
+	if rid := strings.TrimSpace(f.RuleID); rid != "" {
+		where = append(where, "rule_id = ?")
+		args = append(args, rid)
+	}
+
+	query := `
+		SELECT id, execution_id, trigger_type, trigger_ref, sms_id, rule_id, rule_name, action_index, action_type, status,
 		       duration_ms, exit_code, http_status, stdout_bytes, stderr_bytes, error_code, created_at
 		FROM automation_audit_logs
-		ORDER BY created_at DESC
-		LIMIT ?
-	`, limit)
+	`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY created_at DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []AuditEntry
+	out := []AuditEntry{}
 	for rows.Next() {
 		var e AuditEntry
 		if err := rows.Scan(
-			&e.ID, &e.SMSID, &e.RuleID, &e.RuleName, &e.ActionIndex, &e.ActionType, &e.Status,
+			&e.ID, &e.ExecutionID, &e.TriggerType, &e.TriggerRef, &e.SMSID, &e.RuleID, &e.RuleName, &e.ActionIndex, &e.ActionType, &e.Status,
 			&e.DurationMS, &e.ExitCode, &e.HTTPStatus, &e.StdoutBytes, &e.StderrBytes, &e.ErrorCode, &e.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
 	}
-	if out == nil {
-		out = []AuditEntry{}
-	}
 	return out, rows.Err()
+}
+
+// ExecutionStatsSince aggregates automation executions (excluding manual_control) grouped by execution_id
+// with exact mutually exclusive precedence: failed > rate_limited > success > skipped,
+// guaranteeing total == success + failed + rate_limited + skipped.
+func (s *Store) ExecutionStatsSince(since time.Time) (ExecutionStats, error) {
+	cutoff := since.UTC().Format(time.RFC3339Nano)
+	rows, err := s.db.Query(`
+		SELECT
+			CASE WHEN execution_id != '' THEN execution_id ELSE id END AS exec_key,
+			MAX(CASE WHEN status IN ('failed', 'blocked') THEN 1 ELSE 0 END) AS has_failed,
+			MAX(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END) AS has_rate_limited,
+			MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS has_success
+		FROM automation_audit_logs
+		WHERE trigger_type != 'manual_control' AND created_at >= ?
+		GROUP BY exec_key
+	`, cutoff)
+	if err != nil {
+		return ExecutionStats{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var stats ExecutionStats
+	for rows.Next() {
+		var execKey string
+		var hasFailed, hasRateLimited, hasSuccess int
+		if err := rows.Scan(&execKey, &hasFailed, &hasRateLimited, &hasSuccess); err != nil {
+			return ExecutionStats{}, err
+		}
+		stats.Total++
+		switch {
+		case hasFailed > 0:
+			stats.Failed++
+		case hasRateLimited > 0:
+			stats.RateLimited++
+		case hasSuccess > 0:
+			stats.Success++
+		default:
+			stats.Skipped++
+		}
+	}
+	return stats, rows.Err()
 }
 
 func (s *Store) nextPriority() int {
@@ -371,12 +648,19 @@ func scanRule(r rowScanner) (Rule, error) {
 	var enInt, stopInt int
 	var actionsJSON string
 	err := r.Scan(
-		&rule.ID, &rule.Name, &enInt, &rule.Priority, &rule.Expression, &stopInt,
+		&rule.ID, &rule.Name, &enInt, &rule.Priority, &rule.Kind, &rule.TriggerSource, &rule.InboundWebhookID,
+		&rule.SchedulePreset, &rule.CronExpression, &rule.Expression, &stopInt,
 		&rule.RateLimitCount, &rule.RateLimitWindowSeconds, &actionsJSON,
 		&rule.CreatedAt, &rule.UpdatedAt,
 	)
 	if err != nil {
 		return rule, err
+	}
+	if rule.Kind == "" {
+		rule.Kind = dsl.KindTrigger
+	}
+	if rule.Kind == dsl.KindTrigger && rule.TriggerSource == "" {
+		rule.TriggerSource = dsl.TriggerSourceInboundSMS
 	}
 	rule.Enabled = enInt != 0
 	rule.StopOnMatch = stopInt != 0
@@ -384,7 +668,11 @@ func scanRule(r rowScanner) (Rule, error) {
 	if rule.Actions == nil {
 		rule.Actions = []ActionConfig{}
 	}
-	if ast, diag := dsl.Parse(rule.Expression); diag == nil {
+	if ast, diag := dsl.ParseForContext(rule.Expression, dsl.ParseContext{
+		Kind:                 rule.Kind,
+		TriggerSource:        rule.TriggerSource,
+		SkipOutboundIDLookup: true,
+	}); diag == nil {
 		_, rule.IsDNF = dsl.ToDNF(ast)
 	}
 	return rule, nil

@@ -2,18 +2,24 @@ import { useCallback, useEffect, useState } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { apiFetch } from "@/lib/api";
 import { useEventStream } from "@/lib/sse";
+import { AutomationLayout } from "@/components/AutomationLayout";
 import { Layout } from "@/components/Layout";
 import { LoginScreen } from "@/components/LoginScreen";
+import { AutomationAuditPage } from "@/pages/AutomationAuditPage";
+import { AutomationOverviewPage } from "@/pages/AutomationOverviewPage";
+import { AutomationWebhooksPage } from "@/pages/AutomationWebhooksPage";
 import { CellularPage, type CellularSnapshot } from "@/pages/CellularPage";
 import { CredentialsPage } from "@/pages/CredentialsPage";
-import { RouterSettingsPage, type RouterPoolStatus } from "@/pages/RouterSettingsPage";
+import type { RouterPoolStatus } from "@/pages/RouterSettingsPage";
 import { RulesPage } from "@/pages/RulesPage";
+import { SettingsPage } from "@/pages/SettingsPage";
 import { SmsPage } from "@/pages/SmsPage";
 
 export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authDisabled, setAuthDisabled] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
+  const [resetEnvActive, setResetEnvActive] = useState(false);
 
   const [poolStatus, setPoolStatus] = useState<RouterPoolStatus | null>(null);
   const [cellularSnap, setCellularSnap] = useState<CellularSnapshot | null>(null);
@@ -22,9 +28,14 @@ export default function App() {
 
   const checkAuth = useCallback(async () => {
     try {
-      const st = await apiFetch<{ auth_disabled: boolean; authenticated: boolean }>("/api/auth/status");
+      const st = await apiFetch<{
+        auth_disabled: boolean;
+        authenticated: boolean;
+        reset_env_active?: boolean;
+      }>("/api/auth/status");
       setAuthDisabled(st.auth_disabled);
       setAuthenticated(st.authenticated);
+      setResetEnvActive(Boolean(st.reset_env_active));
     } finally {
       setAuthLoading(false);
     }
@@ -116,17 +127,24 @@ export default function App() {
           path="/sms"
           element={<SmsPage cellularSnapshot={cellularSnap} refreshNonce={smsNonce} />}
         />
-        <Route
-          path="/rules"
-          element={<RulesPage cellularSnapshot={cellularSnap} refreshNonce={rulesNonce} />}
-        />
+        <Route path="/automation" element={<AutomationLayout />}>
+          <Route index element={<AutomationOverviewPage refreshNonce={rulesNonce} />} />
+          <Route
+            path="rules"
+            element={<RulesPage cellularSnapshot={cellularSnap} refreshNonce={rulesNonce} />}
+          />
+          <Route path="webhooks" element={<AutomationWebhooksPage />} />
+          <Route path="audit" element={<AutomationAuditPage refreshNonce={rulesNonce} />} />
+        </Route>
         <Route path="/credentials" element={<CredentialsPage />} />
         <Route
-          path="/router"
+          path="/settings"
           element={
-            <RouterSettingsPage
+            <SettingsPage
               poolStatus={poolStatus}
               onRefreshStatus={loadInitialState}
+              authDisabled={authDisabled}
+              resetEnvActive={resetEnvActive}
             />
           }
         />

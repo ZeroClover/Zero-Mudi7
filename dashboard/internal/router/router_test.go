@@ -26,8 +26,8 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"zero-mudi7/dashboard/internal/auth"
-	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/credentials"
+	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/db"
 	"zero-mudi7/dashboard/internal/events"
 	"zero-mudi7/dashboard/internal/redact"
@@ -452,7 +452,7 @@ func TestInboundWebhookAuthAndPOSIXHookGenerator(t *testing.T) {
 	})
 
 	// Even with AUTH_DISABLED=true, /api/webhooks/router/sms MUST enforce Bearer auth!
-	authMgr, err := auth.NewManager(nil, nil, "", true)
+	authMgr, err := auth.NewManager(nil, nil, "", true, false, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,7 +584,7 @@ func TestSSHManagedWebhookInspectDeployRestore(t *testing.T) {
 	credSvc, conn, _, wh := setupRouterTestEnv(t, DefaultConnectorConfig(60))
 	routerHandler := NewHandler(conn, wh)
 
-	authMgr, err := auth.NewManager(nil, nil, "", true)
+	authMgr, err := auth.NewManager(nil, nil, "", true, false, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

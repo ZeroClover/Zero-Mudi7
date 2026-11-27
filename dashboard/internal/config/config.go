@@ -15,6 +15,7 @@ type Config struct {
 	DataDir                     string
 	AppSecretKey                string
 	DashboardPassword           string
+	ResetDashboardPassword      bool
 	AuthDisabled                bool
 	LogLevel                    string
 	SwitchReconnectGraceSeconds int
@@ -29,6 +30,7 @@ func Load() (Config, error) {
 		DataDir:                     envOrDefault("DATA_DIR", "/data"),
 		AppSecretKey:                os.Getenv("APP_SECRET_KEY"),
 		DashboardPassword:           os.Getenv("DASHBOARD_PASSWORD"),
+		ResetDashboardPassword:      strings.EqualFold(strings.TrimSpace(os.Getenv("RESET_DASHBOARD_PASSWORD")), "true"),
 		AuthDisabled:                strings.EqualFold(strings.TrimSpace(os.Getenv("AUTH_DISABLED")), "true"),
 		LogLevel:                    strings.ToLower(envOrDefault("LOG_LEVEL", "info")),
 		SwitchReconnectGraceSeconds: 60,
@@ -36,8 +38,8 @@ func Load() (Config, error) {
 		ShellMaxOutputBytes:         64 * 1024,
 	}
 
-	if !cfg.AuthDisabled && cfg.DashboardPassword == "" {
-		return Config{}, errors.New("authentication is fail-closed: set DASHBOARD_PASSWORD or explicitly set AUTH_DISABLED=true")
+	if cfg.ResetDashboardPassword && cfg.DashboardPassword == "" {
+		return Config{}, errors.New("RESET_DASHBOARD_PASSWORD=true requires non-empty DASHBOARD_PASSWORD")
 	}
 
 	if cfg.LogLevel != "info" && cfg.LogLevel != "debug" && cfg.LogLevel != "warn" && cfg.LogLevel != "error" {

@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
@@ -26,6 +28,12 @@ const (
 
 	defaultShellTimeoutSeconds = 15
 	maxShellOutputBytes        = 64 * 1024
+
+	maxShellVarBodyBytes        = 64 * 1024
+	maxShellVarQueryBytes       = 8 * 1024
+	maxShellVarContentTypeBytes = 512
+	maxShellVarMatchBytes       = 64 * 1024
+	maxShellEventJSONBytes      = 96 * 1024
 )
 
 // ShellRunResult holds non-content outcome metrics for exec_shell execution.
@@ -107,38 +115,303 @@ func BuildStdinPayload(shell string, ev EventValues, userScript string) (interpC
 	}
 }
 
-func buildEnvMap(ev EventValues) [][2]string {
-	eventJSON, _ := json.Marshal(map[string]any{
-		"sms_id":               ev.SMSID,
-		"sms_slot":             ev.SMSSlot,
-		"sms_sim_name":         ev.SMSSimName,
-		"sms_sender":           ev.SMSSender,
-		"sms_sender_toa":       ev.SMSSenderTOA,
-		"sms_body":             ev.SMSBody,
-		"sms_timestamp":        ev.SMSTimestamp,
-		"cellular_active_slot": ev.CellularActiveSlot,
-		"cellular_rat":         ev.CellularRAT,
-		"matches":              ev.Captures,
-	})
-	pairs := [][2]string{
-		{"SMS_ID", ev.SMSID},
-		{"SMS_SLOT", strconv.Itoa(ev.SMSSlot)},
-		{"SMS_SIM_NAME", ev.SMSSimName},
-		{"SMS_SENDER", ev.SMSSender},
-		{"SMS_SENDER_TOA", ev.SMSSenderTOA},
-		{"SMS_BODY", ev.SMSBody},
-		{"SMS_TIMESTAMP", ev.SMSTimestamp},
-		{"CELLULAR_ACTIVE_SLOT", strconv.Itoa(ev.CellularActiveSlot)},
-		{"SMS_EVENT_JSON", string(eventJSON)},
+func stripNUL(s string) string {
+	if !strings.ContainsRune(s, '\x00') {
+		return s
 	}
+	return strings.ReplaceAll(s, "\x00", "")
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	if maxBytes <= 0 {
+		return "", len(s) > 0
+	}
+	// Walk back to a valid UTF-8 rune boundary so we never emit broken UTF-8 sequences.
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n], true
+}
+
+func buildEnvMap(ev EventValues) [][2]string {
+	tt := ev.effectiveTriggerType()
+	rat := stripNUL(ev.CellularRAT)
+
+	// Sanitize & cap regex captures (<= 64 KiB each, max 10)
+	cappedMatches := make([]string, 0, min(len(ev.Captures), 10))
+	for i := 0; i < len(ev.Captures) && i < 10; i++ {
+		m, _ := truncateUTF8Bytes(stripNUL(ev.Captures[i]), maxShellVarMatchBytes)
+		cappedMatches = append(cappedMatches, m)
+	}
+
+	autoJSON := buildBoundedAutomationEventJSON(tt, ev, cappedMatches, maxShellEventJSONBytes)
+
+	pairs := [][2]string{
+		{"AUTOMATION_TRIGGER_TYPE", tt},
+		{"CELLULAR_ACTIVE_SLOT", strconv.Itoa(ev.CellularActiveSlot)},
+		{"CELLULAR_RAT", rat},
+		{"AUTOMATION_EVENT_JSON", autoJSON},
+	}
+
 	for i := 0; i <= 9; i++ {
 		val := ""
-		if i < len(ev.Captures) {
-			val = ev.Captures[i]
+		if i < len(cappedMatches) {
+			val = cappedMatches[i]
 		}
-		pairs = append(pairs, [2]string{"SMS_MATCH_" + strconv.Itoa(i), val})
+		pairs = append(pairs, [2]string{"MATCH_" + strconv.Itoa(i), val})
 	}
+
+	switch tt {
+	case TriggerTypeInboundSMS:
+		smsBody, _ := truncateUTF8Bytes(stripNUL(ev.SMSBody), maxShellVarBodyBytes)
+		smsEventJSON := buildBoundedLegacySMSEventJSON(ev, cappedMatches, maxShellEventJSONBytes)
+		pairs = append(pairs,
+			[2]string{"SMS_ID", stripNUL(ev.SMSID)},
+			[2]string{"SMS_SLOT", strconv.Itoa(ev.SMSSlot)},
+			[2]string{"SMS_SIM_NAME", stripNUL(ev.SMSSimName)},
+			[2]string{"SMS_SENDER", stripNUL(ev.SMSSender)},
+			[2]string{"SMS_SENDER_TOA", stripNUL(ev.SMSSenderTOA)},
+			[2]string{"SMS_BODY", smsBody},
+			[2]string{"SMS_TIMESTAMP", stripNUL(ev.SMSTimestamp)},
+			[2]string{"SMS_EVENT_JSON", smsEventJSON},
+		)
+		for i := 0; i <= 9; i++ {
+			val := ""
+			if i < len(cappedMatches) {
+				val = cappedMatches[i]
+			}
+			pairs = append(pairs, [2]string{"SMS_MATCH_" + strconv.Itoa(i), val})
+		}
+
+	case TriggerTypeInboundWebhook:
+		whBody, _ := truncateUTF8Bytes(stripNUL(ev.WebhookBody), maxShellVarBodyBytes)
+		whQuery, _ := truncateUTF8Bytes(stripNUL(ev.WebhookQuery), maxShellVarQueryBytes)
+		whCT, _ := truncateUTF8Bytes(stripNUL(ev.WebhookContentType), maxShellVarContentTypeBytes)
+		pairs = append(pairs,
+			[2]string{"WEBHOOK_RULE_ID", stripNUL(ev.WebhookRuleID)},
+			[2]string{"WEBHOOK_NAME", stripNUL(ev.WebhookName)},
+			[2]string{"WEBHOOK_METHOD", stripNUL(ev.WebhookMethod)},
+			[2]string{"WEBHOOK_BODY", whBody},
+			[2]string{"WEBHOOK_QUERY", whQuery},
+			[2]string{"WEBHOOK_CONTENT_TYPE", whCT},
+		)
+
+	case TriggerTypeSchedule:
+		pairs = append(pairs,
+			[2]string{"SCHEDULE_CRON", stripNUL(ev.ScheduleCron)},
+			[2]string{"SCHEDULE_FIRED_AT", stripNUL(ev.ScheduleFiredAt)},
+		)
+	}
+
 	return pairs
+}
+
+func buildBoundedAutomationEventJSON(tt string, ev EventValues, matches []string, maxBytes int) string {
+	switch tt {
+	case TriggerTypeInboundWebhook:
+		body, bodyTrunc := truncateUTF8Bytes(stripNUL(ev.WebhookBody), maxShellVarBodyBytes)
+		query, _ := truncateUTF8Bytes(stripNUL(ev.WebhookQuery), maxShellVarQueryBytes)
+		ct, _ := truncateUTF8Bytes(stripNUL(ev.WebhookContentType), maxShellVarContentTypeBytes)
+		return marshalBoundedEventJSON(maxBytes, body, bodyTrunc, query, matches, func(curBody string, bTrunc bool, curQuery string, curMatches []string, eTrunc bool) any {
+			m := map[string]any{
+				"trigger_type": TriggerTypeInboundWebhook,
+				"webhook": map[string]any{
+					"rule_id":        stripNUL(ev.WebhookRuleID),
+					"name":           stripNUL(ev.WebhookName),
+					"method":         stripNUL(ev.WebhookMethod),
+					"content_type":   ct,
+					"query":          curQuery,
+					"body":           curBody,
+					"body_truncated": bTrunc,
+				},
+				"cellular": map[string]any{
+					"active_slot": ev.CellularActiveSlot,
+					"rat":         stripNUL(ev.CellularRAT),
+				},
+				"matches": curMatches,
+			}
+			if eTrunc {
+				m["event_truncated"] = true
+			}
+			return m
+		})
+
+	case TriggerTypeSchedule:
+		return marshalBoundedEventJSON(maxBytes, "", false, "", matches, func(_ string, _ bool, _ string, curMatches []string, eTrunc bool) any {
+			m := map[string]any{
+				"trigger_type": TriggerTypeSchedule,
+				"schedule": map[string]any{
+					"cron":     stripNUL(ev.ScheduleCron),
+					"fired_at": stripNUL(ev.ScheduleFiredAt),
+				},
+				"cellular": map[string]any{
+					"active_slot": ev.CellularActiveSlot,
+					"rat":         stripNUL(ev.CellularRAT),
+				},
+				"matches": curMatches,
+			}
+			if eTrunc {
+				m["event_truncated"] = true
+			}
+			return m
+		})
+
+	default: // inbound_sms
+		body, bodyTrunc := truncateUTF8Bytes(stripNUL(ev.SMSBody), maxShellVarBodyBytes)
+		return marshalBoundedEventJSON(maxBytes, body, bodyTrunc, "", matches, func(curBody string, bTrunc bool, _ string, curMatches []string, eTrunc bool) any {
+			smsObj := map[string]any{
+				"id":         stripNUL(ev.SMSID),
+				"slot":       ev.SMSSlot,
+				"sim_name":   stripNUL(ev.SMSSimName),
+				"sender":     stripNUL(ev.SMSSender),
+				"sender_toa": stripNUL(ev.SMSSenderTOA),
+				"body":       curBody,
+				"timestamp":  stripNUL(ev.SMSTimestamp),
+			}
+			if bTrunc {
+				smsObj["body_truncated"] = true
+			}
+			m := map[string]any{
+				"trigger_type": TriggerTypeInboundSMS,
+				"sms":          smsObj,
+				"cellular": map[string]any{
+					"active_slot": ev.CellularActiveSlot,
+					"rat":         stripNUL(ev.CellularRAT),
+				},
+				"matches": curMatches,
+			}
+			if eTrunc {
+				m["event_truncated"] = true
+			}
+			return m
+		})
+	}
+}
+
+func buildBoundedLegacySMSEventJSON(ev EventValues, matches []string, maxBytes int) string {
+	body, bodyTrunc := truncateUTF8Bytes(stripNUL(ev.SMSBody), maxShellVarBodyBytes)
+	return marshalBoundedEventJSON(maxBytes, body, bodyTrunc, "", matches, func(curBody string, bTrunc bool, _ string, curMatches []string, eTrunc bool) any {
+		m := map[string]any{
+			"sms_id":               stripNUL(ev.SMSID),
+			"sms_slot":             ev.SMSSlot,
+			"sms_sim_name":         stripNUL(ev.SMSSimName),
+			"sms_sender":           stripNUL(ev.SMSSender),
+			"sms_sender_toa":       stripNUL(ev.SMSSenderTOA),
+			"sms_body":             curBody,
+			"sms_timestamp":        stripNUL(ev.SMSTimestamp),
+			"cellular_active_slot": ev.CellularActiveSlot,
+			"cellular_rat":         stripNUL(ev.CellularRAT),
+			"matches":              curMatches,
+		}
+		if bTrunc {
+			m["body_truncated"] = true
+		}
+		if eTrunc {
+			m["event_truncated"] = true
+		}
+		return m
+	})
+}
+
+// marshalBoundedEventJSON guarantees the resulting JSON strictly satisfies len(out) <= maxBytes (96 KiB)
+// by first truncating embedded body (setting body_truncated), then if still > maxBytes,
+// trimming embedded query and matches (setting event_truncated).
+func marshalBoundedEventJSON(
+	maxBytes int,
+	body string,
+	bodyTrunc bool,
+	query string,
+	matches []string,
+	build func(curBody string, bTrunc bool, curQuery string, curMatches []string, eTrunc bool) any,
+) string {
+	curMatches := append([]string(nil), matches...)
+	if curMatches == nil {
+		curMatches = []string{}
+	}
+	curBody := body
+	curQuery := query
+	bTrunc := bodyTrunc
+	eTrunc := false
+
+	b, _ := json.Marshal(build(curBody, bTrunc, curQuery, curMatches, eTrunc))
+	if len(b) <= maxBytes {
+		return string(b)
+	}
+
+	// Phase 1: binary-search shrink embedded body first
+	if len(curBody) > 0 {
+		lo, hi := 0, len(curBody)
+		best := ""
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			cand, _ := truncateUTF8Bytes(curBody, mid)
+			enc, _ := json.Marshal(build(cand, true, curQuery, curMatches, false))
+			if len(enc) <= maxBytes {
+				best = cand
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		curBody = best
+		bTrunc = true
+		b, _ = json.Marshal(build(curBody, bTrunc, curQuery, curMatches, false))
+		if len(b) <= maxBytes {
+			return string(b)
+		}
+	}
+
+	// Phase 2: still > maxBytes (e.g., large regex captures or heavily escaped query) -> trim matches & query with event_truncated: true
+	eTrunc = true
+	if len(curQuery) > 1024 {
+		curQuery, _ = truncateUTF8Bytes(curQuery, 1024)
+		b, _ = json.Marshal(build(curBody, bTrunc, curQuery, curMatches, eTrunc))
+		if len(b) <= maxBytes {
+			return string(b)
+		}
+	}
+
+	// Binary search max per-match cap across matches
+	if len(curMatches) > 0 {
+		maxLen := 0
+		for _, m := range curMatches {
+			if len(m) > maxLen {
+				maxLen = len(m)
+			}
+		}
+		lo, hi := 0, maxLen
+		bestMatches := make([]string, len(curMatches))
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			cand := make([]string, len(curMatches))
+			for i, m := range curMatches {
+				cand[i], _ = truncateUTF8Bytes(m, mid)
+			}
+			enc, _ := json.Marshal(build(curBody, bTrunc, curQuery, cand, eTrunc))
+			if len(enc) <= maxBytes {
+				bestMatches = cand
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		curMatches = bestMatches
+		b, _ = json.Marshal(build(curBody, bTrunc, curQuery, curMatches, eTrunc))
+		if len(b) <= maxBytes {
+			return string(b)
+		}
+	}
+
+	// Final fallback: drop matches and query completely so maxBytes is unconditionally respected
+	curMatches = []string{}
+	curQuery = ""
+	curBody = ""
+	b, _ = json.Marshal(build(curBody, bTrunc, curQuery, curMatches, true))
+	return string(b)
 }
 
 func quotePOSIX(s string) string {
@@ -306,22 +579,27 @@ func runContainerShell(ctx context.Context, sh, script string, ev EventValues, l
 		}
 	}
 
-	wrapped := "{\n:\n" + script + "\n} </dev/null\n"
+	_, stdinPayload, err := BuildStdinPayload(sh, ev, script)
+	if err != nil {
+		return ShellRunResult{Status: "failed", DurationMS: time.Since(start).Milliseconds(), ErrorCode: "invalid_shell"}
+	}
+
 	cmd := exec.Command(binPath, "-s")
-	cmd.Stdin = strings.NewReader(wrapped)
+	cmd.Stdin = strings.NewReader(stdinPayload)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	// Sanitized environment allowlist excluding APP_SECRET_KEY, DASHBOARD_PASSWORD, etc.
-	env := []string{
+	tz := strings.TrimSpace(os.Getenv("TZ"))
+	if tz == "" {
+		tz = "UTC"
+	}
+	// Sanitized minimal environment allowlist excluding APP_SECRET_KEY, DASHBOARD_PASSWORD, etc.
+	// Event variables stream via the POSIX export prologue over stdin (unified with SSH targets).
+	cmd.Env = []string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"HOME=/tmp",
 		"LANG=C.UTF-8",
-		"TZ=UTC",
+		"TZ=" + tz,
 	}
-	for _, kv := range buildEnvMap(ev) {
-		env = append(env, kv[0]+"="+kv[1])
-	}
-	cmd.Env = env
 
 	outBuf := &limitedBuf{limit: limit}
 	errBuf := &limitedBuf{limit: limit}

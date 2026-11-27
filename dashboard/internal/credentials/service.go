@@ -5,10 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
-	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,10 +17,9 @@ import (
 )
 
 var (
-	ErrNotFound     = errors.New("credential not found")
-	ErrConflict     = errors.New("credential is in use")
-	ErrValidation   = errors.New("validation failed")
-	reTemplateToken = regexp.MustCompile(`\{\{[^}]+\}\}`)
+	ErrNotFound   = errors.New("credential not found")
+	ErrConflict   = errors.New("credential is in use")
+	ErrValidation = errors.New("validation failed")
 )
 
 // ValidationError carries a human-readable validation failure reason.
@@ -49,28 +44,40 @@ func (e *ConflictError) Is(target error) bool {
 	return target == ErrConflict
 }
 
-// Service manages encrypted credential persistence, duplication, reference checks, and host-key pinning.
+// Service manages encrypted SSH credential persistence, duplication, reference checks, and host-key pinning.
 type Service struct {
 	db       *sql.DB
 	vault    *crypto.Vault
 	redactor *redact.Redactor
 
 	mu        sync.RWMutex
+	refMu     *sync.Mutex
 	onUpdated []func(id string)
 }
 
-// NewService constructs a Credential Vault Service.
+// NewService constructs an SSH-only Credential Vault Service.
 func NewService(db *sql.DB, vault *crypto.Vault, redactor *redact.Redactor) *Service {
 	svc := &Service{
 		db:       db,
 		vault:    vault,
 		redactor: redactor,
+		refMu:    &sync.Mutex{},
 	}
 	svc.registerExistingSecrets()
 	return svc
 }
 
-// OnUpdate registers a callback fired whenever a credential is updated or its host key is reset.
+// SetMutationLock injects a shared mutex serializing reference-checked deletions with automation rule saves.
+func (s *Service) SetMutationLock(mu *sync.Mutex) {
+	if mu == nil {
+		mu = &sync.Mutex{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refMu = mu
+}
+
+// OnUpdate registers a callback fired whenever an SSH credential is updated or its host key is reset.
 func (s *Service) OnUpdate(fn func(id string)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -87,47 +94,35 @@ func (s *Service) notifyUpdated(id string) {
 }
 
 func (s *Service) registerExistingSecrets() {
-	rows, err := s.db.Query(`SELECT id, type, secret_ciphertext FROM credentials`)
+	rows, err := s.db.Query(`SELECT secret_ciphertext FROM credentials WHERE type = 'ssh'`)
 	if err != nil {
 		return
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var id, typ string
 		var ct []byte
-		if err := rows.Scan(&id, &typ, &ct); err != nil {
+		if err := rows.Scan(&ct); err != nil {
 			continue
 		}
 		pt, err := s.vault.Decrypt(ct)
 		if err != nil {
 			continue
 		}
-		s.registerPlaintext(typ, pt)
+		s.registerPlaintext(pt)
 	}
 }
 
-func (s *Service) registerPlaintext(typ string, pt []byte) {
+func (s *Service) registerPlaintext(pt []byte) {
 	if s.redactor == nil {
 		return
 	}
-	switch typ {
-	case TypeSSH:
-		var sec SSHSecret
-		if json.Unmarshal(pt, &sec) == nil {
-			s.redactor.AddSecrets(sec.Password, sec.PrivateKey, sec.Passphrase)
-		}
-	case TypeWebhook:
-		var sec WebhookSecret
-		if json.Unmarshal(pt, &sec) == nil {
-			s.redactor.AddSecrets(sec.URL, sec.Token, sec.BasicPass)
-			for _, v := range sec.SecretHeaders {
-				s.redactor.AddSecrets(v)
-			}
-		}
+	var sec SSHSecret
+	if json.Unmarshal(pt, &sec) == nil {
+		s.redactor.AddSecrets(sec.Password, sec.PrivateKey, sec.Passphrase)
 	}
 }
 
-// List returns all credentials with write-only secret metadata and active references.
+// List returns all SSH credentials with write-only secret metadata and active references.
 func (s *Service) List() ([]CredentialView, error) {
 	refsMap, err := s.allReferences()
 	if err != nil {
@@ -137,6 +132,7 @@ func (s *Service) List() ([]CredentialView, error) {
 	rows, err := s.db.Query(`
 		SELECT id, name, type, config_json, secret_meta_json, created_at, updated_at
 		FROM credentials
+		WHERE type = 'ssh'
 		ORDER BY name COLLATE NOCASE ASC, created_at ASC
 	`)
 	if err != nil {
@@ -144,7 +140,7 @@ func (s *Service) List() ([]CredentialView, error) {
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []CredentialView
+	out := []CredentialView{}
 	for rows.Next() {
 		var v CredentialView
 		var cfgStr, metaStr string
@@ -161,19 +157,16 @@ func (s *Service) List() ([]CredentialView, error) {
 		}
 		out = append(out, v)
 	}
-	if out == nil {
-		out = []CredentialView{}
-	}
 	return out, rows.Err()
 }
 
-// Get returns a single safe CredentialView by ID.
+// Get returns a single safe SSH CredentialView by ID.
 func (s *Service) Get(id string) (*CredentialView, error) {
 	var v CredentialView
 	var cfgStr, metaStr string
 	err := s.db.QueryRow(`
 		SELECT id, name, type, config_json, secret_meta_json, created_at, updated_at
-		FROM credentials WHERE id = ?
+		FROM credentials WHERE id = ? AND type = 'ssh'
 	`, id).Scan(&v.ID, &v.Name, &v.Type, &cfgStr, &metaStr, &v.CreatedAt, &v.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -193,14 +186,14 @@ func (s *Service) Get(id string) (*CredentialView, error) {
 	return &v, nil
 }
 
-// GetDecrypted returns decrypted credential secrets strictly for internal backend consumers.
+// GetDecrypted returns decrypted SSH credential secrets strictly for internal backend consumers.
 func (s *Service) GetDecrypted(id string) (*DecryptedCredential, error) {
 	var dc DecryptedCredential
 	var cfgStr, metaStr string
 	var ct []byte
 	err := s.db.QueryRow(`
 		SELECT id, name, type, config_json, secret_ciphertext, secret_meta_json, created_at, updated_at
-		FROM credentials WHERE id = ?
+		FROM credentials WHERE id = ? AND type = 'ssh'
 	`, id).Scan(&dc.ID, &dc.Name, &dc.Type, &cfgStr, &ct, &metaStr, &dc.CreatedAt, &dc.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -215,41 +208,33 @@ func (s *Service) GetDecrypted(id string) (*DecryptedCredential, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decrypt credential %s: %w", id, err)
 	}
-	switch dc.Type {
-	case TypeSSH:
-		var cfg SSHConfig
-		if err := json.Unmarshal([]byte(cfgStr), &cfg); err != nil {
-			return nil, err
-		}
-		var sec SSHSecret
-		if err := json.Unmarshal(pt, &sec); err != nil {
-			return nil, err
-		}
-		dc.SSHConfig = &cfg
-		dc.SSHSecret = &sec
-	case TypeWebhook:
-		var cfg WebhookConfig
-		if err := json.Unmarshal([]byte(cfgStr), &cfg); err != nil {
-			return nil, err
-		}
-		var sec WebhookSecret
-		if err := json.Unmarshal(pt, &sec); err != nil {
-			return nil, err
-		}
-		dc.WebhookConfig = &cfg
-		dc.WebhookSecret = &sec
-	default:
-		return nil, fmt.Errorf("unknown credential type %q", dc.Type)
+	var cfg SSHConfig
+	if err := json.Unmarshal([]byte(cfgStr), &cfg); err != nil {
+		return nil, err
 	}
-	s.registerPlaintext(dc.Type, pt)
+	var sec SSHSecret
+	if err := json.Unmarshal(pt, &sec); err != nil {
+		return nil, err
+	}
+	dc.SSHConfig = &cfg
+	dc.SSHSecret = &sec
+	s.registerPlaintext(pt)
 	return &dc, nil
 }
 
-// Create inserts a new credential or duplicates an existing credential using server-side secret inheritance.
+// Create inserts a new SSH credential or duplicates an existing SSH credential using server-side secret inheritance.
 func (s *Service) Create(req SaveRequest) (*CredentialView, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return nil, &ValidationError{Message: "credential name is required"}
+	}
+
+	typ := strings.ToLower(strings.TrimSpace(req.Type))
+	if typ == "" {
+		typ = TypeSSH
+	}
+	if typ != TypeSSH {
+		return nil, &ValidationError{Message: "only 'ssh' credentials are managed in Credential Vault; manage webhooks under Automation -> Webhooks"}
 	}
 
 	var src *DecryptedCredential
@@ -259,22 +244,12 @@ func (s *Service) Create(req SaveRequest) (*CredentialView, error) {
 		if err != nil {
 			return nil, err
 		}
-		if req.Type == "" {
-			req.Type = src.Type
-		} else if req.Type != src.Type {
-			return nil, &ValidationError{Message: "source_credential_id type mismatch"}
-		}
-	}
-
-	typ := strings.ToLower(strings.TrimSpace(req.Type))
-	if typ != TypeSSH && typ != TypeWebhook {
-		return nil, &ValidationError{Message: "type must be 'ssh' or 'webhook'"}
 	}
 
 	id := uuid.NewString()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
-	cfgJSON, secCT, metaJSON, ptBytes, err := s.buildMaterialized(typ, req, src)
+	cfgJSON, secCT, metaJSON, ptBytes, err := s.buildSSHMaterialized(req, src)
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +257,7 @@ func (s *Service) Create(req SaveRequest) (*CredentialView, error) {
 	_, err = s.db.Exec(`
 		INSERT INTO credentials (id, name, type, config_json, secret_ciphertext, secret_meta_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, id, name, typ, cfgJSON, secCT, metaJSON, now, now)
+	`, id, name, TypeSSH, cfgJSON, secCT, metaJSON, now, now)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return nil, &ValidationError{Message: fmt.Sprintf("credential name %q already exists", name)}
@@ -290,11 +265,11 @@ func (s *Service) Create(req SaveRequest) (*CredentialView, error) {
 		return nil, fmt.Errorf("insert credential: %w", err)
 	}
 
-	s.registerPlaintext(typ, ptBytes)
+	s.registerPlaintext(ptBytes)
 	return s.Get(id)
 }
 
-// Update modifies an existing credential while preserving inherited encrypted secrets.
+// Update modifies an existing SSH credential while preserving inherited encrypted secrets.
 func (s *Service) Update(id string, req SaveRequest) (*CredentialView, error) {
 	existing, err := s.GetDecrypted(id)
 	if err != nil {
@@ -305,23 +280,21 @@ func (s *Service) Update(id string, req SaveRequest) (*CredentialView, error) {
 	if name == "" {
 		return nil, &ValidationError{Message: "credential name is required"}
 	}
-	if req.Type != "" && strings.ToLower(strings.TrimSpace(req.Type)) != existing.Type {
-		return nil, &ValidationError{Message: "credential type cannot be changed"}
+	if req.Type != "" && strings.ToLower(strings.TrimSpace(req.Type)) != TypeSSH {
+		return nil, &ValidationError{Message: "only 'ssh' credentials are managed in Credential Vault"}
 	}
 
-	cfgJSON, secCT, metaJSON, ptBytes, err := s.buildMaterialized(existing.Type, req, existing)
+	cfgJSON, secCT, metaJSON, ptBytes, err := s.buildSSHMaterialized(req, existing)
 	if err != nil {
 		return nil, err
 	}
-	if existing.Type == TypeSSH {
-		var sshCfg SSHConfig
-		if parseErr := json.Unmarshal([]byte(cfgJSON), &sshCfg); parseErr == nil {
-			var poolCount int
-			if qErr := s.db.QueryRow(`SELECT COUNT(*) FROM router_endpoints WHERE credential_id = ?`, id).Scan(&poolCount); qErr == nil && poolCount > 0 {
-				if sshCfg.Shell != "sh" && sshCfg.Shell != "bash" {
-					return nil, &ValidationError{
-						Message: fmt.Sprintf("credential %q is assigned to router multi-path pool and must use shell sh or bash (got %q)", name, sshCfg.Shell),
-					}
+	var sshCfg SSHConfig
+	if parseErr := json.Unmarshal([]byte(cfgJSON), &sshCfg); parseErr == nil {
+		var poolCount int
+		if qErr := s.db.QueryRow(`SELECT COUNT(*) FROM router_endpoints WHERE credential_id = ?`, id).Scan(&poolCount); qErr == nil && poolCount > 0 {
+			if sshCfg.Shell != "sh" && sshCfg.Shell != "bash" {
+				return nil, &ValidationError{
+					Message: fmt.Sprintf("credential %q is assigned to router multi-path pool and must use shell sh or bash (got %q)", name, sshCfg.Shell),
 				}
 			}
 		}
@@ -331,7 +304,7 @@ func (s *Service) Update(id string, req SaveRequest) (*CredentialView, error) {
 	_, err = s.db.Exec(`
 		UPDATE credentials
 		SET name = ?, config_json = ?, secret_ciphertext = ?, secret_meta_json = ?, updated_at = ?
-		WHERE id = ?
+		WHERE id = ? AND type = 'ssh'
 	`, name, cfgJSON, secCT, metaJSON, now, id)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -340,13 +313,21 @@ func (s *Service) Update(id string, req SaveRequest) (*CredentialView, error) {
 		return nil, fmt.Errorf("update credential: %w", err)
 	}
 
-	s.registerPlaintext(existing.Type, ptBytes)
+	s.registerPlaintext(ptBytes)
 	s.notifyUpdated(id)
 	return s.Get(id)
 }
 
-// Delete removes a credential unless referenced by router_endpoints or automation_rules.
+// Delete removes an SSH credential unless referenced by router_endpoints or automation_rules external_ssh actions.
 func (s *Service) Delete(id string) error {
+	s.mu.RLock()
+	m := s.refMu
+	s.mu.RUnlock()
+	if m != nil {
+		m.Lock()
+		defer m.Unlock()
+	}
+
 	if _, err := s.Get(id); err != nil {
 		return err
 	}
@@ -357,7 +338,7 @@ func (s *Service) Delete(id string) error {
 	if len(refs) > 0 {
 		return &ConflictError{UsedBy: refs}
 	}
-	res, err := s.db.Exec(`DELETE FROM credentials WHERE id = ?`, id)
+	res, err := s.db.Exec(`DELETE FROM credentials WHERE id = ? AND type = 'ssh'`, id)
 	if err != nil {
 		return err
 	}
@@ -374,7 +355,7 @@ func (s *Service) SavePinnedHostKey(id string, pubKey ssh.PublicKey) error {
 	if err != nil {
 		return err
 	}
-	if dc.Type != TypeSSH || dc.SSHConfig == nil {
+	if dc.SSHConfig == nil {
 		return &ValidationError{Message: "not an ssh credential"}
 	}
 	authorized := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pubKey)))
@@ -390,7 +371,7 @@ func (s *Service) SavePinnedHostKey(id string, pubKey ssh.PublicKey) error {
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = s.db.Exec(`UPDATE credentials SET config_json = ?, secret_meta_json = ?, updated_at = ? WHERE id = ?`,
+	_, err = s.db.Exec(`UPDATE credentials SET config_json = ?, secret_meta_json = ?, updated_at = ? WHERE id = ? AND type = 'ssh'`,
 		string(cfgBytes), string(metaBytes), now, id)
 	return err
 }
@@ -401,7 +382,7 @@ func (s *Service) ResetHostKey(id string) (*CredentialView, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dc.Type != TypeSSH || dc.SSHConfig == nil {
+	if dc.SSHConfig == nil {
 		return nil, &ValidationError{Message: "host key reset applies only to ssh credentials"}
 	}
 	dc.SSHConfig.KnownHostKey = ""
@@ -415,24 +396,13 @@ func (s *Service) ResetHostKey(id string) (*CredentialView, error) {
 		return nil, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = s.db.Exec(`UPDATE credentials SET config_json = ?, secret_meta_json = ?, updated_at = ? WHERE id = ?`,
+	_, err = s.db.Exec(`UPDATE credentials SET config_json = ?, secret_meta_json = ?, updated_at = ? WHERE id = ? AND type = 'ssh'`,
 		string(cfgBytes), string(metaBytes), now, id)
 	if err != nil {
 		return nil, err
 	}
 	s.notifyUpdated(id)
 	return s.Get(id)
-}
-
-func (s *Service) buildMaterialized(typ string, req SaveRequest, src *DecryptedCredential) (cfgJSON string, secCT []byte, metaJSON string, ptBytes []byte, err error) {
-	switch typ {
-	case TypeSSH:
-		return s.buildSSHMaterialized(req, src)
-	case TypeWebhook:
-		return s.buildWebhookMaterialized(req, src)
-	default:
-		return "", nil, "", nil, &ValidationError{Message: "unsupported credential type"}
-	}
 }
 
 func (s *Service) buildSSHMaterialized(req SaveRequest, src *DecryptedCredential) (string, []byte, string, []byte, error) {
@@ -477,7 +447,6 @@ func (s *Service) buildSSHMaterialized(req SaveRequest, src *DecryptedCredential
 			}
 			cfg.KnownHostKey = explicitKey
 		} else if src != nil && (cfg.Host != baseCfg.Host || cfg.Port != baseCfg.Port) {
-			// Host or port changed without an explicit host key -> clear inherited pinned key
 			cfg.KnownHostKey = ""
 		}
 	} else if req.ResetHostKey {
@@ -558,122 +527,6 @@ func (s *Service) buildSSHMaterialized(req SaveRequest, src *DecryptedCredential
 	return string(cfgBytes), ct, string(metaBytes), pt, nil
 }
 
-func (s *Service) buildWebhookMaterialized(req SaveRequest, src *DecryptedCredential) (string, []byte, string, []byte, error) {
-	var baseCfg WebhookConfig
-	var baseSec WebhookSecret
-	if src != nil && src.WebhookConfig != nil && src.WebhookSecret != nil {
-		baseCfg = *src.WebhookConfig
-		baseSec = *src.WebhookSecret
-	} else {
-		baseCfg = WebhookConfig{
-			Method:  http.MethodPost,
-			Headers: map[string]string{},
-		}
-		baseSec = WebhookSecret{
-			AuthType:      "none",
-			SecretHeaders: map[string]string{},
-		}
-	}
-
-	cfg := baseCfg
-	if req.WebhookConfig != nil {
-		if m := strings.ToUpper(strings.TrimSpace(req.WebhookConfig.Method)); m != "" {
-			cfg.Method = m
-		} else if cfg.Method == "" {
-			cfg.Method = http.MethodPost
-		}
-		if req.WebhookConfig.Headers != nil {
-			cfg.Headers = req.WebhookConfig.Headers
-		}
-		cfg.BodyTemplate = req.WebhookConfig.BodyTemplate
-	}
-	if cfg.Headers == nil {
-		cfg.Headers = map[string]string{}
-	}
-	switch cfg.Method {
-	case http.MethodGet, http.MethodPost, http.MethodPut:
-	default:
-		return "", nil, "", nil, &ValidationError{Message: "webhook method must be GET, POST, or PUT"}
-	}
-
-	sec := baseSec
-	if sec.SecretHeaders == nil {
-		sec.SecretHeaders = map[string]string{}
-	}
-	if req.WebhookSecrets != nil {
-		sec.URL = applySecretField(baseSec.URL, req.WebhookSecrets.URL)
-		if at := strings.ToLower(strings.TrimSpace(req.WebhookSecrets.AuthType)); at != "" {
-			sec.AuthType = at
-		}
-		sec.Token = applySecretField(baseSec.Token, req.WebhookSecrets.Token)
-		if req.WebhookSecrets.BasicUser != nil {
-			sec.BasicUser = *req.WebhookSecrets.BasicUser
-		}
-		sec.BasicPass = applySecretField(baseSec.BasicPass, req.WebhookSecrets.BasicPass)
-		if req.WebhookSecrets.SecretHeaders != nil {
-			nextHeaders := make(map[string]string)
-			for k, input := range req.WebhookSecrets.SecretHeaders {
-				k = strings.TrimSpace(k)
-				if k == "" {
-					continue
-				}
-				val := applySecretField(baseSec.SecretHeaders[k], input)
-				if val != "" {
-					nextHeaders[k] = val
-				}
-			}
-			sec.SecretHeaders = nextHeaders
-		}
-	}
-	if sec.AuthType == "" {
-		sec.AuthType = "none"
-	}
-	switch sec.AuthType {
-	case "none", "bearer", "basic", "header":
-	default:
-		return "", nil, "", nil, &ValidationError{Message: "webhook auth_type must be none, bearer, basic, or header"}
-	}
-
-	preview, err := BuildURLPreview(sec.URL)
-	if err != nil {
-		return "", nil, "", nil, &ValidationError{Message: err.Error()}
-	}
-
-	secretHeaderKeys := make([]string, 0, len(sec.SecretHeaders))
-	for k := range sec.SecretHeaders {
-		secretHeaderKeys = append(secretHeaderKeys, k)
-	}
-	sort.Strings(secretHeaderKeys)
-
-	meta := SecretMeta{
-		HasURL:           true,
-		URLPreview:       preview,
-		AuthType:         sec.AuthType,
-		HasToken:         sec.Token != "",
-		BasicUser:        sec.BasicUser,
-		HasBasicPass:     sec.BasicPass != "",
-		SecretHeaderKeys: secretHeaderKeys,
-	}
-
-	cfgBytes, err := json.Marshal(cfg)
-	if err != nil {
-		return "", nil, "", nil, err
-	}
-	pt, err := json.Marshal(sec)
-	if err != nil {
-		return "", nil, "", nil, err
-	}
-	ct, err := s.vault.Encrypt(pt)
-	if err != nil {
-		return "", nil, "", nil, err
-	}
-	metaBytes, err := json.Marshal(meta)
-	if err != nil {
-		return "", nil, "", nil, err
-	}
-	return string(cfgBytes), ct, string(metaBytes), pt, nil
-}
-
 func applySecretField(existing string, input *SecretInput) string {
 	if input == nil {
 		return existing
@@ -688,32 +541,6 @@ func applySecretField(existing string, input *SecretInput) string {
 	default:
 		return existing
 	}
-}
-
-// BuildURLPreview validates an HTTP/HTTPS webhook URL (allowing {{...}} placeholders) and produces
-// a redacted <scheme>://<host>[/•••] preview without exposing paths, query strings, or embedded tokens.
-func BuildURLPreview(rawURL string) (string, error) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return "", errors.New("webhook url is required")
-	}
-	sanitized := reTemplateToken.ReplaceAllString(trimmed, "PLACEHOLDER")
-	u, err := url.Parse(sanitized)
-	if err != nil {
-		return "", errors.New("invalid webhook url format")
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", errors.New("webhook url must use http or https scheme")
-	}
-	if u.Host == "" {
-		return "", errors.New("webhook url must include a valid host")
-	}
-	preview := scheme + "://" + u.Host
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		preview += "/•••"
-	}
-	return preview, nil
 }
 
 func (s *Service) allReferences() (map[string][]Reference, error) {
@@ -746,7 +573,7 @@ func (s *Service) allReferences() (map[string][]Reference, error) {
 		if err := ruleRows.Scan(&ruleID, &ruleName, &actionsJSON); err != nil {
 			continue
 		}
-		for _, credID := range extractRuleCredentialIDs(actionsJSON) {
+		for _, credID := range extractRuleSSHCredentialIDs(actionsJSON) {
 			refs[credID] = append(refs[credID], Reference{
 				Kind: "automation_rule",
 				ID:   ruleID,
@@ -768,51 +595,26 @@ func (s *Service) referencesFor(credID string) ([]Reference, error) {
 	return []Reference{}, nil
 }
 
-func extractRuleCredentialIDs(actionsJSON string) []string {
+func extractRuleSSHCredentialIDs(actionsJSON string) []string {
 	var actions []struct {
-		Type          string   `json:"type"`
-		Target        string   `json:"target"`
-		CredentialID  string   `json:"credential_id"`
-		CredentialIDs []string `json:"credential_ids"`
-		WebhookIDs    []string `json:"webhook_ids"`
+		Type         string `json:"type"`
+		Target       string `json:"target"`
+		CredentialID string `json:"credential_id"`
 	}
 	if err := json.Unmarshal([]byte(actionsJSON), &actions); err != nil {
 		return nil
 	}
 	seen := make(map[string]struct{})
 	var out []string
-	add := func(id string) {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			return
-		}
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			out = append(out, id)
-		}
-	}
 	for _, a := range actions {
-		switch a.Type {
-		case "exec_shell":
-			if a.Target == "external_ssh" {
-				add(a.CredentialID)
+		if a.Type == "exec_shell" && a.Target == "external_ssh" {
+			id := strings.TrimSpace(a.CredentialID)
+			if id == "" {
+				continue
 			}
-		case "webhook":
-			for _, id := range a.WebhookIDs {
-				add(id)
-			}
-			for _, id := range a.CredentialIDs {
-				add(id)
-			}
-		default:
-			if a.Target == "" || a.Target == "external_ssh" {
-				add(a.CredentialID)
-			}
-			for _, id := range a.CredentialIDs {
-				add(id)
-			}
-			for _, id := range a.WebhookIDs {
-				add(id)
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				out = append(out, id)
 			}
 		}
 	}

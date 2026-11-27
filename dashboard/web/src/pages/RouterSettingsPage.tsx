@@ -70,9 +70,11 @@ export interface RouterPoolStatus {
 export function RouterSettingsPage({
   poolStatus,
   onRefreshStatus,
+  embedded = false,
 }: {
   poolStatus: RouterPoolStatus | null;
   onRefreshStatus: () => void;
+  embedded?: boolean;
 }) {
   const [sshCreds, setSshCreds] = useState<CredentialView[]>([]);
   const [selectedCredId, setSelectedCredId] = useState("");
@@ -313,7 +315,11 @@ export function RouterSettingsPage({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold">Router Multi-Path Pool & Inbound Webhook</h1>
+          {embedded ? (
+            <h2 className="text-base font-semibold">Router Multi-Path Pool &amp; SMS Wakeup Hook</h2>
+          ) : (
+            <h1 className="text-xl font-semibold">Router Multi-Path Pool &amp; Inbound Webhook</h1>
+          )}
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Priority-ordered SSH endpoints (LAN → Tailscale → WAN) with Dropbear-safe keepalive and automatic failback.
           </p>

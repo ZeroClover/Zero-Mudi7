@@ -5,26 +5,38 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
+
 	"zero-mudi7/dashboard/internal/cellular"
 	"zero-mudi7/dashboard/internal/credentials"
 	"zero-mudi7/dashboard/internal/events"
 	"zero-mudi7/dashboard/internal/redact"
+	"zero-mudi7/dashboard/internal/router"
 	"zero-mudi7/dashboard/internal/rules/dsl"
 	"zero-mudi7/dashboard/internal/sms"
+	"zero-mudi7/dashboard/internal/webhooks"
 )
 
-// DryRunRequest tests an expression + actions against an existing SMS ID or synthetic sample input.
+// DryRunRequest tests an expression + actions against SMS, Inbound Webhook, or Schedule contexts
+// with optional simulated active HTTP probe responses (never executing live probes or external actions).
 type DryRunRequest struct {
-	Expression   string         `json:"expression"`
-	Actions      []ActionConfig `json:"actions"`
-	SMSID        string         `json:"sms_id,omitempty"`
-	Sample       *DryRunSample  `json:"sample,omitempty"`
+	Kind             string                          `json:"kind,omitempty"`
+	TriggerSource    string                          `json:"trigger_source,omitempty"`
+	InboundWebhookID string                          `json:"inbound_webhook_id,omitempty"`
+	CronExpression   string                          `json:"cron_expression,omitempty"`
+	Expression       string                          `json:"expression"`
+	Actions          []ActionConfig                  `json:"actions"`
+	SMSID            string                          `json:"sms_id,omitempty"`
+	Sample           *DryRunSample                   `json:"sample,omitempty"`
+	WebhookSample    *DryRunWebhookSample            `json:"webhook_sample,omitempty"`
+	SimulatedProbes  map[string]DryRunSimulatedProbe `json:"simulated_probes,omitempty"`
 }
 
 type DryRunSample struct {
@@ -34,6 +46,21 @@ type DryRunSample struct {
 	SimName   string `json:"sim_name"`
 	Body      string `json:"body"`
 	Timestamp string `json:"timestamp"`
+}
+
+type DryRunWebhookSample struct {
+	RuleID      string            `json:"rule_id"`
+	Name        string            `json:"name"`
+	Method      string            `json:"method"`
+	Query       string            `json:"query"`
+	Headers     map[string]string `json:"headers"`
+	Body        string            `json:"body"`
+	ContentType string            `json:"content_type"`
+}
+
+type DryRunSimulatedProbe struct {
+	StatusCode int    `json:"status_code"`
+	Body       string `json:"body"`
 }
 
 // DryRunActionPreview describes what an action would dispatch without firing external effects or leaking secrets.
@@ -52,47 +79,55 @@ type DryRunActionPreview struct {
 
 // DryRunWebhookPreview exposes ONLY url_preview and non-secret header names (never decrypted URLs or tokens).
 type DryRunWebhookPreview struct {
-	CredentialID   string            `json:"credential_id"`
-	CredentialName string            `json:"credential_name"`
-	Method         string            `json:"method"`
-	URLPreview     string            `json:"url_preview"`
-	HeaderNames    []string          `json:"header_names"`
-	BodyPreview    string            `json:"body_preview"`
+	WebhookID      string   `json:"webhook_id"`
+	WebhookName    string   `json:"webhook_name"`
+	RuleID         string   `json:"rule_id,omitempty"`
+	CredentialID   string   `json:"credential_id,omitempty"`
+	CredentialName string   `json:"credential_name,omitempty"`
+	Method         string   `json:"method"`
+	URLPreview     string   `json:"url_preview"`
+	HeaderNames    []string `json:"header_names"`
+	BodyPreview    string   `json:"body_preview"`
 }
 
 // DryRunResponse returns evaluation trace, regex captures, and secret-safe action previews.
 type DryRunResponse struct {
-	Valid       bool                  `json:"valid"`
-	Diagnostic  *dsl.Diagnostic       `json:"diagnostic,omitempty"`
-	Matched     bool                  `json:"matched"`
-	Captures    []string              `json:"captures"`
-	Trace       []dsl.ClauseTrace     `json:"trace"`
+	Valid          bool                  `json:"valid"`
+	Diagnostic     *dsl.Diagnostic       `json:"diagnostic,omitempty"`
+	Matched        bool                  `json:"matched"`
+	Captures       []string              `json:"captures"`
+	Trace          []dsl.ClauseTrace     `json:"trace"`
 	ActionPreviews []DryRunActionPreview `json:"action_previews"`
 }
 
-// Engine evaluates incoming SMS messages against ordered automation rules and executes actions.
+// Engine evaluates Triggered (inbound_sms / inbound_webhook) and Scheduled automation rules and executes actions.
 type Engine struct {
-	store    *Store
-	smsStore *sms.Store
-	creds    *credentials.Service
-	cellular *cellular.Collector
-	sender   *sms.Sender
-	runner   *ShellRunner
-	broker   *events.Broker
-	redactor *redact.Redactor
-	logger   *slog.Logger
+	store     *Store
+	smsStore  *sms.Store
+	creds     *credentials.Service
+	webhooks  *webhooks.Service
+	connector *router.Connector
+	cellular  *cellular.Collector
+	sender    *sms.Sender
+	runner    *ShellRunner
+	broker    *events.Broker
+	redactor  *redact.Redactor
+	logger    *slog.Logger
 
 	rateMu      sync.Mutex
 	ruleHits    map[string][]time.Time
 	httpClient  *http.Client
 	snapshotAge time.Duration
+	esimMaxAge  time.Duration
 }
 
-// NewEngine constructs an SMS Automation Engine.
+// NewEngine constructs an Automation Engine.
 func NewEngine(
 	store *Store,
 	smsStore *sms.Store,
 	creds *credentials.Service,
+	whSvc *webhooks.Service,
+	connector *router.Connector,
 	cell *cellular.Collector,
 	sender *sms.Sender,
 	runner *ShellRunner,
@@ -101,46 +136,60 @@ func NewEngine(
 	logger *slog.Logger,
 ) *Engine {
 	return &Engine{
-		store:       store,
-		smsStore:    smsStore,
-		creds:       creds,
-		cellular:    cell,
-		sender:      sender,
-		runner:      runner,
-		broker:      broker,
-		redactor:    redactor,
-		logger:      logger,
-		ruleHits:    make(map[string][]time.Time),
-		httpClient:  &http.Client{Timeout: 10 * time.Second},
+		store:     store,
+		smsStore:  smsStore,
+		creds:     creds,
+		webhooks:  whSvc,
+		connector: connector,
+		cellular:  cell,
+		sender:    sender,
+		runner:    runner,
+		broker:    broker,
+		redactor:  redactor,
+		logger:    logger,
+		ruleHits:  make(map[string][]time.Time),
+		httpClient: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		snapshotAge: 5 * time.Second,
+		esimMaxAge:  30 * time.Second,
 	}
 }
 
 // RecordStaleSkip logs an audit record when an inbound SMS exceeds AUTOMATION_MAX_SMS_AGE.
 func (e *Engine) RecordStaleSkip(_ context.Context, msg sms.Message) {
 	_ = e.store.InsertAudit(AuditEntry{
-		SMSID:      msg.ID,
-		RuleID:     "",
-		RuleName:   "stale_cutoff",
-		ActionType: "rule_evaluation",
-		Status:     "skipped_stale",
-		ErrorCode:  "skipped_stale",
+		ExecutionID: uuid.NewString(),
+		TriggerType: TriggerTypeInboundSMS,
+		TriggerRef:  msg.ID,
+		SMSID:       msg.ID,
+		RuleID:      "",
+		RuleName:    "stale_cutoff",
+		ActionIndex: -1,
+		ActionType:  "rule_evaluation",
+		Status:      "skipped_stale",
+		ErrorCode:   "skipped_stale",
 	})
 	if e.logger != nil {
 		e.logger.Info("skipped stale inbound sms", "sms_id", msg.ID, "slot", msg.Slot, "status", "skipped_stale")
 	}
 }
 
-// EvaluateInbound runs all enabled rules in priority order once for a newly arrived non-stale SMS.
+// EvaluateInbound runs all enabled inbound_sms trigger rules in priority order once for a newly arrived non-stale SMS.
 func (e *Engine) EvaluateInbound(ctx context.Context, msg sms.Message) {
 	if msg.AutomationEvaluated {
 		return
 	}
-	defer func() {
-		_ = e.smsStore.MarkAutomationEvaluated(msg.ID, "")
-	}()
+	if e.smsStore != nil {
+		defer func() {
+			_ = e.smsStore.MarkAutomationEvaluated(msg.ID, "")
+		}()
+	}
 
-	rules, err := e.store.ListRules()
+	allRules, err := e.store.ListRules()
 	if err != nil {
 		if e.logger != nil {
 			e.logger.Warn("failed to load automation rules", "sms_id", msg.ID, "error", err)
@@ -148,136 +197,339 @@ func (e *Engine) EvaluateInbound(ctx context.Context, msg sms.Message) {
 		return
 	}
 
-	var snap cellular.Snapshot
-	var snapOK bool
-	refreshSnap := func() {
-		if e.cellular == nil {
-			snapOK = true
-			return
+	for _, rule := range allRules {
+		if !rule.Enabled || rule.Kind != dsl.KindTrigger || rule.TriggerSource != dsl.TriggerSourceInboundSMS {
+			continue
 		}
-		if fresh, fErr := e.cellular.EnsureFresh(ctx, e.snapshotAge); fErr == nil && fresh != nil && fresh.Available {
-			snap = *fresh
-			snapOK = true
-		} else {
-			snap = cellular.Snapshot{}
-			snapOK = false
+		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeInboundSMS, msg.ID, msg.ID, &msg, nil, "", time.Time{})
+		if matched && rule.StopOnMatch {
+			break
 		}
 	}
-	refreshSnap()
+}
 
-	for _, rule := range rules {
-		if !rule.Enabled {
+// OnInboundWebhook evaluates enabled inbound_webhook trigger rules matching an authenticated external webhook event.
+func (e *Engine) OnInboundWebhook(ctx context.Context, whEv webhooks.InboundWebhookEvent) {
+	allRules, err := e.store.ListRules()
+	if err != nil {
+		if e.logger != nil {
+			e.logger.Warn("failed to load automation rules for inbound webhook", "webhook_rule_id", whEv.RuleID, "event_id", whEv.EventID, "error", err)
+		}
+		return
+	}
+	triggerRef := whEv.RuleID + ":" + whEv.EventID
+	for _, rule := range allRules {
+		if !rule.Enabled || rule.Kind != dsl.KindTrigger || rule.TriggerSource != dsl.TriggerSourceInboundWebhook {
 			continue
 		}
-		ast, diag := dsl.Parse(rule.Expression)
-		if diag != nil {
+		if rule.InboundWebhookID != "" && rule.InboundWebhookID != whEv.WebhookID {
 			continue
 		}
-
-		// Re-ensure snapshot if missing, stale, or invalidated by a prior rule's switch_sim action
-		if e.cellular != nil {
-			refreshSnap()
-		}
-
-		if e.cellular != nil && !snapOK {
-			_ = e.store.InsertAudit(AuditEntry{
-				SMSID:      msg.ID,
-				RuleID:     rule.ID,
-				RuleName:   rule.Name,
-				ActionType: "rule_evaluation",
-				Status:     "failed",
-				ErrorCode:  "cellular_snapshot_unavailable",
-			})
-			if e.logger != nil {
-				e.logger.Warn("automation rule failed: cellular snapshot unavailable", "sms_id", msg.ID, "rule_id", rule.ID, "status", "failed", "error_code", "cellular_snapshot_unavailable")
-			}
-			if e.broker != nil {
-				e.broker.Publish("automation.executed", map[string]any{"rule_id": rule.ID, "sms_id": msg.ID, "status": "failed", "error_code": "cellular_snapshot_unavailable"})
-			}
-			continue
-		}
-
-		evalCtx, ev := buildEvalContext(msg, snap, nil)
-		res := dsl.Eval(ast, evalCtx, rule.Expression)
-		if !res.Matched {
-			if e.logger != nil {
-				e.logger.Debug("automation rule did not match", "sms_id", msg.ID, "rule_id", rule.ID, "matched", false)
-			}
-			continue
-		}
-		ev.Captures = res.Captures
-
-		if !e.allowRateLimit(rule.ID, rule.RateLimitCount, rule.RateLimitWindowSeconds) {
-			_ = e.store.InsertAudit(AuditEntry{
-				SMSID:      msg.ID,
-				RuleID:     rule.ID,
-				RuleName:   rule.Name,
-				ActionType: "rate_limit",
-				Status:     "rate_limited",
-				ErrorCode:  "rate_limited",
-			})
-			if e.logger != nil {
-				e.logger.Warn("automation rule rate limited", "sms_id", msg.ID, "rule_id", rule.ID, "status", "rate_limited")
-			}
-			if e.broker != nil {
-				e.broker.Publish("automation.executed", map[string]any{"rule_id": rule.ID, "sms_id": msg.ID, "status": "rate_limited"})
-			}
-			if rule.StopOnMatch {
-				break
-			}
-			continue
-		}
-
-		for idx, act := range rule.Actions {
-			var entry AuditEntry
-			if e.cellular != nil && !snap.Available {
-				entry = AuditEntry{
-					SMSID:       msg.ID,
-					RuleID:      rule.ID,
-					RuleName:    rule.Name,
-					ActionIndex: idx,
-					ActionType:  act.Type,
-					Status:      "failed",
-					ErrorCode:   "cellular_snapshot_unavailable",
-				}
-			} else {
-				entry = e.executeAction(ctx, msg, &snap, rule, idx, act, &ev)
-			}
-			_ = e.store.InsertAudit(entry)
-			if e.logger != nil {
-				e.logger.Info("automation action executed",
-					"sms_id", msg.ID,
-					"rule_id", rule.ID,
-					"action_index", idx,
-					"action_type", act.Type,
-					"status", entry.Status,
-					"error_code", entry.ErrorCode,
-					"duration_ms", entry.DurationMS,
-				)
-			}
-		}
-
-		if e.broker != nil {
-			e.broker.Publish("automation.executed", map[string]any{"rule_id": rule.ID, "sms_id": msg.ID})
-		}
-		if rule.StopOnMatch {
+		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeInboundWebhook, triggerRef, "", nil, &whEv, "", time.Time{})
+		if matched && rule.StopOnMatch {
 			break
+		}
+	}
+}
+
+// EvaluateScheduled runs a single enabled Scheduled rule on its scheduled tick.
+func (e *Engine) EvaluateScheduled(ctx context.Context, ruleID, cronExpr string, firedAt time.Time) {
+	rule, err := e.store.GetRule(ruleID)
+	if err != nil || rule == nil || !rule.Enabled || rule.Kind != dsl.KindSchedule {
+		return
+	}
+	if cronExpr == "" {
+		cronExpr = rule.CronExpression
+	}
+	triggerRef := firedAt.Format(time.RFC3339)
+	e.evaluateAndExecuteRule(ctx, *rule, TriggerTypeSchedule, triggerRef, "", nil, nil, cronExpr, firedAt)
+}
+
+func (e *Engine) evaluateAndExecuteRule(
+	ctx context.Context,
+	rule Rule,
+	triggerType string,
+	triggerRef string,
+	smsID string,
+	smsMsg *sms.Message,
+	whEv *webhooks.InboundWebhookEvent,
+	cronExpr string,
+	firedAt time.Time,
+) bool {
+	ast, diag := dsl.ParseForContext(rule.Expression, dsl.ParseContext{
+		Kind:                 rule.Kind,
+		TriggerSource:        rule.TriggerSource,
+		SkipOutboundIDLookup: true,
+	})
+	if diag != nil {
+		return false
+	}
+
+	execID := uuid.NewString()
+	needsCellular := e.ruleRequiresCellular(rule, ast)
+
+	var snap cellular.Snapshot
+	if needsCellular && e.cellular != nil {
+		fresh, fErr := e.cellular.EnsureFresh(ctx, e.snapshotAge)
+		if fErr != nil || fresh == nil || !fresh.Available {
+			e.recordRuleEvalFailure(execID, triggerType, triggerRef, smsID, rule, "cellular_snapshot_unavailable")
+			return false
+		}
+		snap = *fresh
+
+		// Check eSIM requirement: cellular.esim.available OR (cellular.slot2.sim_available when Slot 2 is in eSIM mode)
+		if dsl.ReferencesESIM(ast) || (dsl.ReferencesSlot2SIM(ast) && isSlot2ESIMMode(snap)) {
+			if !isSlot2ESIMMode(snap) || !esimFresh(snap.ESIM, e.esimMaxAge) {
+				esimSt, esimErr := e.cellular.RefreshESIM(ctx)
+				if esimErr != nil || esimSt == nil {
+					e.recordRuleEvalFailure(execID, triggerType, triggerRef, smsID, rule, "esim_status_unavailable")
+					return false
+				}
+				snap.ESIM = esimSt
+			}
+		}
+	} else if !needsCellular && e.cellular != nil {
+		// Non-cellular rules still run during router outages with zeroed cellular metadata;
+		// only populate non-blocking metadata when the router is currently connected and the cached fast poll is live.
+		if cur, ok := e.cellular.LiveSnapshot(35 * time.Second); ok {
+			snap = cur
+		}
+	}
+
+	evalCtx, ev := buildContextForTrigger(triggerType, smsMsg, whEv, cronExpr, firedAt, snap, nil)
+	evalCtx.ProbeExec = e.buildLiveProbeExecutor(ctx, ev)
+
+	res := dsl.Eval(ast, evalCtx, rule.Expression)
+	if !res.Matched {
+		if e.logger != nil {
+			e.logger.Debug("automation rule did not match", "rule_id", rule.ID, "trigger_type", triggerType, "trigger_ref", triggerRef, "matched", false)
+		}
+		return false
+	}
+	ev.Captures = res.Captures
+
+	if !e.allowRateLimit(rule.ID, rule.RateLimitCount, rule.RateLimitWindowSeconds) {
+		_ = e.store.InsertAudit(AuditEntry{
+			ExecutionID: execID,
+			TriggerType: triggerType,
+			TriggerRef:  triggerRef,
+			SMSID:       smsID,
+			RuleID:      rule.ID,
+			RuleName:    rule.Name,
+			ActionIndex: -1,
+			ActionType:  "rate_limit",
+			Status:      "rate_limited",
+			ErrorCode:   "rate_limited",
+		})
+		if e.logger != nil {
+			e.logger.Warn("automation rule rate limited", "rule_id", rule.ID, "trigger_type", triggerType, "trigger_ref", triggerRef, "status", "rate_limited")
+		}
+		if e.broker != nil {
+			e.broker.Publish("automation.executed", map[string]any{
+				"rule_id":      rule.ID,
+				"execution_id": execID,
+				"trigger_type": triggerType,
+				"sms_id":       smsID,
+				"status":       "rate_limited",
+			})
+		}
+		return true
+	}
+
+	incomingSlot := 0
+	if smsMsg != nil {
+		incomingSlot = smsMsg.Slot
+	}
+
+	for idx, act := range rule.Actions {
+		var entry AuditEntry
+		if needsCellular && e.cellular != nil && !snap.Available && e.actionRequiresCellular(act) {
+			entry = AuditEntry{
+				ExecutionID: execID,
+				TriggerType: triggerType,
+				TriggerRef:  triggerRef,
+				SMSID:       smsID,
+				RuleID:      rule.ID,
+				RuleName:    rule.Name,
+				ActionIndex: idx,
+				ActionType:  act.Type,
+				Status:      "failed",
+				ErrorCode:   "cellular_snapshot_unavailable",
+			}
+		} else {
+			entry = e.executeAction(ctx, execID, triggerType, triggerRef, smsID, incomingSlot, &snap, rule, idx, act, &ev, smsMsg, whEv, cronExpr, firedAt)
+		}
+		_ = e.store.InsertAudit(entry)
+		if e.logger != nil {
+			e.logger.Info("automation action executed",
+				"execution_id", execID,
+				"trigger_type", triggerType,
+				"trigger_ref", triggerRef,
+				"sms_id", smsID,
+				"rule_id", rule.ID,
+				"action_index", idx,
+				"action_type", act.Type,
+				"status", entry.Status,
+				"error_code", entry.ErrorCode,
+				"duration_ms", entry.DurationMS,
+			)
+		}
+	}
+
+	if e.broker != nil {
+		e.broker.Publish("automation.executed", map[string]any{
+			"rule_id":      rule.ID,
+			"execution_id": execID,
+			"trigger_type": triggerType,
+			"sms_id":       smsID,
+		})
+	}
+	return true
+}
+
+func (e *Engine) recordRuleEvalFailure(execID, triggerType, triggerRef, smsID string, rule Rule, errorCode string) {
+	_ = e.store.InsertAudit(AuditEntry{
+		ExecutionID: execID,
+		TriggerType: triggerType,
+		TriggerRef:  triggerRef,
+		SMSID:       smsID,
+		RuleID:      rule.ID,
+		RuleName:    rule.Name,
+		ActionIndex: -1,
+		ActionType:  "rule_evaluation",
+		Status:      "failed",
+		ErrorCode:   errorCode,
+	})
+	if e.logger != nil {
+		e.logger.Warn("automation rule evaluation failed",
+			"execution_id", execID,
+			"trigger_type", triggerType,
+			"trigger_ref", triggerRef,
+			"sms_id", smsID,
+			"rule_id", rule.ID,
+			"status", "failed",
+			"error_code", errorCode,
+		)
+	}
+	if e.broker != nil {
+		e.broker.Publish("automation.executed", map[string]any{
+			"rule_id":      rule.ID,
+			"execution_id": execID,
+			"trigger_type": triggerType,
+			"sms_id":       smsID,
+			"status":       "failed",
+			"error_code":   errorCode,
+		})
+	}
+}
+
+func (e *Engine) ruleRequiresCellular(rule Rule, ast dsl.Node) bool {
+	if dsl.ReferencesCellular(ast) {
+		return true
+	}
+	for _, a := range rule.Actions {
+		if e.actionRequiresCellular(a) {
+			return true
+		}
+	}
+	// Check referenced active-probe Outbound Webhooks' URL and body_template for {{cellular.*}}
+	if e.webhooks != nil {
+		for _, rid := range dsl.ReferencedOutboundRuleIDs(ast) {
+			if dw, err := e.webhooks.GetOutboundDecryptedByRuleID(rid); err == nil && dw != nil {
+				if TemplateReferencesCellular(dw.Secret.URL) || TemplateReferencesCellular(dw.Config.BodyTemplate) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (e *Engine) actionRequiresCellular(act ActionConfig) bool {
+	switch act.Type {
+	case "switch_sim", "send_sms":
+		return true
+	case "webhook":
+		if e.webhooks == nil {
+			return false
+		}
+		for _, id := range act.WebhookIDs {
+			if dw, err := e.webhooks.GetOutboundDecrypted(id); err == nil && dw != nil {
+				if TemplateReferencesCellular(dw.Secret.URL) || TemplateReferencesCellular(dw.Config.BodyTemplate) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (e *Engine) buildLiveProbeExecutor(ctx context.Context, ev EventValues) dsl.ProbeExecutor {
+	return func(executor string, ruleID string) dsl.ProbeResponse {
+		if e.webhooks == nil {
+			return dsl.ProbeResponse{}
+		}
+		dw, err := e.webhooks.GetOutboundDecryptedByRuleID(ruleID)
+		if err != nil || dw == nil {
+			return dsl.ProbeResponse{}
+		}
+		req := router.HTTPProbeRequest{
+			Method:        dw.Config.Method,
+			URL:           RenderWebhookURL(dw.Secret.URL, dw.Secret.Token, ev),
+			Headers:       dw.Config.Headers,
+			SecretHeaders: dw.Secret.SecretHeaders,
+			AuthType:      dw.Secret.AuthType,
+			Token:         dw.Secret.Token,
+			BasicUser:     dw.Secret.BasicUser,
+			BasicPass:     dw.Secret.BasicPass,
+			Body:          RenderProbeBody(dw.Config.BodyTemplate, ev),
+		}
+		var res router.HTTPProbeResult
+		switch executor {
+		case dsl.ProbeExecutorRouter:
+			conn := e.connector
+			if conn == nil && e.runner != nil {
+				conn = e.runner.connector
+			}
+			if conn == nil {
+				return dsl.ProbeResponse{}
+			}
+			res = conn.RunHTTPProbe(ctx, req)
+		case dsl.ProbeExecutorDevice:
+			res = router.RunDeviceHTTPProbe(ctx, req)
+		default:
+			return dsl.ProbeResponse{}
+		}
+		return dsl.ProbeResponse{
+			StatusCode: res.StatusCode,
+			Body:       res.Body,
 		}
 	}
 }
 
 func (e *Engine) executeAction(
 	ctx context.Context,
-	msg sms.Message,
+	execID string,
+	triggerType string,
+	triggerRef string,
+	smsID string,
+	incomingSlot int,
 	snap *cellular.Snapshot,
 	rule Rule,
 	idx int,
 	act ActionConfig,
 	ev *EventValues,
+	smsMsg *sms.Message,
+	whEv *webhooks.InboundWebhookEvent,
+	cronExpr string,
+	firedAt time.Time,
 ) AuditEntry {
 	start := time.Now()
 	base := AuditEntry{
-		SMSID:       msg.ID,
+		ExecutionID: execID,
+		TriggerType: triggerType,
+		TriggerRef:  triggerRef,
+		SMSID:       smsID,
 		RuleID:      rule.ID,
 		RuleName:    rule.Name,
 		ActionIndex: idx,
@@ -312,7 +564,7 @@ func (e *Engine) executeAction(
 			base.DurationMS = time.Since(start).Milliseconds()
 			return base
 		}
-		slot := resolveSMSSlot(act.SlotMode, msg.Slot, snap.CurrentSimSlot)
+		slot := resolveSMSSlot(act.SlotMode, incomingSlot, snap.CurrentSimSlot)
 		body := RenderPlainTemplate(act.Template, *ev)
 		_, sendErr := e.sender.Send(ctx, sms.SendRequest{
 			Slot:      slot,
@@ -355,10 +607,9 @@ func (e *Engine) executeAction(
 		})
 		base.DurationMS = time.Since(start).Milliseconds()
 
-		// Invalidate pre-switch snapshot & template context immediately after dispatch so timeout,
-		// supersession, or dispatch errors never leave subsequent actions acting on stale slot state.
+		// Invalidate pre-switch snapshot & template context immediately after dispatch.
 		*snap = cellular.Snapshot{}
-		_, emptyEV := buildEvalContext(msg, *snap, ev.Captures)
+		_, emptyEV := buildContextForTrigger(triggerType, smsMsg, whEv, cronExpr, firedAt, *snap, ev.Captures)
 		*ev = emptyEV
 
 		if err != nil {
@@ -380,7 +631,7 @@ func (e *Engine) executeAction(
 		}
 		if fresh, fErr := e.cellular.EnsureFresh(ctx, e.snapshotAge); fErr == nil && fresh != nil && fresh.Available && fresh.CurrentSimSlot == targetSlot {
 			*snap = *fresh
-			_, refreshedEV := buildEvalContext(msg, *snap, ev.Captures)
+			_, refreshedEV := buildContextForTrigger(triggerType, smsMsg, whEv, cronExpr, firedAt, *snap, ev.Captures)
 			*ev = refreshedEV
 		}
 		base.Status = "success"
@@ -424,30 +675,31 @@ func (e *Engine) executeWebhooksConcurrent(ctx context.Context, base AuditEntry,
 	var wg sync.WaitGroup
 	for i, id := range webhookIDs {
 		wg.Add(1)
-		go func(idx int, credID string) {
+		go func(idx int, whID string) {
 			defer wg.Done()
-			dc, err := e.creds.GetDecrypted(credID)
-			if err != nil || dc.Type != credentials.TypeWebhook || dc.WebhookConfig == nil || dc.WebhookSecret == nil {
-				results[idx] = whOutcome{errCode: "invalid_webhook_credential"}
+			if e.webhooks == nil {
+				results[idx] = whOutcome{errCode: "webhooks_service_unavailable"}
 				return
 			}
-			targetURL := RenderWebhookURL(dc.WebhookSecret.URL, dc.WebhookSecret.Token, ev)
+			dw, err := e.webhooks.GetOutboundDecrypted(whID)
+			if err != nil || dw == nil {
+				results[idx] = whOutcome{errCode: "invalid_outbound_webhook"}
+				return
+			}
+			targetURL := RenderWebhookURL(dw.Secret.URL, dw.Secret.Token, ev)
 			var bodyReader io.Reader
-			if dc.WebhookConfig.Method != http.MethodGet {
-				body := RenderWebhookBody(dc.WebhookConfig.BodyTemplate, ev)
+			if dw.Config.Method != http.MethodGet {
+				body := RenderWebhookBody(dw.Config.BodyTemplate, ev)
 				bodyReader = strings.NewReader(body)
 			}
 			reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
-			req, err := http.NewRequestWithContext(reqCtx, dc.WebhookConfig.Method, targetURL, bodyReader)
+			req, err := http.NewRequestWithContext(reqCtx, dw.Config.Method, targetURL, bodyReader)
 			if err != nil {
 				results[idx] = whOutcome{errCode: "invalid_webhook_url"}
 				return
 			}
-			if dc.WebhookConfig.Method != http.MethodGet {
-				req.Header.Set("Content-Type", "application/json")
-			}
-			credentials.ApplyWebhookHeaders(req, dc.WebhookConfig, dc.WebhookSecret)
+			webhooks.ApplyOutboundHeaders(req, dw.Config, dw.Secret)
 
 			resp, err := e.httpClient.Do(req)
 			if err != nil {
@@ -500,48 +752,149 @@ func (e *Engine) executeWebhooksConcurrent(ctx context.Context, base AuditEntry,
 	return base
 }
 
-// DryRun simulates expression matching and renders secret-safe action previews without side effects.
+// DryRun simulates expression matching and renders secret-safe action previews without side effects or live HTTP probes.
 func (e *Engine) DryRun(_ context.Context, req DryRunRequest) DryRunResponse {
-	ast, diag := dsl.Parse(req.Expression)
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kind == "" {
+		kind = dsl.KindTrigger
+	}
+	triggerSource := strings.ToLower(strings.TrimSpace(req.TriggerSource))
+	if kind == dsl.KindTrigger && triggerSource == "" {
+		triggerSource = dsl.TriggerSourceInboundSMS
+	}
+	if kind == dsl.KindSchedule {
+		triggerSource = ""
+	}
+
+	var outboundIDs map[string]struct{}
+	skipLookup := true
+	if e.webhooks != nil {
+		ids, err := e.webhooks.ListOutboundRuleIDs()
+		if err != nil {
+			return DryRunResponse{
+				Valid:          false,
+				Diagnostic:     &dsl.Diagnostic{Message: "failed to load outbound webhook inventory"},
+				Captures:       []string{},
+				Trace:          []dsl.ClauseTrace{},
+				ActionPreviews: []DryRunActionPreview{},
+			}
+		}
+		outboundIDs = ids
+		skipLookup = false
+	}
+
+	pctx := dsl.ParseContext{
+		Kind:                 kind,
+		TriggerSource:        triggerSource,
+		OutboundRuleIDs:      outboundIDs,
+		SkipOutboundIDLookup: skipLookup,
+	}
+	ast, diag := dsl.ParseForContext(req.Expression, pctx)
 	if diag != nil {
 		return DryRunResponse{Valid: false, Diagnostic: diag, Captures: []string{}, Trace: []dsl.ClauseTrace{}, ActionPreviews: []DryRunActionPreview{}}
 	}
 
-	var msg sms.Message
-	if req.SMSID != "" {
-		if e.smsStore == nil {
-			return DryRunResponse{
-				Valid:          false,
-				Diagnostic:     &dsl.Diagnostic{Start: 0, End: 0, Message: "historical SMS ID not found"},
-				Captures:       []string{},
-				Trace:          []dsl.ClauseTrace{},
-				ActionPreviews: []DryRunActionPreview{},
+	var (
+		triggerType string
+		smsMsg      *sms.Message
+		whEv        *webhooks.InboundWebhookEvent
+		cronExpr    string
+		firedAt     time.Time
+	)
+
+	switch {
+	case kind == dsl.KindSchedule:
+		triggerType = TriggerTypeSchedule
+		cronExpr = strings.TrimSpace(req.CronExpression)
+		if cronExpr == "" {
+			cronExpr = "* * * * *"
+		}
+		firedAt = time.Now().In(time.Local)
+
+	case triggerSource == dsl.TriggerSourceInboundWebhook:
+		triggerType = TriggerTypeInboundWebhook
+		ws := req.WebhookSample
+		if ws == nil {
+			ws = &DryRunWebhookSample{}
+		}
+		ruleID := strings.TrimSpace(ws.RuleID)
+		name := strings.TrimSpace(ws.Name)
+		if req.InboundWebhookID != "" && e.webhooks != nil {
+			if wh, err := e.webhooks.GetInbound(req.InboundWebhookID); err == nil && wh != nil {
+				if ruleID == "" {
+					ruleID = wh.RuleID
+				}
+				if name == "" {
+					name = wh.Name
+				}
 			}
 		}
-		m, err := e.smsStore.Get(req.SMSID)
-		if err != nil || m == nil || m.DeletedAt != "" {
-			return DryRunResponse{
-				Valid:          false,
-				Diagnostic:     &dsl.Diagnostic{Start: 0, End: 0, Message: "historical SMS ID not found"},
-				Captures:       []string{},
-				Trace:          []dsl.ClauseTrace{},
-				ActionPreviews: []DryRunActionPreview{},
+		method := strings.ToUpper(strings.TrimSpace(ws.Method))
+		if method == "" {
+			method = http.MethodPost
+		}
+		qParams, _ := url.ParseQuery(ws.Query)
+		sanitizedHeaders := make(map[string]string, len(ws.Headers))
+		for k, v := range ws.Headers {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "" || lk == "authorization" || lk == "proxy-authorization" || lk == "cookie" {
+				continue
+			}
+			sanitizedHeaders[lk] = v
+		}
+		whEv = &webhooks.InboundWebhookEvent{
+			EventID:     "dry-run-event",
+			WebhookID:   req.InboundWebhookID,
+			RuleID:      ruleID,
+			Name:        name,
+			Method:      method,
+			Body:        ws.Body,
+			Query:       ws.Query,
+			QueryParams: qParams,
+			Headers:     sanitizedHeaders,
+			ContentType: webhooks.NormalizeContentType(ws.ContentType),
+			ReceivedAt:  time.Now().UTC(),
+		}
+
+	default:
+		triggerType = TriggerTypeInboundSMS
+		var msg sms.Message
+		if req.SMSID != "" {
+			if e.smsStore == nil {
+				return DryRunResponse{
+					Valid:          false,
+					Diagnostic:     &dsl.Diagnostic{Start: 0, End: 0, Message: "historical SMS ID not found"},
+					Captures:       []string{},
+					Trace:          []dsl.ClauseTrace{},
+					ActionPreviews: []DryRunActionPreview{},
+				}
+			}
+			m, err := e.smsStore.Get(req.SMSID)
+			if err != nil || m == nil || m.DeletedAt != "" {
+				return DryRunResponse{
+					Valid:          false,
+					Diagnostic:     &dsl.Diagnostic{Start: 0, End: 0, Message: "historical SMS ID not found"},
+					Captures:       []string{},
+					Trace:          []dsl.ClauseTrace{},
+					ActionPreviews: []DryRunActionPreview{},
+				}
+			}
+			msg = *m
+		} else if req.Sample != nil {
+			msg = sms.Message{
+				ID:              "dry-run-sample",
+				Slot:            req.Sample.Slot,
+				SimName:         req.Sample.SimName,
+				Sender:          req.Sample.Sender,
+				SenderTOA:       req.Sample.SenderTOA,
+				Body:            req.Sample.Body,
+				RouterTimestamp: req.Sample.Timestamp,
 			}
 		}
-		msg = *m
-	} else if req.Sample != nil {
-		msg = sms.Message{
-			ID:              "dry-run-sample",
-			Slot:            req.Sample.Slot,
-			SimName:         req.Sample.SimName,
-			Sender:          req.Sample.Sender,
-			SenderTOA:       req.Sample.SenderTOA,
-			Body:            req.Sample.Body,
-			RouterTimestamp: req.Sample.Timestamp,
+		if msg.Slot == 0 {
+			msg.Slot = 1
 		}
-	}
-	if msg.Slot == 0 {
-		msg.Slot = 1
+		smsMsg = &msg
 	}
 
 	var snap cellular.Snapshot
@@ -549,13 +902,35 @@ func (e *Engine) DryRun(_ context.Context, req DryRunRequest) DryRunResponse {
 		snap = e.cellular.CurrentSnapshot(24)
 	}
 
-	evalCtx, ev := buildEvalContext(msg, snap, nil)
+	evalCtx, ev := buildContextForTrigger(triggerType, smsMsg, whEv, cronExpr, firedAt, snap, nil)
+	// Dry-Run NEVER executes live probes; consult SimulatedProbes or default to {0, ""} with notice.
+	evalCtx.ProbeExec = func(executor string, ruleID string) dsl.ProbeResponse {
+		key := executor + ":" + ruleID
+		if sim, ok := req.SimulatedProbes[key]; ok {
+			return dsl.ProbeResponse{
+				StatusCode: sim.StatusCode,
+				Body:       sim.Body,
+				Notice:     "simulated response",
+			}
+		}
+		return dsl.ProbeResponse{
+			StatusCode: 0,
+			Body:       "",
+			Notice:     "simulated default (status 0, empty body; no live probe executed)",
+		}
+	}
+
 	res := dsl.Eval(ast, evalCtx, req.Expression)
 	ev.Captures = res.Captures
 
+	incomingSlot := 0
+	if smsMsg != nil {
+		incomingSlot = smsMsg.Slot
+	}
+
 	previews := make([]DryRunActionPreview, 0, len(req.Actions))
 	for idx, act := range req.Actions {
-		previews = append(previews, e.previewAction(idx, act, msg, snap, ev))
+		previews = append(previews, e.previewAction(idx, act, incomingSlot, snap, ev))
 	}
 
 	return DryRunResponse{
@@ -567,7 +942,7 @@ func (e *Engine) DryRun(_ context.Context, req DryRunRequest) DryRunResponse {
 	}
 }
 
-func (e *Engine) previewAction(idx int, act ActionConfig, msg sms.Message, snap cellular.Snapshot, ev EventValues) DryRunActionPreview {
+func (e *Engine) previewAction(idx int, act ActionConfig, incomingSlot int, snap cellular.Snapshot, ev EventValues) DryRunActionPreview {
 	p := DryRunActionPreview{
 		ActionIndex: idx,
 		ActionType:  act.Type,
@@ -578,7 +953,7 @@ func (e *Engine) previewAction(idx int, act ActionConfig, msg sms.Message, snap 
 		dest := strings.TrimSpace(RenderPlainTemplate(act.Recipient, ev))
 		norm, _, err := sms.ValidateRecipient(dest)
 		p.Recipient = dest
-		p.Slot = resolveSMSSlot(act.SlotMode, msg.Slot, snap.CurrentSimSlot)
+		p.Slot = resolveSMSSlot(act.SlotMode, incomingSlot, snap.CurrentSimSlot)
 		p.BodyPreview = RenderPlainTemplate(act.Template, ev)
 		if err != nil {
 			p.Status = "invalid_recipient"
@@ -608,6 +983,9 @@ func (e *Engine) previewAction(idx int, act ActionConfig, msg sms.Message, snap 
 		case TargetRouter:
 			if e.runner != nil && e.runner.connector != nil {
 				_, sh, _ := e.runner.connector.ActiveCredentialShell()
+				if sh == "" {
+					sh = "sh"
+				}
 				p.ShellInterp = sh + " -s"
 			} else {
 				p.ShellInterp = "sh -s"
@@ -619,34 +997,48 @@ func (e *Engine) previewAction(idx int, act ActionConfig, msg sms.Message, snap 
 			}
 			p.ShellInterp = sh + " -s"
 		case TargetExternalSSH:
-			if dc, err := e.creds.GetDecrypted(act.CredentialID); err == nil && dc.SSHConfig != nil {
-				p.ShellInterp = dc.SSHConfig.Shell
+			if e.creds != nil {
+				if dc, err := e.creds.GetDecrypted(act.CredentialID); err == nil && dc.SSHConfig != nil {
+					p.ShellInterp = dc.SSHConfig.Shell
+				}
 			}
 		}
 		p.Detail = "would stream stdin prologue and isolated script"
 
 	case "webhook":
 		for _, id := range act.WebhookIDs {
-			dc, err := e.creds.GetDecrypted(id)
-			if err != nil || dc.Type != credentials.TypeWebhook {
+			if e.webhooks == nil {
 				p.Webhooks = append(p.Webhooks, DryRunWebhookPreview{
+					WebhookID:    id,
 					CredentialID: id,
 					URLPreview:   "unavailable",
 				})
 				continue
 			}
-			headerNames := make([]string, 0, len(dc.WebhookConfig.Headers))
-			for k := range dc.WebhookConfig.Headers {
+			dw, err := e.webhooks.GetOutboundDecrypted(id)
+			if err != nil || dw == nil {
+				p.Webhooks = append(p.Webhooks, DryRunWebhookPreview{
+					WebhookID:    id,
+					CredentialID: id,
+					URLPreview:   "unavailable",
+				})
+				continue
+			}
+			headerNames := make([]string, 0, len(dw.Config.Headers))
+			for k := range dw.Config.Headers {
 				headerNames = append(headerNames, k)
 			}
 			sort.Strings(headerNames)
 			p.Webhooks = append(p.Webhooks, DryRunWebhookPreview{
-				CredentialID:   dc.ID,
-				CredentialName: dc.Name,
-				Method:         dc.WebhookConfig.Method,
-				URLPreview:     dc.SecretMeta.URLPreview,
+				WebhookID:      dw.ID,
+				WebhookName:    dw.Name,
+				RuleID:         dw.RuleID,
+				CredentialID:   dw.ID,
+				CredentialName: dw.Name,
+				Method:         dw.Config.Method,
+				URLPreview:     dw.SecretMeta.URLPreview,
 				HeaderNames:    headerNames,
-				BodyPreview:    RenderWebhookBody(dc.WebhookConfig.BodyTemplate, ev),
+				BodyPreview:    RenderWebhookBody(dw.Config.BodyTemplate, ev),
 			})
 		}
 	}
@@ -654,7 +1046,10 @@ func (e *Engine) previewAction(idx int, act ActionConfig, msg sms.Message, snap 
 }
 
 func (e *Engine) allowRateLimit(ruleID string, maxCount int, windowSec int) bool {
-	if maxCount <= 0 {
+	if maxCount == 0 {
+		return true // explicitly disabled
+	}
+	if maxCount < 0 {
 		maxCount = 5
 	}
 	if windowSec <= 0 {
@@ -682,7 +1077,80 @@ func (e *Engine) allowRateLimit(ruleID string, maxCount int, windowSec int) bool
 	return true
 }
 
-func buildEvalContext(msg sms.Message, snap cellular.Snapshot, captures []string) (dsl.EvalContext, EventValues) {
+// isSlot2ESIMMode determines Slot 2 eSIM mode using authoritative precedence:
+// 1. Failover.SlotType[2] (authoritative over stale SIM_STATUS.type)
+// 2. Failover.ESim2Enable
+// 3. Fallback to Slots[slot==2].Type == 1
+func isSlot2ESIMMode(snap cellular.Snapshot) bool {
+	return cellular.IsSlot2ESIMMode(snap)
+}
+
+func esimFresh(esim *cellular.ESIMStatus, maxAge time.Duration) bool {
+	if esim == nil || esim.UpdatedAt == "" {
+		return false
+	}
+	ts, err := time.Parse(time.RFC3339, esim.UpdatedAt)
+	if err != nil {
+		return false
+	}
+	return time.Since(ts) <= maxAge
+}
+
+type cellularAvail struct {
+	slot1SIM  bool
+	slot2SIM  bool
+	esimAvail bool
+	slot1Reg  bool
+	slot2Reg  bool
+	slot1Data bool
+	slot2Data bool
+}
+
+func deriveCellularAvailability(snap cellular.Snapshot) cellularAvail {
+	var a cellularAvail
+	a.esimAvail = snap.ESIM != nil && len(snap.ESIM.Profiles) > 0
+
+	var s1, s2 *cellular.SIMSlotSnapshot
+	for i := range snap.Slots {
+		if snap.Slots[i].Slot == 1 {
+			s1 = &snap.Slots[i]
+		} else if snap.Slots[i].Slot == 2 {
+			s2 = &snap.Slots[i]
+		}
+	}
+
+	if s1 != nil {
+		a.slot1SIM = s1.ICCID != ""
+		a.slot1Reg = s1.ICCID != "" && s1.SIMStatus == 7
+	}
+	if isSlot2ESIMMode(snap) {
+		a.slot2SIM = a.esimAvail
+	} else if s2 != nil {
+		a.slot2SIM = s2.ICCID != ""
+	}
+	if s2 != nil {
+		a.slot2Reg = s2.ICCID != "" && s2.SIMStatus == 7
+	}
+
+	netReady := snap.Network != nil && snap.Network.Up && (len(snap.Network.IPv4) > 0 || len(snap.Network.IPv6) > 0)
+	if netReady && snap.CurrentSimSlot == 1 && s1 != nil && s1.CMStatus == 7 {
+		a.slot1Data = true
+	}
+	if netReady && snap.CurrentSimSlot == 2 && s2 != nil && s2.CMStatus == 7 {
+		a.slot2Data = true
+	}
+	return a
+}
+
+func buildContextForTrigger(
+	triggerType string,
+	smsMsg *sms.Message,
+	whEv *webhooks.InboundWebhookEvent,
+	cronExpr string,
+	firedAt time.Time,
+	snap cellular.Snapshot,
+	captures []string,
+) (dsl.EvalContext, EventValues) {
 	failoverEnabled := false
 	if snap.Failover != nil {
 		failoverEnabled = snap.Failover.EnableSwitch
@@ -700,39 +1168,80 @@ func buildEvalContext(msg sms.Message, snap cellular.Snapshot, captures []string
 		}
 	}
 
-	simName := msg.SimName
-	if simName == "" {
-		for _, sl := range snap.Slots {
-			if sl.Slot == msg.Slot && sl.FriendlyName != "" {
-				simName = sl.FriendlyName
-				break
-			}
-		}
-	}
-
+	avail := deriveCellularAvailability(snap)
 	ctx := dsl.EvalContext{
-		SMSBody:                 msg.Body,
-		SMSSender:               msg.Sender,
-		SMSSenderTOA:            msg.SenderTOA,
-		SMSSlot:                 msg.Slot,
-		SMSSimName:              simName,
-		SMSLength:               utf8.RuneCountInString(msg.Body),
-		CellularActiveSlot:      activeSlot,
-		CellularFailoverEnabled: failoverEnabled,
-		CellularRAT:             rat,
+		CellularActiveSlot:         activeSlot,
+		CellularFailoverEnabled:    failoverEnabled,
+		CellularRAT:                rat,
+		CellularSlot1SIMAvailable:  avail.slot1SIM,
+		CellularSlot2SIMAvailable:  avail.slot2SIM,
+		CellularESIMAvailable:      avail.esimAvail,
+		CellularSlot1Registered:    avail.slot1Reg,
+		CellularSlot2Registered:    avail.slot2Reg,
+		CellularSlot1DataAvailable: avail.slot1Data,
+		CellularSlot2DataAvailable: avail.slot2Data,
 	}
 	ev := EventValues{
-		SMSID:              msg.ID,
-		SMSSlot:            msg.Slot,
-		SMSSimName:         simName,
-		SMSSender:          msg.Sender,
-		SMSSenderTOA:       msg.SenderTOA,
-		SMSBody:            msg.Body,
-		SMSTimestamp:       msg.RouterTimestamp,
+		TriggerType:        triggerType,
 		CellularActiveSlot: activeSlot,
 		CellularRAT:        rat,
 		Captures:           captures,
 	}
+
+	switch triggerType {
+	case TriggerTypeInboundSMS:
+		if smsMsg != nil {
+			simName := smsMsg.SimName
+			if simName == "" {
+				for _, sl := range snap.Slots {
+					if sl.Slot == smsMsg.Slot && sl.FriendlyName != "" {
+						simName = sl.FriendlyName
+						break
+					}
+				}
+			}
+			ctx.SMSBody = smsMsg.Body
+			ctx.SMSSender = smsMsg.Sender
+			ctx.SMSSenderTOA = smsMsg.SenderTOA
+			ctx.SMSSlot = smsMsg.Slot
+			ctx.SMSSimName = simName
+			ctx.SMSLength = utf8.RuneCountInString(smsMsg.Body)
+
+			ev.SMSID = smsMsg.ID
+			ev.SMSSlot = smsMsg.Slot
+			ev.SMSSimName = simName
+			ev.SMSSender = smsMsg.Sender
+			ev.SMSSenderTOA = smsMsg.SenderTOA
+			ev.SMSBody = smsMsg.Body
+			ev.SMSTimestamp = smsMsg.RouterTimestamp
+		}
+
+	case TriggerTypeInboundWebhook:
+		if whEv != nil {
+			ctx.WebhookRuleID = whEv.RuleID
+			ctx.WebhookName = whEv.Name
+			ctx.WebhookMethod = whEv.Method
+			ctx.WebhookBody = whEv.Body
+			ctx.WebhookQuery = whEv.Query
+			ctx.WebhookContentType = whEv.ContentType
+			ctx.WebhookQueryParams = whEv.QueryParams
+			ctx.WebhookHeaders = whEv.Headers
+
+			ev.WebhookRuleID = whEv.RuleID
+			ev.WebhookName = whEv.Name
+			ev.WebhookMethod = whEv.Method
+			ev.WebhookBody = whEv.Body
+			ev.WebhookQuery = whEv.Query
+			ev.WebhookContentType = whEv.ContentType
+		}
+
+	case TriggerTypeSchedule:
+		ev.ScheduleCron = cronExpr
+		if !firedAt.IsZero() {
+			ev.ScheduleFiredAt = firedAt.Format(time.RFC3339)
+		}
+	}
+
 	return ctx, ev
 }
 

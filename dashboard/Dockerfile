@@ -7,7 +7,8 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS go-builder
+# Pinned to verified Go 1.24 patch release for cumulative 1xx MaxResponseHeaderBytes & MaxHeaderBytes 431 parity.
+FROM --platform=$BUILDPLATFORM golang:1.24.13-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download

@@ -18,8 +18,8 @@ const (
 	canaryValue = "mudi7-canary-v1"
 )
 
-// Open initializes the SQLite WAL database under dataDir/mudi7.db, runs migrations,
-// and verifies or initializes the master-key canary.
+// Open initializes the SQLite WAL database under dataDir/mudi7.db, verifies or initializes
+// the master-key canary before migrating, and runs schema migrations.
 func Open(dataDir string, vault *crypto.Vault) (*sql.DB, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
@@ -42,9 +42,9 @@ func Open(dataDir string, vault *crypto.Vault) (*sql.DB, error) {
 		return nil, fmt.Errorf("configure pragmas: %w", err)
 	}
 
-	if err := migrate(sqlDB); err != nil {
+	if err := ensureAppMeta(sqlDB); err != nil {
 		_ = sqlDB.Close()
-		return nil, fmt.Errorf("run migrations: %w", err)
+		return nil, fmt.Errorf("ensure app_meta: %w", err)
 	}
 
 	if vault != nil {
@@ -52,6 +52,11 @@ func Open(dataDir string, vault *crypto.Vault) (*sql.DB, error) {
 			_ = sqlDB.Close()
 			return nil, err
 		}
+	}
+
+	if err := migrate(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
 	return sqlDB, nil

@@ -15,8 +15,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/credentials"
+	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/db"
 	"zero-mudi7/dashboard/internal/events"
 	"zero-mudi7/dashboard/internal/redact"
@@ -115,24 +115,57 @@ func TestQoSAndESIMParsers(t *testing.T) {
 		t.Fatalf("expected empty RAT on standby OK, got %+v", empty)
 	}
 
-	// eSIM with LPA memory vs absent LPA memory
-	esimWithMem := ParseESIMResponse(`
+	// eSIM with LPA memory vs absent LPA memory vs Physical-mode error & missing profile_list
+	esimWithMem, err := ParseESIMResponse(`
 ===PROFILE_INFO===
 {"result":{"eid":"89001012000001000000001234567890","iccid":"89010000000000000009","profile_list":[{"name":"Travel eSIM","iccid":"89010000000000000009","state":1}],"seed_profile_list":[{"name":"Seed","iccid":"89010000000000000008","state":0}]}}
 ===LPA_INFO2===
 {"extCardResource":{"non_volatile_mem":262144}}
 `, true, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ParseESIMResponse with memory failed: %v", err)
+	}
 	if esimWithMem.FreeMemoryDisplay != "256.0 KiB" || len(esimWithMem.Profiles) != 1 || len(esimWithMem.SeedProfiles) != 1 {
 		t.Fatalf("unexpected eSIM with memory: %+v", esimWithMem)
 	}
 
-	esimNoMem := ParseESIMResponse(`
+	esimNoMem, err := ParseESIMResponse(`
 ===PROFILE_INFO===
 {"result":{"eid":"89001012000001000000001234567890","profile_list":[]}}
 ===LPA_INFO2===
 `, true, time.Now().UTC())
-	if esimNoMem.FreeMemoryDisplay != "Unavailable" || esimNoMem.FreeMemoryBytes != nil {
-		t.Fatalf("expected Unavailable free memory when LPA absent, got %+v", esimNoMem)
+	if err != nil {
+		t.Fatalf("ParseESIMResponse confirmed empty profile_list failed: %v", err)
+	}
+	if esimNoMem.FreeMemoryDisplay != "Unavailable" || esimNoMem.FreeMemoryBytes != nil || len(esimNoMem.Profiles) != 0 {
+		t.Fatalf("expected Unavailable free memory and 0 profiles when confirmed empty, got %+v", esimNoMem)
+	}
+
+	// Physical mode on GL-E5800 4.10.4 returns err_code 20002057 without profile_list -> must error (fail closed)
+	if _, err := ParseESIMResponse(`
+===PROFILE_INFO===
+{"result":{"err_code":20002057,"err_msg":"Curl request failed"}}
+===LPA_INFO2===
+`, true, time.Now().UTC()); err == nil {
+		t.Fatal("expected ParseESIMResponse to return error on err_code 20002057")
+	}
+
+	// Missing profile_list (even with err_code 0) -> must error
+	if _, err := ParseESIMResponse(`
+===PROFILE_INFO===
+{"result":{"eid":"89001012000001000000001234567890"}}
+===LPA_INFO2===
+`, true, time.Now().UTC()); err == nil {
+		t.Fatal("expected ParseESIMResponse to return error when profile_list is omitted")
+	}
+
+	// Explicit null profile_list -> must error
+	if _, err := ParseESIMResponse(`
+===PROFILE_INFO===
+{"result":{"eid":"89001012000001000000001234567890","profile_list":null}}
+===LPA_INFO2===
+`, true, time.Now().UTC()); err == nil {
+		t.Fatal("expected ParseESIMResponse to return error when profile_list is null")
 	}
 }
 

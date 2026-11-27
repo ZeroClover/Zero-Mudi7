@@ -13,10 +13,11 @@ import (
 
 // Handlers configures all API route registrars mounted onto the HTTP server.
 type Handlers struct {
-	Auth           *auth.Manager
-	Broker         *events.Broker
-	WebhookHandler http.HandlerFunc
-	RegisterAPI    func(apiMux *http.ServeMux)
+	Auth                  *auth.Manager
+	Broker                *events.Broker
+	WebhookHandler        http.HandlerFunc
+	InboundWebhookHandler http.HandlerFunc
+	RegisterAPI           func(apiMux *http.ServeMux)
 }
 
 // New constructs the root HTTP handler serving /healthz, /api/*, and the embedded SPA.
@@ -37,8 +38,14 @@ func New(h Handlers) (http.Handler, error) {
 	if h.WebhookHandler != nil {
 		root.HandleFunc("POST /api/webhooks/router/sms", h.WebhookHandler)
 	}
+	if h.InboundWebhookHandler != nil {
+		root.HandleFunc("/api/webhooks/inbound/{rule_id}", h.InboundWebhookHandler)
+	}
 
 	protectedMux := http.NewServeMux()
+	if h.Auth != nil {
+		protectedMux.HandleFunc("PUT /api/auth/password", h.Auth.HandleChangePassword)
+	}
 	if h.Broker != nil {
 		protectedMux.Handle("GET /api/events", h.Broker)
 	}

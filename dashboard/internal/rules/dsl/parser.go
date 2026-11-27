@@ -3,16 +3,28 @@ package dsl
 import (
 	"fmt"
 	"regexp"
+	"strings"
 )
 
-// Parser parses and type-checks a wirefilter expression into an executable AST.
+// Parser parses and type-checks a wirefilter expression into an executable AST under a ParseContext.
 type Parser struct {
 	tokens []Token
 	pos    int
+	pctx   ParseContext
 }
 
-// Parse lexes, parses, and statically type-checks a rule expression (including RE2 compilation).
+// Parse lexes, parses, and statically type-checks an inbound_sms rule expression (legacy default context).
 func Parse(expr string) (Node, *Diagnostic) {
+	return ParseForContext(expr, ParseContext{
+		Kind:                 KindTrigger,
+		TriggerSource:        TriggerSourceInboundSMS,
+		SkipOutboundIDLookup: true,
+	})
+}
+
+// ParseForContext lexes, parses, and statically validates a rule expression for the given rule context.
+func ParseForContext(expr string, pctx ParseContext) (Node, *Diagnostic) {
+	pctx = normalizeParseContext(pctx)
 	tokens, diag := Lex(expr)
 	if diag != nil {
 		return nil, diag
@@ -20,7 +32,7 @@ func Parse(expr string) (Node, *Diagnostic) {
 	if len(tokens) == 1 && tokens[0].Kind == TokEOF {
 		return nil, &Diagnostic{Start: 0, End: 0, Message: "expression cannot be empty"}
 	}
-	p := &Parser{tokens: tokens}
+	p := &Parser{tokens: tokens, pctx: pctx}
 	node, diag := p.parseOr()
 	if diag != nil {
 		return nil, diag
@@ -37,10 +49,15 @@ func Parse(expr string) (Node, *Diagnostic) {
 }
 
 func (p *Parser) peek() Token {
-	if p.pos >= len(p.tokens) {
+	return p.peekAt(0)
+}
+
+func (p *Parser) peekAt(offset int) Token {
+	idx := p.pos + offset
+	if idx >= len(p.tokens) {
 		return p.tokens[len(p.tokens)-1]
 	}
-	return p.tokens[p.pos]
+	return p.tokens[idx]
 }
 
 func (p *Parser) next() Token {
@@ -128,6 +145,38 @@ func (p *Parser) parseComparison() (Node, *Diagnostic) {
 
 	tok := p.peek()
 	switch tok.Kind {
+	case TokNot:
+		// Infix negation: field not in {...} | field not matches "..."
+		nextTok := p.peekAt(1)
+		switch nextTok.Kind {
+		case TokIn:
+			p.next() // consume 'not'
+			inNode, diag := p.parseInSuffix(left)
+			if diag != nil {
+				return nil, diag
+			}
+			return &NotNode{
+				Inner: inNode,
+				Span:  Span{Start: left.NodeSpan().Start, End: inNode.NodeSpan().End},
+			}, nil
+		case TokMatches:
+			p.next() // consume 'not'
+			cmpNode, diag := p.parseMatchesSuffix(left)
+			if diag != nil {
+				return nil, diag
+			}
+			return &NotNode{
+				Inner: cmpNode,
+				Span:  Span{Start: left.NodeSpan().Start, End: cmpNode.NodeSpan().End},
+			}, nil
+		default:
+			return nil, &Diagnostic{
+				Start:   tok.Span.Start,
+				End:     tok.Span.End,
+				Message: "infix 'not' must be followed by 'in' or 'matches'",
+			}
+		}
+
 	case TokEq, TokNe, TokLt, TokLe, TokGt, TokGe:
 		p.next()
 		right, diag := p.parsePrimary()
@@ -135,6 +184,14 @@ func (p *Parser) parseComparison() (Node, *Diagnostic) {
 			return nil, diag
 		}
 		op := canonicalCompareOp(tok.Kind)
+		if (left.NodeType() != TypeBool && nodeContainsProbeBody(left)) || (right.NodeType() != TypeBool && nodeContainsProbeBody(right)) {
+			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
+			return nil, &Diagnostic{
+				Start:   sp.Start,
+				End:     sp.End,
+				Message: fmt.Sprintf("operator %q is not allowed on active HTTP probe body fields; use 'matches' or 'not matches' with a RE2 regex", op),
+			}
+		}
 		if left.NodeType() != right.NodeType() {
 			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
 			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("type mismatch: cannot compare %s with %s", left.NodeType(), right.NodeType())}
@@ -157,6 +214,14 @@ func (p *Parser) parseComparison() (Node, *Diagnostic) {
 			return nil, diag
 		}
 		op := canonicalStringOp(tok.Kind)
+		if nodeContainsProbeBody(left) || nodeContainsProbeBody(right) {
+			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
+			return nil, &Diagnostic{
+				Start:   sp.Start,
+				End:     sp.End,
+				Message: fmt.Sprintf("operator %q is not allowed on active HTTP probe body fields; use 'matches' or 'not matches' with a RE2 regex", op),
+			}
+		}
 		if left.NodeType() != TypeString || right.NodeType() != TypeString {
 			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
 			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("operator %q requires String operands (got %s and %s)", op, left.NodeType(), right.NodeType())}
@@ -169,80 +234,96 @@ func (p *Parser) parseComparison() (Node, *Diagnostic) {
 		}, nil
 
 	case TokMatches:
-		p.next()
-		right, diag := p.parsePrimary()
-		if diag != nil {
-			return nil, diag
-		}
-		if left.NodeType() != TypeString {
-			sp := left.NodeSpan()
-			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("'matches' requires String left operand, got %s", left.NodeType())}
-		}
-		lit, ok := right.(*LiteralNode)
-		if !ok || lit.Type != TypeString {
-			sp := right.NodeSpan()
-			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: "'matches' requires a String regex literal"}
-		}
-		re, err := regexp.Compile(lit.Value.(string))
-		if err != nil {
-			sp := lit.NodeSpan()
-			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("invalid RE2 regular expression: %v", err)}
-		}
-		return &CompareNode{
-			Op:         "matches",
-			Left:       left,
-			Right:      right,
-			CompiledRE: re,
-			Span:       Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End},
-		}, nil
+		return p.parseMatchesSuffix(left)
 
 	case TokIn:
-		p.next()
-		if left.NodeType() != TypeString && left.NodeType() != TypeInt {
-			sp := left.NodeSpan()
-			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("'in' requires String or Int operand, got %s", left.NodeType())}
-		}
-		lbrace := p.peek()
-		if lbrace.Kind != TokLBrace {
-			return nil, &Diagnostic{Start: lbrace.Span.Start, End: lbrace.Span.End, Message: "expected '{' after 'in'"}
-		}
-		p.next()
-		var items []LiteralNode
-		for p.peek().Kind != TokRBrace {
-			if p.peek().Kind == TokEOF {
-				return nil, &Diagnostic{Start: lbrace.Span.Start, End: p.peek().Span.End, Message: "unterminated set literal '{...}'"}
-			}
-			if p.peek().Kind == TokComma {
-				p.next()
-				continue
-			}
-			itemTok := p.next()
-			var lit LiteralNode
-			switch itemTok.Kind {
-			case TokString:
-				lit = LiteralNode{Type: TypeString, Value: itemTok.Value, Raw: itemTok.Lexeme, Span: itemTok.Span}
-			case TokInt:
-				lit = LiteralNode{Type: TypeInt, Value: itemTok.Value, Raw: itemTok.Lexeme, Span: itemTok.Span}
-			default:
-				return nil, &Diagnostic{Start: itemTok.Span.Start, End: itemTok.Span.End, Message: "set items must be String or Int literals"}
-			}
-			if lit.Type != left.NodeType() {
-				return nil, &Diagnostic{Start: lit.Span.Start, End: lit.Span.End, Message: fmt.Sprintf("set element type %s does not match left operand %s", lit.Type, left.NodeType())}
-			}
-			items = append(items, lit)
-		}
-		rbrace := p.next()
-		if len(items) == 0 {
-			return nil, &Diagnostic{Start: lbrace.Span.Start, End: rbrace.Span.End, Message: "set literal cannot be empty"}
-		}
-		return &InNode{
-			Left:  left,
-			Items: items,
-			Span:  Span{Start: left.NodeSpan().Start, End: rbrace.Span.End},
-		}, nil
+		return p.parseInSuffix(left)
 	}
 
 	return left, nil
+}
+
+func (p *Parser) parseMatchesSuffix(left Node) (Node, *Diagnostic) {
+	p.next() // consume 'matches'
+	right, diag := p.parsePrimary()
+	if diag != nil {
+		return nil, diag
+	}
+	if left.NodeType() != TypeString {
+		sp := left.NodeSpan()
+		return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("'matches' requires String left operand, got %s", left.NodeType())}
+	}
+	lit, ok := right.(*LiteralNode)
+	if !ok || lit.Type != TypeString {
+		sp := right.NodeSpan()
+		return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: "'matches' requires a String regex literal"}
+	}
+	re, err := regexp.Compile(lit.Value.(string))
+	if err != nil {
+		sp := lit.NodeSpan()
+		return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("invalid RE2 regular expression: %v", err)}
+	}
+	return &CompareNode{
+		Op:         "matches",
+		Left:       left,
+		Right:      right,
+		CompiledRE: re,
+		Span:       Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End},
+	}, nil
+}
+
+func (p *Parser) parseInSuffix(left Node) (Node, *Diagnostic) {
+	p.next() // consume 'in'
+	if nodeContainsProbeBody(left) {
+		sp := left.NodeSpan()
+		return nil, &Diagnostic{
+			Start:   sp.Start,
+			End:     sp.End,
+			Message: "operator 'in' is not allowed on active HTTP probe body fields; use 'matches' or 'not matches' with a RE2 regex",
+		}
+	}
+	if left.NodeType() != TypeString && left.NodeType() != TypeInt {
+		sp := left.NodeSpan()
+		return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("'in' requires String or Int operand, got %s", left.NodeType())}
+	}
+	lbrace := p.peek()
+	if lbrace.Kind != TokLBrace {
+		return nil, &Diagnostic{Start: lbrace.Span.Start, End: lbrace.Span.End, Message: "expected '{' after 'in'"}
+	}
+	p.next()
+	var items []LiteralNode
+	for p.peek().Kind != TokRBrace {
+		if p.peek().Kind == TokEOF {
+			return nil, &Diagnostic{Start: lbrace.Span.Start, End: p.peek().Span.End, Message: "unterminated set literal '{...}'"}
+		}
+		if p.peek().Kind == TokComma {
+			p.next()
+			continue
+		}
+		itemTok := p.next()
+		var lit LiteralNode
+		switch itemTok.Kind {
+		case TokString:
+			lit = LiteralNode{Type: TypeString, Value: itemTok.Value, Raw: itemTok.Lexeme, Span: itemTok.Span}
+		case TokInt:
+			lit = LiteralNode{Type: TypeInt, Value: itemTok.Value, Raw: itemTok.Lexeme, Span: itemTok.Span}
+		default:
+			return nil, &Diagnostic{Start: itemTok.Span.Start, End: itemTok.Span.End, Message: "set items must be String or Int literals"}
+		}
+		if lit.Type != left.NodeType() {
+			return nil, &Diagnostic{Start: lit.Span.Start, End: lit.Span.End, Message: fmt.Sprintf("set element type %s does not match left operand %s", lit.Type, left.NodeType())}
+		}
+		items = append(items, lit)
+	}
+	rbrace := p.next()
+	if len(items) == 0 {
+		return nil, &Diagnostic{Start: lbrace.Span.Start, End: rbrace.Span.End, Message: "set literal cannot be empty"}
+	}
+	return &InNode{
+		Left:  left,
+		Items: items,
+		Span:  Span{Start: left.NodeSpan().Start, End: rbrace.Span.End},
+	}, nil
 }
 
 func (p *Parser) parsePrimary() (Node, *Diagnostic) {
@@ -274,7 +355,6 @@ func (p *Parser) parsePrimary() (Node, *Diagnostic) {
 		return &LiteralNode{Type: TypeBool, Value: tok.Value, Raw: tok.Lexeme, Span: tok.Span}, nil
 
 	case TokStartsWith, TokEndsWith, TokContains:
-		// Function-call predicate form: starts_with(expr, "lit") / ends_with(expr, "lit") / contains(expr, "lit")
 		fnTok := p.next()
 		if p.peek().Kind != TokLParen {
 			return nil, &Diagnostic{Start: fnTok.Span.Start, End: p.peek().Span.End, Message: fmt.Sprintf("expected '(' after %s", fnTok.Lexeme)}
@@ -297,6 +377,14 @@ func (p *Parser) parsePrimary() (Node, *Diagnostic) {
 			return nil, &Diagnostic{Start: fnTok.Span.Start, End: rp.Span.End, Message: "expected ')' closing function call"}
 		}
 		p.next()
+		if nodeContainsProbeBody(arg1) || nodeContainsProbeBody(arg2) {
+			sp := Span{Start: fnTok.Span.Start, End: rp.Span.End}
+			return nil, &Diagnostic{
+				Start:   sp.Start,
+				End:     sp.End,
+				Message: fmt.Sprintf("%s() is not allowed on active HTTP probe body fields; use 'matches' or 'not matches' with a RE2 regex", fnTok.Lexeme),
+			}
+		}
 		if arg1.NodeType() != TypeString || arg2.NodeType() != TypeString {
 			sp := Span{Start: fnTok.Span.Start, End: rp.Span.End}
 			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("%s() requires String arguments", fnTok.Lexeme)}
@@ -323,6 +411,14 @@ func (p *Parser) parsePrimary() (Node, *Diagnostic) {
 				return nil, &Diagnostic{Start: tok.Span.Start, End: rp.Span.End, Message: "expected ')'"}
 			}
 			p.next()
+			if nodeContainsProbeBody(arg) {
+				sp := Span{Start: tok.Span.Start, End: rp.Span.End}
+				return nil, &Diagnostic{
+					Start:   sp.Start,
+					End:     sp.End,
+					Message: fmt.Sprintf("function %s() is not allowed on active HTTP probe body fields", tok.Lexeme),
+				}
+			}
 			if arg.NodeType() != TypeString {
 				sp := Span{Start: tok.Span.Start, End: rp.Span.End}
 				return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("function %s() requires String argument, got %s", tok.Lexeme, arg.NodeType())}
@@ -344,15 +440,128 @@ func (p *Parser) parsePrimary() (Node, *Diagnostic) {
 			}, nil
 		}
 
-		// Known field identifier
-		ft, ok := FieldSchema[tok.Lexeme]
-		if !ok {
-			return nil, &Diagnostic{Start: tok.Span.Start, End: tok.Span.End, Message: fmt.Sprintf("unknown field %q", tok.Lexeme)}
+		ft, diag := p.resolveField(tok)
+		if diag != nil {
+			return nil, diag
 		}
 		return &FieldNode{Name: tok.Lexeme, Type: ft, Span: tok.Span}, nil
 
 	default:
 		return nil, &Diagnostic{Start: tok.Span.Start, End: tok.Span.End, Message: fmt.Sprintf("unexpected token %q", tok.Lexeme)}
+	}
+}
+
+func (p *Parser) resolveField(tok Token) (ValueType, *Diagnostic) {
+	name := tok.Lexeme
+
+	// 1. Cellular fields (allowed in all rule modes)
+	if ft, ok := CellularFieldSchema[name]; ok {
+		return ft, nil
+	}
+
+	// 2. Inbound SMS fields (only in trigger + inbound_sms)
+	if ft, ok := SMSFieldSchema[name]; ok {
+		if p.pctx.Kind == KindSchedule {
+			return TypeUnknown, &Diagnostic{
+				Start:   tok.Span.Start,
+				End:     tok.Span.End,
+				Message: fmt.Sprintf("field %q is unavailable in scheduled rules (inbound SMS and inbound webhook fields are forbidden)", name),
+			}
+		}
+		if p.pctx.TriggerSource != TriggerSourceInboundSMS {
+			return TypeUnknown, &Diagnostic{
+				Start:   tok.Span.Start,
+				End:     tok.Span.End,
+				Message: fmt.Sprintf("field %q is only available in inbound_sms trigger rules", name),
+			}
+		}
+		return ft, nil
+	}
+
+	// 3. Inbound Webhook fields (only in trigger + inbound_webhook)
+	if strings.HasPrefix(name, "webhook.") {
+		if p.pctx.Kind == KindSchedule {
+			return TypeUnknown, &Diagnostic{
+				Start:   tok.Span.Start,
+				End:     tok.Span.End,
+				Message: fmt.Sprintf("field %q is unavailable in scheduled rules (inbound SMS and inbound webhook fields are forbidden)", name),
+			}
+		}
+		if p.pctx.TriggerSource != TriggerSourceInboundWebhook {
+			return TypeUnknown, &Diagnostic{
+				Start:   tok.Span.Start,
+				End:     tok.Span.End,
+				Message: fmt.Sprintf("field %q is only available in inbound_webhook trigger rules", name),
+			}
+		}
+		if ft, ok := WebhookFieldSchema[name]; ok {
+			return ft, nil
+		}
+		if strings.HasPrefix(name, "webhook.query.") {
+			param := name[len("webhook.query."):]
+			if !reDynamicKey.MatchString(param) {
+				return TypeUnknown, &Diagnostic{
+					Start:   tok.Span.Start,
+					End:     tok.Span.End,
+					Message: fmt.Sprintf("invalid webhook query parameter name %q (expected [a-zA-Z0-9_]+)", param),
+				}
+			}
+			return TypeString, nil
+		}
+		if strings.HasPrefix(name, "webhook.header.") {
+			hdr := name[len("webhook.header."):]
+			if !reDynamicKey.MatchString(hdr) {
+				return TypeUnknown, &Diagnostic{
+					Start:   tok.Span.Start,
+					End:     tok.Span.End,
+					Message: fmt.Sprintf("invalid webhook header name %q (expected [a-zA-Z0-9_]+)", hdr),
+				}
+			}
+			lowered := strings.ToLower(hdr)
+			if lowered == "authorization" || lowered == "proxy_authorization" || lowered == "cookie" {
+				return TypeUnknown, &Diagnostic{
+					Start:   tok.Span.Start,
+					End:     tok.Span.End,
+					Message: fmt.Sprintf("header %q is forbidden in rule expressions for security", lowered),
+				}
+			}
+			return TypeString, nil
+		}
+		return TypeUnknown, &Diagnostic{
+			Start:   tok.Span.Start,
+			End:     tok.Span.End,
+			Message: fmt.Sprintf("unknown webhook field %q", name),
+		}
+	}
+
+	// 4. Active HTTP probe fields (allowed in all rule modes)
+	if _, kind, ruleID, isProbe := ParseProbeField(name); isProbe {
+		if len(ruleID) < 1 || len(ruleID) > 64 || !reRuleID.MatchString(ruleID) {
+			return TypeUnknown, &Diagnostic{
+				Start:   tok.Span.Start,
+				End:     tok.Span.End,
+				Message: fmt.Sprintf("invalid outbound webhook rule_id %q in field %q", ruleID, name),
+			}
+		}
+		if !p.pctx.SkipOutboundIDLookup {
+			if _, exists := p.pctx.OutboundRuleIDs[ruleID]; !exists {
+				return TypeUnknown, &Diagnostic{
+					Start:   tok.Span.Start,
+					End:     tok.Span.End,
+					Message: fmt.Sprintf("unknown outbound webhook rule_id %q", ruleID),
+				}
+			}
+		}
+		if kind == "status" {
+			return TypeInt, nil
+		}
+		return TypeString, nil
+	}
+
+	return TypeUnknown, &Diagnostic{
+		Start:   tok.Span.Start,
+		End:     tok.Span.End,
+		Message: fmt.Sprintf("unknown field %q", name),
 	}
 }
 

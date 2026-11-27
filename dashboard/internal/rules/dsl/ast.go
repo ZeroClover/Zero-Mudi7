@@ -1,6 +1,47 @@
 package dsl
 
-import "regexp"
+import (
+	"regexp"
+	"sort"
+	"strings"
+)
+
+const (
+	KindTrigger  = "trigger"
+	KindSchedule = "schedule"
+
+	TriggerSourceInboundSMS     = "inbound_sms"
+	TriggerSourceInboundWebhook = "inbound_webhook"
+
+	ProbeExecutorRouter = "router"
+	ProbeExecutorDevice = "device"
+)
+
+var (
+	reDynamicKey = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
+	reRuleID     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9_]*[a-z0-9])?$`)
+)
+
+// ParseContext configures context-scoped field availability and outbound webhook rule_id validation.
+type ParseContext struct {
+	Kind                 string
+	TriggerSource        string
+	OutboundRuleIDs      map[string]struct{}
+	SkipOutboundIDLookup bool
+}
+
+func normalizeParseContext(pctx ParseContext) ParseContext {
+	if pctx.Kind == "" {
+		pctx.Kind = KindTrigger
+	}
+	if pctx.Kind == KindTrigger && pctx.TriggerSource == "" {
+		pctx.TriggerSource = TriggerSourceInboundSMS
+	}
+	if pctx.Kind == KindSchedule {
+		pctx.TriggerSource = ""
+	}
+	return pctx
+}
 
 // ValueType identifies static expression types enforced at parse/validation time.
 type ValueType int
@@ -25,17 +66,92 @@ func (t ValueType) String() string {
 	}
 }
 
-// FieldSchema maps supported SMS and cellular fields to their static types.
-var FieldSchema = map[string]ValueType{
-	"sms.body":                  TypeString,
-	"sms.sender":                TypeString,
-	"sms.sender.toa":            TypeString,
-	"sms.slot":                  TypeInt,
-	"sms.sim_name":              TypeString,
-	"sms.length":                TypeInt,
-	"cellular.active_slot":      TypeInt,
-	"cellular.failover_enabled": TypeBool,
-	"cellular.rat":              TypeString,
+// SMSFieldSchema maps inbound SMS fields to their static types.
+var SMSFieldSchema = map[string]ValueType{
+	"sms.body":       TypeString,
+	"sms.sender":     TypeString,
+	"sms.sender.toa": TypeString,
+	"sms.slot":       TypeInt,
+	"sms.sim_name":   TypeString,
+	"sms.length":     TypeInt,
+}
+
+// WebhookFieldSchema maps static inbound webhook fields to their static types.
+var WebhookFieldSchema = map[string]ValueType{
+	"webhook.rule_id":      TypeString,
+	"webhook.name":         TypeString,
+	"webhook.method":       TypeString,
+	"webhook.body":         TypeString,
+	"webhook.query":        TypeString,
+	"webhook.content_type": TypeString,
+}
+
+// CellularFieldSchema maps cellular fields available across all rule modes to their static types.
+var CellularFieldSchema = map[string]ValueType{
+	"cellular.active_slot":          TypeInt,
+	"cellular.failover_enabled":     TypeBool,
+	"cellular.rat":                  TypeString,
+	"cellular.slot1.sim_available":  TypeBool,
+	"cellular.slot2.sim_available":  TypeBool,
+	"cellular.esim.available":       TypeBool,
+	"cellular.slot1.registered":     TypeBool,
+	"cellular.slot2.registered":     TypeBool,
+	"cellular.slot1.data_available": TypeBool,
+	"cellular.slot2.data_available": TypeBool,
+}
+
+// FieldSchema combines all static fields for legacy inspection helpers.
+var FieldSchema = func() map[string]ValueType {
+	m := make(map[string]ValueType, len(SMSFieldSchema)+len(WebhookFieldSchema)+len(CellularFieldSchema))
+	for k, v := range SMSFieldSchema {
+		m[k] = v
+	}
+	for k, v := range WebhookFieldSchema {
+		m[k] = v
+	}
+	for k, v := range CellularFieldSchema {
+		m[k] = v
+	}
+	return m
+}()
+
+// ParseProbeField parses on_router_request_{status,body}.<rule_id> or on_device_request_{status,body}.<rule_id>.
+func ParseProbeField(name string) (executor string, kind string, ruleID string, ok bool) {
+	prefixes := []struct {
+		prefix   string
+		executor string
+		kind     string
+	}{
+		{"on_router_request_status.", ProbeExecutorRouter, "status"},
+		{"on_router_request_body.", ProbeExecutorRouter, "body"},
+		{"on_device_request_status.", ProbeExecutorDevice, "status"},
+		{"on_device_request_body.", ProbeExecutorDevice, "body"},
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(name, p.prefix) {
+			rid := name[len(p.prefix):]
+			return p.executor, p.kind, rid, true
+		}
+	}
+	return "", "", "", false
+}
+
+// IsProbeBodyField reports whether the field name refers to an active HTTP probe body.
+func IsProbeBodyField(name string) bool {
+	_, kind, _, ok := ParseProbeField(name)
+	return ok && kind == "body"
+}
+
+// IsProbeStatusField reports whether the field name refers to an active HTTP probe status code.
+func IsProbeStatusField(name string) bool {
+	_, kind, _, ok := ParseProbeField(name)
+	return ok && kind == "status"
+}
+
+// ProbeRef uniquely identifies an active HTTP probe target referenced in an AST.
+type ProbeRef struct {
+	Executor string `json:"executor"` // "router" | "device"
+	RuleID   string `json:"rule_id"`
 }
 
 // Node is an AST node with static type and source span.
@@ -119,3 +235,124 @@ type LiteralNode struct {
 
 func (n *LiteralNode) NodeSpan() Span      { return n.Span }
 func (n *LiteralNode) NodeType() ValueType { return n.Type }
+
+// Walk visits every node in the AST depth-first.
+func Walk(root Node, fn func(Node)) {
+	if root == nil {
+		return
+	}
+	fn(root)
+	switch n := root.(type) {
+	case *LogicalNode:
+		Walk(n.Left, fn)
+		Walk(n.Right, fn)
+	case *NotNode:
+		Walk(n.Inner, fn)
+	case *ParenNode:
+		Walk(n.Inner, fn)
+	case *CompareNode:
+		Walk(n.Left, fn)
+		Walk(n.Right, fn)
+	case *InNode:
+		Walk(n.Left, fn)
+	case *FuncCallNode:
+		Walk(n.Arg, fn)
+	}
+}
+
+// ReferencedOutboundRuleIDs returns a sorted, deduplicated list of Outbound Webhook rule_ids
+// referenced via on_router_request_* or on_device_request_* fields in the AST.
+func ReferencedOutboundRuleIDs(root Node) []string {
+	seen := make(map[string]struct{})
+	Walk(root, func(n Node) {
+		if fn, ok := n.(*FieldNode); ok {
+			if _, _, rid, isProbe := ParseProbeField(fn.Name); isProbe && rid != "" {
+				seen[rid] = struct{}{}
+			}
+		}
+	})
+	out := make([]string, 0, len(seen))
+	for rid := range seen {
+		out = append(out, rid)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ReferencedProbes returns a sorted, deduplicated list of (executor, rule_id) active HTTP probes in the AST.
+func ReferencedProbes(root Node) []ProbeRef {
+	seen := make(map[ProbeRef]struct{})
+	Walk(root, func(n Node) {
+		if fn, ok := n.(*FieldNode); ok {
+			if exec, _, rid, isProbe := ParseProbeField(fn.Name); isProbe && rid != "" {
+				seen[ProbeRef{Executor: exec, RuleID: rid}] = struct{}{}
+			}
+		}
+	})
+	out := make([]ProbeRef, 0, len(seen))
+	for ref := range seen {
+		out = append(out, ref)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Executor != out[j].Executor {
+			return out[i].Executor < out[j].Executor
+		}
+		return out[i].RuleID < out[j].RuleID
+	})
+	return out
+}
+
+// ReferencesCellular reports whether the AST references any cellular.* field.
+func ReferencesCellular(root Node) bool {
+	found := false
+	Walk(root, func(n Node) {
+		if fn, ok := n.(*FieldNode); ok && strings.HasPrefix(fn.Name, "cellular.") {
+			found = true
+		}
+	})
+	return found
+}
+
+// ReferencesESIM reports whether the AST directly references cellular.esim.available.
+func ReferencesESIM(root Node) bool {
+	found := false
+	Walk(root, func(n Node) {
+		if fn, ok := n.(*FieldNode); ok && fn.Name == "cellular.esim.available" {
+			found = true
+		}
+	})
+	return found
+}
+
+// ReferencesSlot2SIM reports whether the AST directly references cellular.slot2.sim_available.
+func ReferencesSlot2SIM(root Node) bool {
+	found := false
+	Walk(root, func(n Node) {
+		if fn, ok := n.(*FieldNode); ok && fn.Name == "cellular.slot2.sim_available" {
+			found = true
+		}
+	})
+	return found
+}
+
+func nodeContainsProbe(n Node) bool {
+	found := false
+	Walk(n, func(cur Node) {
+		if fn, ok := cur.(*FieldNode); ok {
+			if _, _, _, isProbe := ParseProbeField(fn.Name); isProbe {
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+func nodeContainsProbeBody(n Node) bool {
+	found := false
+	Walk(n, func(cur Node) {
+		if fn, ok := cur.(*FieldNode); ok && IsProbeBodyField(fn.Name) {
+			found = true
+		}
+	})
+	return found
+}

@@ -1,14 +1,20 @@
 # Mudi 7 Home Lab Dashboard
 
-Standalone containerized dashboard for the **GL.iNet GL-E5800 (Mudi 7)** 5G travel router. Built as a single Go binary embedding a React + TypeScript SPA with pure-Go SQLite (`WAL` mode) and `AES-256-GCM` credential encryption.
+Standalone containerized dashboard for the **GL.iNet GL-E5800 (Mudi 7)** 5G travel router. Built as a single Go binary embedding a React + TypeScript SPA with pure-Go SQLite (`WAL` mode) and `AES-256-GCM` secret encryption.
 
 ## Features
 
-- **Credential Vault (`/credentials`)**: Self-contained `ssh` (`sh`/`bash`/`zsh`/`fish`, TOFU/pinned host keys) and `webhook` credentials (encrypted full URLs, auth secrets, redacted `url_preview`), one-click server-side **Duplicate**, live connectivity testing, and `409` reference protection.
-- **Multi-Path Router Connector (`/router`)**: Priority-ordered SSH pool (LAN / Tailscale / WAN) with Dropbear-safe keepalive, 60s standby RTT probing, automatic failover and non-blocking failback, switch-reconnect grace window, and optional multi-URL inbound SMS wakeup webhook.
 - **Cellular Dashboard & Control (`/`)**: DSDS dual-SIM status, read-only Slot 2 eSIM status/profiles and physical↔eSIM mode toggle, `5QI`/`QFI`/`Session-AMBR` (`NR5G-SA`) and `QCI`/`APN-AMBR` (`LTE`/`NSA`), `PCC`/`SCC` Carrier Aggregation with configurable `gNB ID` bit-length (`22..32`), signal charts, and Failover-aware manual SIM slot switching.
 - **Dual-Slot SMS Center (`/sms`)**: Idempotent `/etc/spool/sms/` sync, native `UCS2`/`UTF-8`/`ISO-8859-15` decoding, soft-delete tombstones, and same-filesystem atomic outbound spooling (`/.staging/dash_<uuid>` → `outgoing/dash_<uuid>`).
-- **SMS Automation Engine (`/rules`)**: Authoritative Go RE2 `wirefilter`-style expression engine, bidirectional DNF Visual Builder & Raw Editor, Dry-Run trace simulator, `send_sms`, `switch_sim`, `stdin`-driven 3-target `exec_shell` (`router`/`container`/`external_ssh`), concurrent `webhook` fan-out, and non-content execution audit logs.
+- **Automation Hub (`/automation`)**:
+  - **Overview (`/automation`)**: Live summary of Triggered vs. Scheduled rules, Outbound/Inbound webhook counts, 24-hour grouped execution metrics (`execution_id` precedence: `failed > rate_limited > success > skipped`), and latest audit activity.
+  - **Rules (`/automation/rules`)**: Triggered (`Inbound SMS` / `Inbound Webhook`) and Scheduled (5-field Extended Cron without seconds or descriptors like `@daily`, `@hourly`, `@every 1m`, minimum 1-minute interval evaluated in container `TZ`) rules using a context-scoped Go RE2 `wirefilter` DSL with cellular availability booleans (`cellular.slot{1,2}.{sim_available,registered,data_available}`, `cellular.esim.available`), lazy memoized Router-side (`on_router_request_*`) and Device-side (`on_device_request_*`) active HTTP probes, "Always match (`true`)", bidirectional Visual DNF ↔ Raw editor, unified **Add Action** picker (`exec_shell`, `send_sms`, `switch_sim`, `webhook`), explicit `rate_limit_count = 0` unlimited mode, and multi-context Dry-Run simulation with simulated probe responses.
+  - **Webhooks (`/automation/webhooks`)**: Dedicated `AES-256-GCM` encrypted **Outbound Webhooks** (`rule_id`, write-only URL/auth/secret-headers, server-side **Duplicate**, live **Test**, and `409 Conflict` delete/expression-rename protection) and Bearer-authenticated **Inbound Webhooks** (`/api/webhooks/inbound/{rule_id}`, default-masked token reveal & rotation, enabled toggle, async HTTP `202` trigger dispatch).
+  - **Audit Log (`/automation/audit`)**: Standalone filterable metadata-only execution audit log (`trigger_type`, `status`, `rule_id`, duration, exit/HTTP codes, byte counts, and structured error codes such as `skipped_overlap`, `esim_status_unavailable`, and `skipped_target_unregistered`).
+- **SSH Credential Vault (`/credentials`)**: Self-contained write-only `ssh` credentials (`sh`/`bash`/`zsh`/`fish`, TOFU/pinned host keys) for the router multi-path pool and external SSH shell actions, with server-side **Duplicate**, live connectivity testing, and `409 Conflict` reference protection.
+- **Settings (`/settings`)**:
+  - **Router Pool**: Priority-ordered SSH endpoints (LAN / Tailscale / WAN) with Dropbear-safe keepalive, 60s standby RTT probing, automatic failover and non-blocking failback, switch-reconnect grace window, and optional multi-URL router SMS wakeup hook.
+  - **Security**: Persistent Argon2id administrator password management (`PUT /api/auth/password`) with cross-session epoch revocation, active SSE stream disconnection, and `RESET_DASHBOARD_PASSWORD` override status notice.
 
 ## Quick Start (Docker Compose)
 
@@ -18,10 +24,11 @@ Standalone containerized dashboard for the **GL.iNet GL-E5800 (Mudi 7)** 5G trav
    ```sh
    mkdir -p data && chown 1000:1000 data
    ```
-2. Set `DASHBOARD_PASSWORD` (required unless running behind an authenticating reverse proxy with `AUTH_DISABLED=true`):
+2. Set `DASHBOARD_PASSWORD` (required on first start unless running behind an authenticating reverse proxy with `AUTH_DISABLED=true`):
    ```sh
    export DASHBOARD_PASSWORD='your-strong-password'
    export APP_SECRET_KEY='optional-explicit-secret-key' # if omitted, /data/.master.key (0600) is auto-generated
+   export TZ='UTC' # timezone for Scheduled Cron automation evaluation
    ```
 3. Start the dashboard using the pre-built GHCR image or build locally from source:
    - **Pre-built GHCR image**: when package visibility is private, authenticate to GHCR first with a GitHub token holding `read:packages`:
@@ -33,7 +40,7 @@ Standalone containerized dashboard for the **GL.iNet GL-E5800 (Mudi 7)** 5G trav
      ```sh
      docker compose up -d --build
      ```
-4. Open `http://localhost:8080`, log in, add your router `ssh` credential(s) in `/credentials`, and assign them in `/router`.
+4. Open `http://localhost:8080`, log in, add your router `ssh` credential(s) in `/credentials`, and assign them in `/settings` (**Router Pool** tab). To update the administrator password persistently from the UI, open `/settings` → **Security**.
 
 ## Environment Variables
 
@@ -41,16 +48,19 @@ Standalone containerized dashboard for the **GL.iNet GL-E5800 (Mudi 7)** 5G trav
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP listening port |
 | `DATA_DIR` | `/data` | Persistent directory for `mudi7.db` and `.master.key` |
-| `DASHBOARD_PASSWORD` | — | Admin login password (startup fails if unset unless `AUTH_DISABLED=true`) |
-| `AUTH_DISABLED` | `false` | Set `true` behind an authenticating reverse proxy (inbound webhook still requires Bearer token) |
+| `TZ` | `UTC` | Container timezone used for scheduled Cron automation evaluation and next-run previews |
+| `DASHBOARD_PASSWORD` | — | Initial bootstrap administrator password (persisted as an Argon2id hash in `/data/mudi7.db`; once persisted, UI password changes take precedence across restarts; startup fails if unset with no stored hash unless `AUTH_DISABLED=true`) |
+| `RESET_DASHBOARD_PASSWORD` | `false` | Set `true` alongside a non-empty `DASHBOARD_PASSWORD` for one restart to overwrite a persisted password and revoke prior sessions, then unset |
+| `AUTH_DISABLED` | `false` | Set `true` behind an authenticating reverse proxy (disables browser login and UI password change; inbound webhooks still require Bearer token) |
 | `APP_SECRET_KEY` | — | Optional HKDF master key input; if unset, `/data/.master.key` (`0600`) is generated |
-| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` (secrets, subscriber IDs, phone numbers, and SMS bodies are redacted at all levels) |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` (passwords, secrets, webhook URLs/tokens/bodies, subscriber IDs, phone numbers, and SMS bodies are redacted at all levels) |
 | `SWITCH_RECONNECT_GRACE_SECONDS` | `60` | Reconnect/verification grace window after `MANUAL_SWITCH` or `set_slot_type` |
 | `AUTOMATION_MAX_SMS_AGE` | `10m` | Maximum `Received` age for newly ingested SMS to trigger automation rules |
 | `SHELL_MAX_OUTPUT_BYTES` | `65536` | Per-stream (`stdout`/`stderr`) capture cap in bytes for `exec_shell` actions (audit still records total observed byte counts) |
 
-> **Notes on API & Switch Behavior:**
-> - All mutating `/api/*` dashboard endpoints require `Content-Type: application/json` (returning HTTP `415` otherwise), even when `AUTH_DISABLED=true` or the request body is empty. (The router inbound hook `/api/webhooks/router/sms` authenticates via Bearer secret and does not require a JSON `Content-Type`.)
+> **Notes on API, Webhooks & Switch Behavior:**
+> - All mutating dashboard `/api/*` endpoints require `Content-Type: application/json` (returning HTTP `415` otherwise), even when `AUTH_DISABLED=true` or the request body is empty.
+> - External webhook receivers (`/api/webhooks/router/sms` and `/api/webhooks/inbound/{rule_id}`) authenticate via per-endpoint `Authorization: Bearer <token>` independently of browser sessions and remain enforced even when `AUTH_DISABLED=true`. Inbound automation webhooks accept `GET`/`POST`/`PUT`/`PATCH`/`DELETE`, enforce `64 KiB` header/body caps (`431`/`413`) and an `8 KiB` query cap (`414`), strip `Authorization`/`Proxy-Authorization`/`Cookie`, and return `202 Accepted` asynchronously.
 > - Automated `switch_sim` actions wait synchronously for the router reconnect grace window (`SWITCH_RECONNECT_GRACE_SECONDS`) before continuing rule evaluation so subsequent actions and audit logs observe the verified post-switch outcome; SMS spool ingestion pauses while that inline switch window completes.
 
 ## Local Development & Verification
@@ -78,4 +88,4 @@ GitHub Actions (`.github/workflows/ci.yml`) publishes multi-architecture (`linux
 
 ## Optional Router Inbound SMS Wakeup Hook
 
-SSH spool polling runs automatically without touching router files. If you want instant `<1s` wakeup on inbound SMS, the `/router` page inspects `/rom/etc/forward` and `/etc/forward` over SSH (`stock`, `modified`, or `ineligible`) and directly deploys, updates, or restores `/etc/mudi7-dashboard-hook.sh` and the single `# mudi7-dashboard-hook` line in `/etc/forward` (preserving both stock `/etc/forward` and `patches/sms-email-forward-format/`, and disabling all actions whenever the device state is `ineligible`).
+SSH spool polling runs automatically without touching router files. If you want instant `<1s` wakeup on inbound SMS, the `/settings` (**Router Pool** tab) page inspects `/rom/etc/forward` and `/etc/forward` over SSH (`stock`, `modified`, or `ineligible`) and directly deploys, updates, or restores `/etc/mudi7-dashboard-hook.sh` and the single `# mudi7-dashboard-hook` line in `/etc/forward` (preserving both stock `/etc/forward` and `patches/sms-email-forward-format/`, and disabling all actions whenever the device state is `ineligible`).

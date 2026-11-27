@@ -12,33 +12,39 @@ import (
 )
 
 var sensitiveKeys = map[string]struct{}{
-	"password":       {},
-	"passphrase":     {},
-	"private_key":    {},
-	"secret":         {},
-	"token":          {},
-	"authorization":  {},
-	"cookie":         {},
-	"url":            {},
-	"webhook_url":    {},
-	"iccid":          {},
-	"imsi":           {},
-	"imei":           {},
-	"eid":            {},
-	"msisdn":         {},
-	"phone_number":   {},
-	"phone":          {},
-	"sender":         {},
-	"recipient":      {},
-	"to":             {},
-	"from":           {},
-	"body":           {},
-	"sms_body":       {},
-	"message":        {},
-	"stdout":         {},
-	"stderr":         {},
-	"sms_event_json": {},
-	"known_host_key": {},
+	"password":              {},
+	"current_password":      {},
+	"new_password":          {},
+	"passphrase":            {},
+	"private_key":           {},
+	"secret":                {},
+	"token":                 {},
+	"authorization":         {},
+	"cookie":                {},
+	"url":                   {},
+	"webhook_url":           {},
+	"webhook_body":          {},
+	"probe_body":            {},
+	"response_body":         {},
+	"iccid":                 {},
+	"imsi":                  {},
+	"imei":                  {},
+	"eid":                   {},
+	"msisdn":                {},
+	"phone_number":          {},
+	"phone":                 {},
+	"sender":                {},
+	"recipient":             {},
+	"to":                    {},
+	"from":                  {},
+	"body":                  {},
+	"sms_body":              {},
+	"message":               {},
+	"stdout":                {},
+	"stderr":                {},
+	"sms_event_json":        {},
+	"automation_event_json": {},
+	"known_host_key":        {},
 }
 
 var (
@@ -63,8 +69,9 @@ func NewRedactor(initialSecrets ...string) *Redactor {
 }
 
 // AddSecrets registers sensitive strings (passwords, keys, tokens, full URLs) for scrubbing.
+// Uses copy-on-write slice replacement so concurrent ScrubString readers never race on the backing array.
 func (r *Redactor) AddSecrets(vals ...string) {
-	if r == nil {
+	if r == nil || len(vals) == 0 {
 		return
 	}
 	r.mu.Lock()
@@ -75,6 +82,7 @@ func (r *Redactor) AddSecrets(vals ...string) {
 			seen[s] = struct{}{}
 		}
 	}
+	var added []string
 	for _, v := range vals {
 		v = strings.TrimSpace(v)
 		if len(v) < 4 {
@@ -82,12 +90,19 @@ func (r *Redactor) AddSecrets(vals ...string) {
 		}
 		if _, ok := seen[v]; !ok {
 			seen[v] = struct{}{}
-			r.secrets = append(r.secrets, v)
+			added = append(added, v)
 		}
 	}
-	sort.Slice(r.secrets, func(i, j int) bool {
-		return len(r.secrets[i]) > len(r.secrets[j])
+	if len(added) == 0 {
+		return
+	}
+	next := make([]string, 0, len(r.secrets)+len(added))
+	next = append(next, r.secrets...)
+	next = append(next, added...)
+	sort.Slice(next, func(i, j int) bool {
+		return len(next[i]) > len(next[j])
 	})
+	r.secrets = next
 }
 
 // ScrubString replaces registered secrets, PII patterns, and token-bearing URLs in arbitrary text.

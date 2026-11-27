@@ -43,6 +43,7 @@ type Collector struct {
 	mu                    sync.RWMutex
 	snapshot              *Snapshot
 	lastFastAt            time.Time
+	lastPollFailed        bool
 	invalidated           bool
 	lastSlot              int
 	lastRAT               string
@@ -52,6 +53,8 @@ type Collector struct {
 	qos                   *QoSInfo
 	qosSlot               int
 	esim                  *ESIMStatus
+	esimRefreshing        bool
+	lastESIMAttempt       time.Time
 	switchAuditHook       func(kind string, targetSlot int, targetType int, outcome SwitchOutcome)
 }
 
@@ -108,11 +111,13 @@ func (c *Collector) Invalidate() {
 	c.mu.Unlock()
 }
 
-// EnsureFresh returns an isolated snapshot copy refreshed whenever missing, invalidated, or older than maxAge.
+// EnsureFresh returns an isolated snapshot copy refreshed whenever missing, disconnected,
+// failed on the last poll, invalidated, or older than maxAge.
 func (c *Collector) EnsureFresh(ctx context.Context, maxAge time.Duration) (*Snapshot, error) {
+	disconnected := c.connector != nil && !c.connector.IsConnected()
 	c.mu.RLock()
 	snap := c.snapshot
-	stale := snap == nil || !snap.Available || c.invalidated || time.Since(c.lastFastAt) > maxAge
+	stale := disconnected || snap == nil || !snap.Available || c.invalidated || c.lastPollFailed || time.Since(c.lastFastAt) > maxAge
 	var cp Snapshot
 	if !stale {
 		cp = cloneSnapshotLocked(snap, 24)
@@ -123,6 +128,43 @@ func (c *Collector) EnsureFresh(ctx context.Context, maxAge time.Duration) (*Sna
 		return &cp, nil
 	}
 	return c.PollFast(ctx)
+}
+
+// IsSlot2ESIMMode determines Slot 2 eSIM mode using authoritative precedence:
+// 1. Failover.SlotType[2] (authoritative over stale SIM_STATUS.type)
+// 2. Failover.ESim2Enable
+// 3. Fallback to Slots[slot==2].Type == 1
+func IsSlot2ESIMMode(snap Snapshot) bool {
+	if snap.Failover != nil {
+		if t, ok := snap.Failover.SlotType[2]; ok {
+			return t == 1
+		}
+		return snap.Failover.ESim2Enable
+	}
+	for _, sl := range snap.Slots {
+		if sl.Slot == 2 {
+			return sl.Type == 1
+		}
+	}
+	return false
+}
+
+// LiveSnapshot returns a cloned snapshot only when the router is currently connected,
+// the cached snapshot is available and not invalidated, the last fast poll succeeded,
+// and (when maxAge > 0) it is within maxAge. Otherwise returns (Snapshot{}, false).
+func (c *Collector) LiveSnapshot(maxAge time.Duration) (Snapshot, bool) {
+	if c.connector != nil && !c.connector.IsConnected() {
+		return Snapshot{}, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.snapshot == nil || !c.snapshot.Available || c.invalidated || c.lastPollFailed {
+		return Snapshot{}, false
+	}
+	if maxAge > 0 && time.Since(c.lastFastAt) > maxAge {
+		return Snapshot{}, false
+	}
+	return cloneSnapshotLocked(c.snapshot, 24), true
 }
 
 // CurrentSnapshot returns a copy of the latest cached snapshot (with optional gNB bit override) without blocking on SSH.
@@ -213,11 +255,17 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 
 	out, _, err := c.connector.RunCommand(execCtx, ubusBatchCommand, nil)
 	if err != nil {
+		c.mu.Lock()
+		c.lastPollFailed = true
+		c.mu.Unlock()
 		return nil, err
 	}
 
 	snap, err := ParseFastBatch(string(out), 24, time.Now().UTC())
 	if err != nil {
+		c.mu.Lock()
+		c.lastPollFailed = true
+		c.mu.Unlock()
 		return nil, err
 	}
 
@@ -276,13 +324,18 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 		c.bearerEpoch++
 		needSlowQoS = true
 	}
-	if c.esim != nil {
+	slot2ESIM := IsSlot2ESIMMode(*snap)
+	if !slot2ESIM {
+		c.esim = nil
+	} else if c.esim != nil {
 		snap.ESIM = c.esim
 	}
 	if c.qos == nil || c.qosSlot != snap.CurrentSimSlot || c.lastSlot != snap.CurrentSimSlot || (activeRAT != "" && c.lastRAT != activeRAT) {
 		needSlowQoS = true
 	}
-	if snap.Failover != nil && snap.Failover.ESim2Enable && c.esim == nil {
+	if slot2ESIM && c.esim == nil && !c.esimRefreshing && time.Since(c.lastESIMAttempt) >= 30*time.Second {
+		c.esimRefreshing = true
+		c.lastESIMAttempt = time.Now()
 		needESIM = true
 	}
 
@@ -290,6 +343,7 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 	c.lastRAT = activeRAT
 	c.snapshot = snap
 	c.lastFastAt = time.Now()
+	c.lastPollFailed = false
 	c.invalidated = false
 	outCopy := cloneSnapshotLocked(snap, 24)
 	c.mu.Unlock()
@@ -308,6 +362,11 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 	}
 	if needESIM {
 		go func() {
+			defer func() {
+				c.mu.Lock()
+				c.esimRefreshing = false
+				c.mu.Unlock()
+			}()
 			_, _ = c.RefreshESIM(context.Background())
 		}()
 	}
