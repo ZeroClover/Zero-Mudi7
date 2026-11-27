@@ -585,7 +585,7 @@ export function RuleEditor({
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-medium text-emerald-700 dark:text-emerald-400">
-                            Valid 5-field schedule
+                            Valid Cron Expression
                           </span>
                           {cronPreview.timezone && (
                             <Badge variant="outline" className="font-mono text-[10px]">
