@@ -2,6 +2,7 @@ import { useState } from "react";
 import { AlertTriangle, CheckCircle2, Lock, Network, Shield } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -79,7 +80,7 @@ export function SettingsPage({
 
   return (
     <div className="space-y-6">
-      <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 pb-3 dark:border-slate-800">
         <div>
           <h1 className="text-xl font-semibold">Settings</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -93,9 +94,11 @@ export function SettingsPage({
           className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200/90 bg-white/90 p-1 shadow-2xs dark:border-slate-800 dark:bg-slate-900/80"
         >
           <button
+            id="settings-tab-router"
             type="button"
             role="tab"
             aria-selected={activeTab === "router"}
+            aria-controls="settings-panel-router"
             onClick={() => setActiveTab("router")}
             className={cn(
               "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
@@ -108,9 +111,11 @@ export function SettingsPage({
             Router Pool
           </button>
           <button
+            id="settings-tab-security"
             type="button"
             role="tab"
             aria-selected={activeTab === "security"}
+            aria-controls="settings-panel-security"
             onClick={() => setActiveTab("security")}
             className={cn(
               "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
@@ -126,17 +131,39 @@ export function SettingsPage({
       </div>
 
       {activeTab === "router" ? (
-        <RouterSettingsPage
-          poolStatus={poolStatus}
-          onRefreshStatus={onRefreshStatus}
-          embedded
-        />
+        <div id="settings-panel-router" role="tabpanel" aria-labelledby="settings-tab-router">
+          <RouterSettingsPage
+            poolStatus={poolStatus}
+            onRefreshStatus={onRefreshStatus}
+            embedded
+          />
+        </div>
       ) : (
-        <div className="max-w-2xl space-y-4">
+        <div
+          id="settings-panel-security"
+          role="tabpanel"
+          aria-labelledby="settings-tab-security"
+          className="space-y-6"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold">Administrator Authentication &amp; Security</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Single-administrator Argon2id password management, session revocation, and emergency recovery.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant={authDisabled ? "warning" : "success"}>
+                {authDisabled ? "Auth Disabled" : "Auth Enabled"}
+              </Badge>
+              {resetEnvActive && <Badge variant="warning">Reset Override Active</Badge>}
+            </div>
+          </div>
+
           {resetEnvActive && (
-            <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/35 dark:text-amber-200">
+            <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/35 dark:text-amber-200">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <div className="space-y-1">
+              <div className="space-y-0.5">
                 <div className="font-semibold">Password reset override is active</div>
                 <p>
                   <code className="font-mono">RESET_DASHBOARD_PASSWORD=true</code> is currently set in the server
@@ -150,43 +177,39 @@ export function SettingsPage({
 
           <Card>
             <CardHeader>
-              <div className="flex items-center gap-2">
-                <Lock className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                <CardTitle>Administrator Password</CardTitle>
-              </div>
+              <CardTitle>Administrator Password</CardTitle>
               <CardDescription>
-                Stored persistently in SQLite as an Argon2id hash. Updating your password invalidates all other browser
-                sessions and disconnects open SSE streams while keeping your current session signed in.
+                Change the persisted SQLite administrator password. Your current browser session stays signed in while
+                other sessions are signed out.
               </CardDescription>
             </CardHeader>
             <CardContent>
               {authDisabled ? (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                <div className="rounded-lg border border-slate-200/80 bg-slate-50 px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
                   Authentication is currently disabled via <code className="font-mono">AUTH_DISABLED=true</code>.
                   Disable <code className="font-mono">AUTH_DISABLED</code> and restart the dashboard to enable
                   administrator sign-in and password management.
                 </div>
               ) : (
                 <form onSubmit={handleChangePassword} className="space-y-4">
-                  <div>
-                    <label
-                      htmlFor="current-password"
-                      className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
-                    >
-                      Current Password
-                    </label>
-                    <Input
-                      id="current-password"
-                      type="password"
-                      autoComplete="current-password"
-                      value={currentPassword}
-                      onChange={(e) => setCurrentPassword(e.target.value)}
-                      required
-                      placeholder="Enter current administrator password"
-                    />
-                  </div>
-
-                  <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="grid gap-4 md:grid-cols-3">
+                    <div>
+                      <label
+                        htmlFor="current-password"
+                        className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        Current Password
+                      </label>
+                      <Input
+                        id="current-password"
+                        type="password"
+                        autoComplete="current-password"
+                        value={currentPassword}
+                        onChange={(e) => setCurrentPassword(e.target.value)}
+                        required
+                        placeholder="Enter current password"
+                      />
+                    </div>
                     <div>
                       <label
                         htmlFor="new-password"
@@ -225,32 +248,96 @@ export function SettingsPage({
                     </div>
                   </div>
 
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Must be at least 8 Unicode characters (up to 1024 bytes). If you ever lose access, restart with{" "}
-                    <code className="font-mono">RESET_DASHBOARD_PASSWORD=true</code> and{" "}
-                    <code className="font-mono">DASHBOARD_PASSWORD</code> set to recover.
-                  </p>
-
                   {passwordError && (
-                    <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/35 dark:text-red-300">
+                    <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/35 dark:text-red-300">
                       {passwordError}
                     </div>
                   )}
 
                   {passwordSuccess && (
-                    <div className="flex items-start gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/35 dark:text-emerald-300">
+                    <div className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/35 dark:text-emerald-300">
                       <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                       <span>{passwordSuccess}</span>
                     </div>
                   )}
 
-                  <div className="flex justify-end">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Must be at least 8 Unicode characters (up to 1024 bytes).
+                    </p>
                     <Button type="submit" size="sm" disabled={savingPassword}>
+                      <Lock className="h-3.5 w-3.5" />
                       {savingPassword ? "Updating Password..." : "Update Password"}
                     </Button>
                   </div>
                 </form>
               )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Authentication &amp; Recovery Policy</CardTitle>
+              <CardDescription>
+                Active authentication mode, session invalidation behavior, and environment-based recovery.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">Authentication Mode</span>
+                    <Badge variant={authDisabled ? "warning" : "success"}>
+                      {authDisabled ? "Bypassed" : "Password Protected"}
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {authDisabled ? (
+                      <>
+                        Browser login and password changes are bypassed via{" "}
+                        <code className="font-mono">AUTH_DISABLED=true</code>. Inbound webhook endpoints still require
+                        Bearer token authentication.
+                      </>
+                    ) : (
+                      <>
+                        Fail-closed single-administrator login using signed{" "}
+                        <code className="font-mono">HttpOnly</code> <code className="font-mono">SameSite=Lax</code>{" "}
+                        cookies (7-day TTL) and an Argon2id password hash persisted in SQLite.
+                      </>
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">Session &amp; Stream Revocation</span>
+                    <Badge variant="secondary">Automatic</Badge>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Updating the password rotates the session signing epoch, invalidates all other browser sessions, and
+                    disconnects open <code className="font-mono">/api/events</code> SSE streams immediately.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">Emergency Password Recovery</span>
+                    <Badge variant={resetEnvActive ? "warning" : "outline"}>
+                      {resetEnvActive ? "Override Active" : "Standby"}
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    If you lose access, restart the container with{" "}
+                    <code className="font-mono">RESET_DASHBOARD_PASSWORD=true</code> and{" "}
+                    <code className="font-mono">DASHBOARD_PASSWORD</code> set to overwrite the persisted password, then
+                    remove <code className="font-mono">RESET_DASHBOARD_PASSWORD</code>.
+                  </p>
+                </div>
+              </div>
             </CardContent>
           </Card>
         </div>
