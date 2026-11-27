@@ -24,6 +24,7 @@ func (h *Handler) Register(apiMux *http.ServeMux) {
 	apiMux.HandleFunc("GET /api/sms", h.handleList)
 	apiMux.HandleFunc("POST /api/sms/sync", h.handleSync)
 	apiMux.HandleFunc("POST /api/sms/send", h.handleSend)
+	apiMux.HandleFunc("PATCH /api/sms/read", h.handleMarkReadBatch)
 	apiMux.HandleFunc("PATCH /api/sms/{id}/read", h.handleMarkRead)
 	apiMux.HandleFunc("DELETE /api/sms/{id}", h.handleDelete)
 }
@@ -87,6 +88,27 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
+}
+
+func (h *Handler) handleMarkReadBatch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs    []string `json:"ids"`
+		IsRead bool     `json:"is_read"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	if len(req.IDs) == 0 || len(req.IDs) > 500 {
+		writeJSONError(w, http.StatusBadRequest, "ids must contain between 1 and 500 message IDs")
+		return
+	}
+	updated, err := h.store.MarkReadBatch(req.IDs, req.IsRead)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": updated})
 }
 
 func (h *Handler) handleMarkRead(w http.ResponseWriter, r *http.Request) {

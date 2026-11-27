@@ -23,6 +23,7 @@ import { apiFetch } from "@/lib/api";
 import { formatSmsStatus } from "@/lib/format";
 import {
   buildSimDisplayMap,
+  findEarliestUnreadMessage,
   formatBubbleTime,
   formatConversationTime,
   formatDateDivider,
@@ -33,6 +34,7 @@ import {
   getPeerAvatarMeta,
   groupMessagesByPeer,
   isMacPlatform,
+  isRectVisibleInContainer,
   isSendShortcut,
   normalizeSlot,
   resolveMessageSimName,
@@ -79,6 +81,7 @@ export function SmsPage({
   const [slotOverridesByPeer, setSlotOverridesByPeer] = useState<Record<string, 1 | 2>>({});
   const [sendingThread, setSendingThread] = useState(false);
   const [markingThreadRead, setMarkingThreadRead] = useState(false);
+  const [hasOffscreenUnread, setHasOffscreenUnread] = useState(false);
 
   // Sync & errors
   const [syncing, setSyncing] = useState(false);
@@ -105,12 +108,27 @@ export function SmsPage({
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const timelineContentRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const bubbleNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const activeConversationRef = useRef<SMSConversation | null>(null);
   const pinnedToBottomRef = useRef(true);
+  const scrollReadyPeerRef = useRef<string | null>(null);
+  const manuallyUnreadIdsRef = useRef<Set<string>>(new Set());
+  const markingIdsRef = useRef<Set<string>>(new Set());
+  const failedAutoMarkIdsRef = useRef<Set<string>>(new Set());
+  const scrollRafRef = useRef<number | null>(null);
   const prevScrollKeyRef = useRef<{
     peer: string | null;
     lastId: string | null;
     mobileShown: boolean;
   }>({ peer: null, lastId: null, mobileShown: false });
+
+  const setBubbleNode = useCallback((id: string, el: HTMLDivElement | null) => {
+    if (el) {
+      bubbleNodesRef.current.set(id, el);
+    } else {
+      bubbleNodesRef.current.delete(id);
+    }
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query), 150);
@@ -190,15 +208,17 @@ export function SmsPage({
     [conversations],
   );
 
-  // Keep selectedPeer aligned with loaded conversations
+  // Keep selectedPeer valid if the currently open peer disappears from loaded conversations
+  // without auto-selecting another conversation (prevents unintentional auto-read).
   useEffect(() => {
     if (conversations.length === 0) {
       setSelectedPeer(null);
       setMobileShowThread(false);
       return;
     }
-    if (!selectedPeer || !conversations.some((c) => c.peer === selectedPeer)) {
-      setSelectedPeer(conversations[0].peer);
+    if (selectedPeer && !conversations.some((c) => c.peer === selectedPeer)) {
+      setSelectedPeer(null);
+      setMobileShowThread(false);
     }
   }, [conversations, selectedPeer]);
 
@@ -206,11 +226,142 @@ export function SmsPage({
     if (!selectedPeer) return null;
     return conversations.find((c) => c.peer === selectedPeer) || null;
   }, [conversations, selectedPeer]);
+  activeConversationRef.current = activeConversation;
 
   const activeDraft = activeConversation ? draftsByPeer[activeConversation.peer] || "" : "";
   const activeSendSlot: 1 | 2 = activeConversation
     ? slotOverridesByPeer[activeConversation.peer] ?? activeConversation.latestSlot
     : 1;
+
+  const markMessagesRead = useCallback(
+    async (ids: string[], options?: { isManualAction?: boolean }) => {
+      const uniqueIds = Array.from(new Set(ids)).filter(
+        (id) => id && !markingIdsRef.current.has(id),
+      );
+      if (uniqueIds.length === 0) return;
+
+      for (const id of uniqueIds) {
+        markingIdsRef.current.add(id);
+      }
+      if (options?.isManualAction) {
+        setMarkingThreadRead(true);
+        setError("");
+      }
+
+      try {
+        const updatedAll: SMSMessage[] = [];
+        for (let i = 0; i < uniqueIds.length; i += PAGE_SIZE) {
+          const chunk = uniqueIds.slice(i, i + PAGE_SIZE);
+          const res = await apiFetch<{ messages: SMSMessage[] }>("/api/sms/read", {
+            method: "PATCH",
+            body: JSON.stringify({ ids: chunk, is_read: true }),
+          });
+          if (res.messages?.length) {
+            updatedAll.push(...res.messages);
+          }
+        }
+        const byId = new Map(updatedAll.map((u) => [u.id, u]));
+        for (const id of uniqueIds) {
+          manuallyUnreadIdsRef.current.delete(id);
+          failedAutoMarkIdsRef.current.delete(id);
+        }
+        setMessages((prev) => prev.map((item) => byId.get(item.id) || item));
+      } catch (e) {
+        if (!options?.isManualAction) {
+          for (const id of uniqueIds) {
+            failedAutoMarkIdsRef.current.add(id);
+          }
+        }
+        setError(e instanceof Error ? e.message : "Failed to mark messages as read");
+      } finally {
+        for (const id of uniqueIds) {
+          markingIdsRef.current.delete(id);
+        }
+        if (options?.isManualAction) {
+          setMarkingThreadRead(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const scrollTimelineToEntryTarget = useCallback((el: HTMLDivElement, conv: SMSConversation) => {
+    const earliestUnread = findEarliestUnreadMessage(conv.messages);
+    const targetEl = earliestUnread ? bubbleNodesRef.current.get(earliestUnread.id) : null;
+    if (targetEl) {
+      const containerRect = el.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const desiredScrollTop = el.scrollTop + (targetRect.top - containerRect.top) - 16;
+      const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = Math.max(0, Math.min(desiredScrollTop, maxScrollTop));
+      pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+    } else {
+      pinnedToBottomRef.current = true;
+      el.scrollTop = el.scrollHeight;
+    }
+    scrollReadyPeerRef.current = conv.peer;
+  }, []);
+
+  const evaluateUnreadVisibility = useCallback(() => {
+    const conv = activeConversationRef.current;
+    const container = timelineRef.current;
+
+    if (!conv || !container) {
+      setHasOffscreenUnread(false);
+      return;
+    }
+
+    const unreadMsgs = conv.messages.filter((m) => !m.is_read);
+    if (unreadMsgs.length === 0) {
+      setHasOffscreenUnread(false);
+      return;
+    }
+
+    if (scrollReadyPeerRef.current !== conv.peer) {
+      return;
+    }
+
+    const containerRect = container.getBoundingClientRect();
+    if (containerRect.height <= 0 || containerRect.width <= 0) {
+      setHasOffscreenUnread(false);
+      return;
+    }
+
+    const pageVisible =
+      typeof document === "undefined" || document.visibilityState === "visible";
+
+    const visibleAutoMarkIds: string[] = [];
+    let offscreenCount = 0;
+
+    for (const m of unreadMsgs) {
+      if (markingIdsRef.current.has(m.id)) {
+        continue;
+      }
+      const node = bubbleNodesRef.current.get(m.id);
+      if (!node) {
+        offscreenCount++;
+        continue;
+      }
+      const rect = node.getBoundingClientRect();
+      if (isRectVisibleInContainer(rect, containerRect)) {
+        if (
+          pageVisible &&
+          !manuallyUnreadIdsRef.current.has(m.id) &&
+          !failedAutoMarkIdsRef.current.has(m.id)
+        ) {
+          visibleAutoMarkIds.push(m.id);
+        }
+      } else {
+        offscreenCount++;
+      }
+    }
+
+    setHasOffscreenUnread(offscreenCount > 0);
+
+    if (visibleAutoMarkIds.length > 0) {
+      void markMessagesRead(visibleAutoMarkIds);
+    }
+  }, [markMessagesRead]);
 
   // Auto-resize composer textarea before paint so timeline clientHeight settles first
   useLayoutEffect(() => {
@@ -220,48 +371,112 @@ export function SmsPage({
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [activeDraft, selectedPeer]);
 
-  // Keep timeline scrolled to the true bottom (including bottom padding) on thread switch,
-  // mobile drill-in, or new bottom message arrival without scrolling outer ancestors.
+  // On entering a conversation, jump to the earliest unread message (or full bottom if all read)
+  // without scrolling outer ancestors; preserve reading position when scrolled up on new arrivals.
   useLayoutEffect(() => {
     const peer = activeConversation?.peer ?? null;
-    const lastId = activeConversation?.latestMessage.id ?? null;
+    const lastMsg = activeConversation?.latestMessage ?? null;
+    const lastId = lastMsg?.id ?? null;
     const prev = prevScrollKeyRef.current;
     const el = timelineRef.current;
 
-    if (peer && el) {
-      const switchedThread = prev.peer !== peer;
-      const enteredMobileThread = mobileShowThread && !prev.mobileShown;
-      const newBottomMessage = prev.peer === peer && lastId !== null && lastId !== prev.lastId;
-
-      if (switchedThread || enteredMobileThread) {
-        pinnedToBottomRef.current = true;
-        el.scrollTop = el.scrollHeight;
-      } else if (newBottomMessage) {
-        pinnedToBottomRef.current = true;
-        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-      }
+    if (!peer || !activeConversation) {
+      scrollReadyPeerRef.current = null;
+      manuallyUnreadIdsRef.current.clear();
+      failedAutoMarkIdsRef.current.clear();
+      setHasOffscreenUnread(false);
+      prevScrollKeyRef.current = { peer: null, lastId: null, mobileShown: mobileShowThread };
+      return;
     }
-    prevScrollKeyRef.current = { peer, lastId, mobileShown: mobileShowThread };
-  }, [activeConversation?.peer, activeConversation?.latestMessage.id, mobileShowThread]);
 
-  // Keep bottom pinned (with full bottom padding) if composer height or message layout changes
-  // while the user is already at the bottom of the timeline.
+    const switchedThread = prev.peer !== peer;
+    const enteredMobileThread = mobileShowThread && !prev.mobileShown;
+    const newBottomMessage = prev.peer === peer && lastId !== null && lastId !== prev.lastId;
+
+    if (switchedThread || enteredMobileThread) {
+      manuallyUnreadIdsRef.current.clear();
+      failedAutoMarkIdsRef.current.clear();
+      setHasOffscreenUnread(false);
+    }
+
+    if (el && el.clientHeight > 0) {
+      if (switchedThread || enteredMobileThread || scrollReadyPeerRef.current !== peer) {
+        scrollTimelineToEntryTarget(el, activeConversation);
+      } else if (newBottomMessage && lastMsg) {
+        const pageVisible =
+          typeof document === "undefined" || document.visibilityState === "visible";
+        if (lastMsg.direction === "outbound") {
+          pinnedToBottomRef.current = true;
+          el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+        } else if (pinnedToBottomRef.current && pageVisible) {
+          const targetEl = bubbleNodesRef.current.get(lastMsg.id);
+          if (targetEl && targetEl.getBoundingClientRect().height > el.clientHeight) {
+            const containerRect = el.getBoundingClientRect();
+            const targetRect = targetEl.getBoundingClientRect();
+            const desiredScrollTop = el.scrollTop + (targetRect.top - containerRect.top) - 16;
+            const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+            el.scrollTop = Math.max(0, Math.min(desiredScrollTop, maxScrollTop));
+            pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+          } else {
+            pinnedToBottomRef.current = true;
+            el.scrollTop = el.scrollHeight;
+          }
+        }
+      }
+    } else {
+      scrollReadyPeerRef.current = null;
+    }
+
+    prevScrollKeyRef.current = { peer, lastId, mobileShown: mobileShowThread };
+  }, [activeConversation, mobileShowThread, scrollTimelineToEntryTarget]);
+
+  // Evaluate visible unread messages after timeline layout settles or messages update.
+  useEffect(() => {
+    evaluateUnreadVisibility();
+  }, [activeConversation, mobileShowThread, evaluateUnreadVisibility]);
+
+  // Re-evaluate unread visibility when returning to a hidden browser tab.
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        evaluateUnreadVisibility();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [evaluateUnreadVisibility]);
+
+  // Cancel any queued scroll evaluation rAF on unmount.
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Keep bottom pinned when already at the bottom and re-check unread visibility on layout resize.
   useEffect(() => {
     const container = timelineRef.current;
     const content = timelineContentRef.current;
     if (!container || !content || typeof ResizeObserver === "undefined") return;
 
-    const syncIfPinned = () => {
-      if (pinnedToBottomRef.current) {
+    const syncLayout = () => {
+      const conv = activeConversationRef.current;
+      if (conv && container.clientHeight > 0 && scrollReadyPeerRef.current !== conv.peer) {
+        scrollTimelineToEntryTarget(container, conv);
+      } else if (pinnedToBottomRef.current) {
         container.scrollTop = container.scrollHeight;
       }
+      evaluateUnreadVisibility();
     };
 
-    const observer = new ResizeObserver(syncIfPinned);
+    const observer = new ResizeObserver(syncLayout);
     observer.observe(container);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [activeConversation?.peer]);
+  }, [activeConversation?.peer, evaluateUnreadVisibility, scrollTimelineToEntryTarget]);
 
   const hasActiveFilters =
     slotFilter !== "all" || dirFilter !== "all" || unreadOnly || query.trim() !== "";
@@ -276,6 +491,7 @@ export function SmsPage({
 
   const handleSync = async () => {
     setSyncing(true);
+    failedAutoMarkIdsRef.current.clear();
     try {
       await apiFetch("/api/sms/sync", { method: "POST" });
       await load();
@@ -306,45 +522,29 @@ export function SmsPage({
   };
 
   const toggleRead = async (m: SMSMessage) => {
+    const nextIsRead = !m.is_read;
     try {
       const updated = await apiFetch<SMSMessage>(`/api/sms/${m.id}/read`, {
         method: "PATCH",
-        body: JSON.stringify({ is_read: !m.is_read }),
+        body: JSON.stringify({ is_read: nextIsRead }),
       });
+      if (!nextIsRead) {
+        manuallyUnreadIdsRef.current.add(updated.id);
+      } else {
+        manuallyUnreadIdsRef.current.delete(updated.id);
+        failedAutoMarkIdsRef.current.delete(updated.id);
+      }
       setMessages((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       setError("");
-      if (unreadOnly) {
-        await load();
-      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to update read status");
     }
   };
 
   const markConversationRead = async (conv: SMSConversation) => {
-    const unreadMsgs = conv.messages.filter((m) => !m.is_read);
-    if (unreadMsgs.length === 0 || markingThreadRead) return;
-    setMarkingThreadRead(true);
-    setError("");
-    try {
-      const updatedList = await Promise.all(
-        unreadMsgs.map((m) =>
-          apiFetch<SMSMessage>(`/api/sms/${m.id}/read`, {
-            method: "PATCH",
-            body: JSON.stringify({ is_read: true }),
-          }),
-        ),
-      );
-      const byId = new Map(updatedList.map((u) => [u.id, u]));
-      setMessages((prev) => prev.map((item) => byId.get(item.id) || item));
-      if (unreadOnly) {
-        await load();
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to mark conversation as read");
-    } finally {
-      setMarkingThreadRead(false);
-    }
+    const unreadIds = conv.messages.filter((m) => !m.is_read).map((m) => m.id);
+    if (unreadIds.length === 0 || markingThreadRead) return;
+    await markMessagesRead(unreadIds, { isManualAction: true });
   };
 
   const handleSendInThread = async () => {
@@ -750,7 +950,10 @@ export function SmsPage({
                     variant="ghost"
                     size="icon"
                     className="-ml-1.5 shrink-0 md:hidden"
-                    onClick={() => setMobileShowThread(false)}
+                    onClick={() => {
+                      setMobileShowThread(false);
+                      setSelectedPeer(null);
+                    }}
                     aria-label="Back to conversations"
                   >
                     <ArrowLeft className="h-4 w-4" />
@@ -808,17 +1011,23 @@ export function SmsPage({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2">
-                  {activeConversation.unreadCount > 0 && (
+                  {activeConversation.unreadCount > 0 && hasOffscreenUnread && (
                     <Button
                       variant="secondary"
                       size="sm"
                       disabled={markingThreadRead}
                       onClick={() => markConversationRead(activeConversation)}
-                      title={`Mark ${activeConversation.unreadCount} unread message(s) as read`}
-                      aria-label={`Mark ${activeConversation.unreadCount} unread messages as read`}
+                      title={`Mark conversation as read (${activeConversation.unreadCount} unread)`}
+                      aria-label={`Mark conversation as read (${activeConversation.unreadCount} unread)`}
+                      data-testid="mark-conversation-read-btn"
                     >
                       <CheckCheck className="h-3.5 w-3.5" />
                       <span className="hidden sm:inline">
+                        {markingThreadRead
+                          ? "Marking..."
+                          : `Mark Conversation as Read (${activeConversation.unreadCount})`}
+                      </span>
+                      <span className="sm:hidden">
                         {markingThreadRead
                           ? "Marking..."
                           : `Mark Read (${activeConversation.unreadCount})`}
@@ -835,6 +1044,13 @@ export function SmsPage({
                   const el = e.currentTarget;
                   pinnedToBottomRef.current =
                     el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+                  failedAutoMarkIdsRef.current.clear();
+                  if (scrollRafRef.current === null) {
+                    scrollRafRef.current = window.requestAnimationFrame(() => {
+                      scrollRafRef.current = null;
+                      evaluateUnreadVisibility();
+                    });
+                  }
                 }}
                 className="flex-1 overflow-y-auto bg-slate-50/50 px-4 dark:bg-slate-950/25 sm:px-6"
                 data-testid="message-timeline"
@@ -860,6 +1076,7 @@ export function SmsPage({
                           </div>
                         )}
                         <MessageBubble
+                          bubbleRef={(node) => setBubbleNode(m.id, node)}
                           message={m}
                           simName={resolveMessageSimName(m, simMap)}
                           compactTop={!showDateDivider && sameSideAsPrev}
@@ -1265,6 +1482,7 @@ function ConversationListItem({
 }
 
 function MessageBubble({
+  bubbleRef,
   message,
   simName,
   compactTop,
@@ -1274,6 +1492,7 @@ function MessageBubble({
   onRetry,
   onDelete,
 }: {
+  bubbleRef?: (el: HTMLDivElement | null) => void;
   message: SMSMessage;
   simName: string;
   compactTop: boolean;
@@ -1289,6 +1508,9 @@ function MessageBubble({
 
   return (
     <div
+      ref={bubbleRef}
+      data-sms-id={message.id}
+      data-sms-unread={isUnread ? "true" : "false"}
       className={cn(
         "group flex flex-col",
         isOutbound ? "items-end" : "items-start",

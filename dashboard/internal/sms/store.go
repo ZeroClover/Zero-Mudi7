@@ -157,6 +157,78 @@ func (s *Store) MarkRead(id string, isRead bool) (*Message, error) {
 	return s.Get(id)
 }
 
+// MarkReadBatch updates read/unread status for multiple non-deleted messages in a single query
+// and returns the updated records. Missing or soft-deleted IDs are ignored idempotently.
+func (s *Store) MarkReadBatch(ids []string, isRead bool) ([]Message, error) {
+	seen := make(map[string]struct{}, len(ids))
+	clean := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 {
+		return []Message{}, nil
+	}
+
+	val := 0
+	if isRead {
+		val = 1
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	placeholders := make([]string, len(clean))
+	updateArgs := make([]any, 0, len(clean)+2)
+	updateArgs = append(updateArgs, val, now)
+	selectArgs := make([]any, 0, len(clean))
+	for i, id := range clean {
+		placeholders[i] = "?"
+		updateArgs = append(updateArgs, id)
+		selectArgs = append(selectArgs, id)
+	}
+	inClause := strings.Join(placeholders, ",")
+
+	if _, err := s.db.Exec(
+		fmt.Sprintf(`UPDATE sms_messages SET is_read = ?, updated_at = ? WHERE deleted_at IS NULL AND id IN (%s)`, inClause),
+		updateArgs...,
+	); err != nil {
+		return nil, err
+	}
+
+	rows, err := s.db.Query(
+		fmt.Sprintf(`
+			SELECT id, direction, slot, sim_name, sender, sender_toa, recipient, recipient_toa,
+			       body, spool_dir, spool_basename, content_hash, status, is_read,
+			       router_timestamp, received_at, COALESCE(deleted_at, ''),
+			       automation_evaluated, automation_skip_reason, created_at, updated_at
+			FROM sms_messages
+			WHERE deleted_at IS NULL AND id IN (%s)
+			ORDER BY received_at DESC, created_at DESC, id DESC
+		`, inClause),
+		selectArgs...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]Message, 0, len(clean))
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // SoftDelete sets deleted_at tombstone (preserving automation_evaluated) and returns spool metadata.
 func (s *Store) SoftDelete(id string) (*Message, error) {
 	m, err := s.Get(id)

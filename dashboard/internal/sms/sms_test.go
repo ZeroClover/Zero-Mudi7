@@ -659,3 +659,79 @@ func TestBackfillCorruptFileSweepRetryOutboundDeleteAndPagination(t *testing.T) 
 		t.Fatalf("expected page 2 len=5 has_more=false, got len=%d has_more=%v", len(p2.Messages), p2.HasMore)
 	}
 }
+
+func TestMarkReadBatchHandler(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.InitVault(dir, "sms-batch-read-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.Open(dir, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
+	store := NewStore(sqlDB)
+	for i, id := range []string{"m-1", "m-2", "m-del"} {
+		if _, _, err := store.UpsertInbound(Message{
+			ID:            id,
+			Direction:     "inbound",
+			Slot:          1,
+			Sender:        "+15550101234",
+			Body:          "Body " + strconv.Itoa(i),
+			SpoolDir:      "incoming",
+			SpoolBasename: "GSM1.batch." + strconv.Itoa(i),
+			ContentHash:   "hb-" + strconv.Itoa(i),
+			Status:        "received",
+			IsRead:        false,
+			ReceivedAt:    "2026-11-27T10:0" + strconv.Itoa(i) + ":00Z",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.SoftDelete("m-del"); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(store, nil, nil)
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	// Empty ids rejected
+	emptyReq := httptest.NewRequest(http.MethodPatch, "/api/sms/read", strings.NewReader(`{"ids":[],"is_read":true}`))
+	emptyRec := httptest.NewRecorder()
+	mux.ServeHTTP(emptyRec, emptyReq)
+	if emptyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty ids, got %d", emptyRec.Code)
+	}
+
+	// Batch mark read ignores soft-deleted and missing IDs and deduplicates valid IDs
+	batchReq := httptest.NewRequest(
+		http.MethodPatch,
+		"/api/sms/read",
+		strings.NewReader(`{"ids":["m-1","m-2","m-1","m-del","missing-id"],"is_read":true}`),
+	)
+	batchRec := httptest.NewRecorder()
+	mux.ServeHTTP(batchRec, batchReq)
+	if batchRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for batch read, got %d: %s", batchRec.Code, batchRec.Body.String())
+	}
+	var resp struct {
+		Messages []Message `json:"messages"`
+	}
+	if err := json.Unmarshal(batchRec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Messages) != 2 {
+		t.Fatalf("expected 2 updated messages, got %d (%+v)", len(resp.Messages), resp.Messages)
+	}
+	for _, m := range resp.Messages {
+		if !m.IsRead {
+			t.Fatalf("expected message %s to be marked read", m.ID)
+		}
+	}
+	if deleted, err := store.Get("m-del"); err != nil || deleted.IsRead {
+		t.Fatalf("expected soft-deleted message to remain unchanged, got err=%v is_read=%v", err, deleted.IsRead)
+	}
+}

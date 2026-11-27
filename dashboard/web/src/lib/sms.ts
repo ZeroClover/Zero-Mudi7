@@ -58,6 +58,40 @@ export function normalizeSlot(slot: number): 1 | 2 {
   return slot === 2 ? 2 : 1;
 }
 
+export function findEarliestUnreadMessage(messages: SMSMessage[]): SMSMessage | null {
+  for (const m of messages) {
+    if (!m.is_read) {
+      return m;
+    }
+  }
+  return null;
+}
+
+export interface VerticalRect {
+  top: number;
+  bottom: number;
+  height: number;
+}
+
+/**
+ * Returns true when an item has fully appeared in the scroll container's visible viewport.
+ * For tall items that exceed the viewport height, returns true once the item's bottom edge
+ * has entered the viewport so the user can read through to the end before it marks read.
+ */
+export function isRectVisibleInContainer(
+  item: VerticalRect,
+  container: VerticalRect,
+  tolerance = 4,
+): boolean {
+  if (container.height <= 0 || item.height <= 0) {
+    return false;
+  }
+  if (item.height <= container.height) {
+    return item.top >= container.top - tolerance && item.bottom <= container.bottom + tolerance;
+  }
+  return item.bottom <= container.bottom + tolerance && item.bottom > container.top;
+}
+
 /**
  * Groups messages (expected newest-first from /api/sms) strictly by peer
  * (contact / sender / recipient) while preserving per-message SIM metadata.
