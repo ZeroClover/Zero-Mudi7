@@ -1,4 +1,4 @@
-import type { OutboundWebhookView } from "@/lib/webhooks";
+import type { InboundWebhookView, OutboundWebhookView } from "@/lib/webhooks";
 
 export type FieldValueType = "String" | "Int" | "Bool";
 
@@ -134,6 +134,7 @@ export interface DryRunResult {
 export interface FieldPreset {
   label: string;
   value: string | number;
+  title?: string;
 }
 
 export type FieldCategory =
@@ -149,12 +150,22 @@ export interface RuleFieldDef {
   category: FieldCategory;
   type: FieldValueType;
   placeholder: string;
-  example: string;
-  setExample: string;
   presets?: FieldPreset[];
+  /** When true, value is selected solely via Quick Pick buttons (no text/number input). */
+  pickOnly?: boolean;
+  /** Restrict visual-builder operator choices to these operator keys. */
+  allowedOperators?: string[];
+  /** Default operator key when switching to this field. */
+  defaultOperator?: string;
   tooltip?: string;
   noTransform?: boolean;
   probeBodyOnly?: boolean;
+}
+
+export interface FieldDynamicSources {
+  outboundWebhooks?: OutboundWebhookView[];
+  inboundWebhooks?: InboundWebhookView[];
+  simNames?: string[];
 }
 
 export const SCHEDULE_PRESET_CRON: Record<Exclude<SchedulePreset, "custom">, string> = {
@@ -167,6 +178,53 @@ export const SCHEDULE_PRESET_CRON: Record<Exclude<SchedulePreset, "custom">, str
 export const WEBHOOK_HEADER_CUSTOM_SENTINEL = "webhook.header.__custom__";
 export const WEBHOOK_QUERY_CUSTOM_SENTINEL = "webhook.query.__custom__";
 
+/**
+ * Complete sender TOA values emitted by Mudi 7's smstools3 (3.1.21) explain_toa() in From_TOA headers.
+ * Format: "<HEX> <TON>, <NPI>". Note upstream smstools3 spells subscriber as "subsciber".
+ */
+export const MUDI7_TOA_PRESETS: FieldPreset[] = [
+  {
+    label: "International (91)",
+    value: "91 international, ISDN/telephone",
+    title: "91 international, ISDN/telephone",
+  },
+  {
+    label: "Alphanumeric (D0)",
+    value: "D0 alphanumeric, unknown",
+    title: "D0 alphanumeric, unknown",
+  },
+  {
+    label: "National (A1)",
+    value: "A1 national, ISDN/telephone",
+    title: "A1 national, ISDN/telephone",
+  },
+  {
+    label: "Unknown / Short Code (81)",
+    value: "81 unknown, ISDN/telephone",
+    title: "81 unknown, ISDN/telephone",
+  },
+  {
+    label: "Unknown (80)",
+    value: "80 unknown, unknown",
+    title: "80 unknown, unknown",
+  },
+  {
+    label: "Network Specific (B1)",
+    value: "B1 network specific, ISDN/telephone",
+    title: "B1 network specific, ISDN/telephone",
+  },
+  {
+    label: "Subscriber (C1)",
+    value: "C1 subsciber, ISDN/telephone",
+    title: "C1 subsciber, ISDN/telephone",
+  },
+  {
+    label: "Abbreviated (E1)",
+    value: "E1 abbreviated, ISDN/telephone",
+    title: "E1 abbreviated, ISDN/telephone",
+  },
+];
+
 export const RULE_FIELDS: RuleFieldDef[] = [
   // SMS fields (inbound_sms only)
   {
@@ -175,8 +233,7 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "SMS",
     type: "String",
     placeholder: "Enter message text",
-    example: "Your data allowance is 90% used",
-    setExample: "OTP, verification code",
+    defaultOperator: "contains",
   },
   {
     name: "sms.sender",
@@ -184,35 +241,33 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "SMS",
     type: "String",
     placeholder: "Enter sender number or ID",
-    example: "10086",
-    setExample: "10086, CMHK",
+    defaultOperator: "eq",
   },
   {
     name: "sms.sender.toa",
     label: "Sender Type (TOA)",
     category: "SMS",
     type: "String",
-    placeholder: "e.g. international",
-    example: "international",
-    setExample: "international, alphanumeric",
-    presets: [
-      { label: "international", value: "international" },
-      { label: "national", value: "national" },
-      { label: "alphanumeric", value: "alphanumeric" },
-    ],
+    placeholder: "Select or enter TOA value",
+    presets: MUDI7_TOA_PRESETS,
+    allowedOperators: ["eq", "ne", "in", "!in"],
+    defaultOperator: "eq",
+    noTransform: true,
+    tooltip: "Sender Type of Address from Mudi 7 smstools3 (From_TOA header).",
   },
   {
     name: "sms.slot",
     label: "Incoming SIM Slot",
     category: "SMS",
     type: "Int",
-    placeholder: "1 or 2",
-    example: "1",
-    setExample: "1, 2",
+    placeholder: "",
     presets: [
       { label: "SIM 1", value: 1 },
       { label: "SIM 2", value: 2 },
     ],
+    pickOnly: true,
+    allowedOperators: ["eq"],
+    defaultOperator: "eq",
   },
   {
     name: "sms.sim_name",
@@ -220,8 +275,9 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "SMS",
     type: "String",
     placeholder: "Enter SIM label",
-    example: "CMHK",
-    setExample: "CMHK, Primary",
+    allowedOperators: ["eq", "ne", "contains", "!contains", "in", "!in"],
+    defaultOperator: "eq",
+    noTransform: true,
   },
   {
     name: "sms.length",
@@ -229,8 +285,8 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "SMS",
     type: "Int",
     placeholder: "Character count",
-    example: "160",
-    setExample: "70, 160",
+    allowedOperators: ["gt", "ge", "lt", "le", "eq", "ne"],
+    defaultOperator: "gt",
   },
 
   // Inbound Webhook fields (inbound_webhook only)
@@ -239,27 +295,27 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     label: "Webhook Rule ID",
     category: "Inbound Webhook",
     type: "String",
-    placeholder: "e.g. home_assistant",
-    example: "home_assistant",
-    setExample: "home_assistant, uptime_kuma",
+    placeholder: "Enter webhook rule ID",
+    allowedOperators: ["eq", "ne", "in", "!in"],
+    defaultOperator: "eq",
+    noTransform: true,
   },
   {
     name: "webhook.name",
     label: "Webhook Name",
     category: "Inbound Webhook",
     type: "String",
-    placeholder: "e.g. Home Assistant",
-    example: "Home Assistant",
-    setExample: "Home Assistant, Monitor",
+    placeholder: "Enter webhook name",
+    allowedOperators: ["eq", "ne", "contains", "!contains", "in", "!in"],
+    defaultOperator: "eq",
+    noTransform: true,
   },
   {
     name: "webhook.method",
     label: "HTTP Method",
     category: "Inbound Webhook",
     type: "String",
-    placeholder: "POST",
-    example: "POST",
-    setExample: "POST, PUT",
+    placeholder: "",
     presets: [
       { label: "POST", value: "POST" },
       { label: "GET", value: "GET" },
@@ -267,6 +323,10 @@ export const RULE_FIELDS: RuleFieldDef[] = [
       { label: "PATCH", value: "PATCH" },
       { label: "DELETE", value: "DELETE" },
     ],
+    pickOnly: true,
+    allowedOperators: ["eq", "ne", "in", "!in"],
+    defaultOperator: "eq",
+    noTransform: true,
   },
   {
     name: "webhook.body",
@@ -274,31 +334,44 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "Inbound Webhook",
     type: "String",
     placeholder: "Enter payload text",
-    example: '{"event":"wan_down"}',
-    setExample: "wan_down, failover",
+    defaultOperator: "contains",
   },
   {
     name: "webhook.query",
     label: "Raw Query String",
     category: "Inbound Webhook",
     type: "String",
-    placeholder: "e.g. action=switch&slot=2",
-    example: "action=switch",
-    setExample: "action=switch, mode=test",
+    placeholder: "Enter raw query string",
+    allowedOperators: [
+      "contains",
+      "!contains",
+      "eq",
+      "ne",
+      "starts_with",
+      "!starts_with",
+      "ends_with",
+      "!ends_with",
+      "matches",
+      "!matches",
+    ],
+    defaultOperator: "contains",
   },
   {
     name: "webhook.content_type",
     label: "Content-Type",
     category: "Inbound Webhook",
     type: "String",
-    placeholder: "application/json",
-    example: "application/json",
-    setExample: "application/json, text/plain",
+    placeholder: "Enter MIME media type",
     presets: [
       { label: "application/json", value: "application/json" },
       { label: "text/plain", value: "text/plain" },
       { label: "application/x-www-form-urlencoded", value: "application/x-www-form-urlencoded" },
+      { label: "multipart/form-data", value: "multipart/form-data" },
     ],
+    allowedOperators: ["eq", "ne", "starts_with", "!starts_with", "in", "!in"],
+    defaultOperator: "eq",
+    noTransform: true,
+    tooltip: "Lowercased MIME type with charset parameters stripped.",
   },
 
   // Cellular fields (available in ALL modes)
@@ -307,13 +380,14 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     label: "Active Data SIM Slot",
     category: "Cellular",
     type: "Int",
-    placeholder: "1 or 2",
-    example: "1",
-    setExample: "1, 2",
+    placeholder: "",
     presets: [
       { label: "SIM 1", value: 1 },
       { label: "SIM 2", value: 2 },
     ],
+    pickOnly: true,
+    allowedOperators: ["eq"],
+    defaultOperator: "eq",
   },
   {
     name: "cellular.failover_enabled",
@@ -321,22 +395,25 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "Cellular",
     type: "Bool",
     placeholder: "",
-    example: "true",
-    setExample: "",
   },
   {
     name: "cellular.rat",
     label: "Cellular Network (RAT)",
     category: "Cellular",
     type: "String",
-    placeholder: "e.g. NR5G-SA, LTE",
-    example: "NR5G-SA",
-    setExample: "NR5G-SA, NR5G-NSA, LTE",
+    placeholder: "",
     presets: [
       { label: "NR5G-SA", value: "NR5G-SA" },
       { label: "NR5G-NSA", value: "NR5G-NSA" },
+      { label: "NR5G", value: "NR5G" },
       { label: "LTE", value: "LTE" },
+      { label: "WCDMA", value: "WCDMA" },
     ],
+    pickOnly: true,
+    allowedOperators: ["eq", "ne", "in", "!in"],
+    defaultOperator: "eq",
+    noTransform: true,
+    tooltip: "Active radio technology reported by the Mudi 7 modem.",
   },
   {
     name: "cellular.slot1.sim_available",
@@ -344,9 +421,7 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "Cellular",
     type: "Bool",
     placeholder: "",
-    example: "true",
-    setExample: "",
-    tooltip: "True when a SIM card is inserted and detected in Slot 1.",
+    tooltip: "True when a SIM card is inserted in Slot 1.",
   },
   {
     name: "cellular.slot2.sim_available",
@@ -354,10 +429,7 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "Cellular",
     type: "Bool",
     placeholder: "",
-    example: "true",
-    setExample: "",
-    tooltip:
-      "True when Slot 2 has a detected physical SIM (Physical mode) or at least one installed eSIM profile (Built-In eSIM mode; fails closed if eSIM inventory cannot be read).",
+    tooltip: "True when Slot 2 has a physical SIM or an installed eSIM profile.",
   },
   {
     name: "cellular.esim.available",
@@ -365,10 +437,7 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "Cellular",
     type: "Bool",
     placeholder: "",
-    example: "true",
-    setExample: "",
-    tooltip:
-      "Requires Built-In eSIM mode enabled on Slot 2 (confirmed on GL-E5800 4.10.4). Fails closed with esim_status_unavailable in Physical SIM mode or whenever eSIM profile status cannot be read.",
+    tooltip: "True when Slot 2 is in eSIM mode with at least one installed profile.",
   },
   {
     name: "cellular.slot1.registered",
@@ -376,10 +445,7 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "Cellular",
     type: "Bool",
     placeholder: "",
-    example: "true",
-    setExample: "",
-    tooltip:
-      "Carrier network registration (bearer readiness) for Slot 1 — does not probe end-to-end internet connectivity.",
+    tooltip: "Slot 1 is registered on a cellular network (does not test internet access).",
   },
   {
     name: "cellular.slot2.registered",
@@ -387,10 +453,7 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "Cellular",
     type: "Bool",
     placeholder: "",
-    example: "true",
-    setExample: "",
-    tooltip:
-      "Carrier network registration (bearer readiness) for Slot 2 — does not probe end-to-end internet connectivity.",
+    tooltip: "Slot 2 is registered on a cellular network (does not test internet access).",
   },
   {
     name: "cellular.slot1.data_available",
@@ -398,10 +461,7 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "Cellular",
     type: "Bool",
     placeholder: "",
-    example: "true",
-    setExample: "",
-    tooltip:
-      "Bearer readiness check: Slot 1 is the active data slot, registered, and holds an IPv4/IPv6 address. Combine with an Active HTTP Probe to verify live internet reachability.",
+    tooltip: "Slot 1 is the active data slot with an IP address. Pair with an HTTP probe to test internet access.",
   },
   {
     name: "cellular.slot2.data_available",
@@ -409,10 +469,7 @@ export const RULE_FIELDS: RuleFieldDef[] = [
     category: "Cellular",
     type: "Bool",
     placeholder: "",
-    example: "true",
-    setExample: "",
-    tooltip:
-      "Bearer readiness check: Slot 2 is the active data slot, registered, and holds an IPv4/IPv6 address. Combine with an Active HTTP Probe to verify live internet reachability.",
+    tooltip: "Slot 2 is the active data slot with an IP address. Pair with an HTTP probe to test internet access.",
   },
 ];
 
@@ -483,6 +540,8 @@ const INT_OPERATORS: OperatorChoice[] = [
   { key: "!in", operator: "in", negated: true, label: "is not in", symbol: "not in {…}" },
 ];
 
+const LEN_INT_OPERATORS: OperatorChoice[] = INT_OPERATORS.filter((o) => o.key !== "in" && o.key !== "!in");
+
 const BOOL_OPERATORS: OperatorChoice[] = [
   { key: "bool", operator: "bool", negated: false, label: "equals", symbol: "bool" },
 ];
@@ -505,8 +564,116 @@ export const TRANSFORM_OPTIONS: { value: TransformName; label: string; shortLabe
   { value: "", label: "Original value", shortLabel: "Raw", description: "No transform" },
   { value: "lower", label: "lower()", shortLabel: "lower()", description: "Convert text to lowercase" },
   { value: "upper", label: "upper()", shortLabel: "upper()", description: "Convert text to uppercase" },
-  { value: "len", label: "len()", shortLabel: "len()", description: "Byte/character length (Int)" },
+  { value: "len", label: "len()", shortLabel: "len()", description: "Character length (Int)" },
 ];
+
+export interface ActionVariableGroup {
+  group: string;
+  items: { token: string; description: string }[];
+}
+
+export function getShellVariableGroups(ctx: RuleContext): ActionVariableGroup[] {
+  const isInboundSMS = ctx.kind === "trigger" && ctx.triggerSource === "inbound_sms";
+  const isSchedule = ctx.kind === "schedule";
+
+  const triggerGroup: ActionVariableGroup = isInboundSMS
+    ? {
+        group: "SMS",
+        items: [
+          { token: "$SMS_SENDER", description: "Sender number or ID" },
+          { token: "$SMS_BODY", description: "Message text" },
+          { token: "$SMS_SLOT", description: "Receiving SIM slot (1 or 2)" },
+          { token: "$SMS_SIM_NAME", description: "Receiving SIM label" },
+          { token: "$SMS_SENDER_TOA", description: "Sender address type (TOA)" },
+          { token: "$SMS_TIMESTAMP", description: "Received timestamp" },
+          { token: "$SMS_ID", description: "Internal message ID" },
+        ],
+      }
+    : isSchedule
+      ? {
+          group: "Schedule",
+          items: [
+            { token: "$SCHEDULE_CRON", description: "Cron expression" },
+            { token: "$SCHEDULE_FIRED_AT", description: "Trigger timestamp (RFC 3339)" },
+          ],
+        }
+      : {
+          group: "Inbound Webhook",
+          items: [
+            { token: "$WEBHOOK_RULE_ID", description: "Inbound webhook rule ID" },
+            { token: "$WEBHOOK_NAME", description: "Inbound webhook name" },
+            { token: "$WEBHOOK_METHOD", description: "HTTP method" },
+            { token: "$WEBHOOK_BODY", description: "Request body" },
+            { token: "$WEBHOOK_QUERY", description: "Raw query string" },
+            { token: "$WEBHOOK_CONTENT_TYPE", description: "Normalized Content-Type" },
+          ],
+        };
+
+  return [
+    triggerGroup,
+    {
+      group: "Cellular & Captures",
+      items: [
+        { token: "$CELLULAR_ACTIVE_SLOT", description: "Active data SIM slot (1 or 2)" },
+        { token: "$CELLULAR_RAT", description: "Current cellular network (RAT)" },
+        { token: "$MATCH_0", description: "Regex full match ($MATCH_1..9 for groups)" },
+      ],
+    },
+    {
+      group: "Event Metadata",
+      items: [
+        { token: "$AUTOMATION_TRIGGER_TYPE", description: "Trigger source identifier" },
+        { token: "$AUTOMATION_EVENT_JSON", description: "Full event payload as JSON" },
+      ],
+    },
+  ];
+}
+
+export function getTemplateVariableGroups(ctx: RuleContext): ActionVariableGroup[] {
+  const isInboundSMS = ctx.kind === "trigger" && ctx.triggerSource === "inbound_sms";
+  const isSchedule = ctx.kind === "schedule";
+
+  const triggerGroup: ActionVariableGroup = isInboundSMS
+    ? {
+        group: "SMS",
+        items: [
+          { token: "{{sms.sender}}", description: "Sender number or ID" },
+          { token: "{{sms.body}}", description: "Message text" },
+          { token: "{{sms.slot}}", description: "Receiving SIM slot (1 or 2)" },
+          { token: "{{sms.sim_name}}", description: "Receiving SIM label" },
+          { token: "{{sms.timestamp}}", description: "Received timestamp" },
+        ],
+      }
+    : isSchedule
+      ? {
+          group: "Schedule",
+          items: [
+            { token: "{{schedule.cron}}", description: "Cron expression" },
+            { token: "{{schedule.fired_at}}", description: "Trigger timestamp (RFC 3339)" },
+          ],
+        }
+      : {
+          group: "Inbound Webhook",
+          items: [
+            { token: "{{webhook.name}}", description: "Inbound webhook name" },
+            { token: "{{webhook.method}}", description: "HTTP method" },
+            { token: "{{webhook.body}}", description: "Request body" },
+            { token: "{{webhook.query}}", description: "Raw query string" },
+          ],
+        };
+
+  return [
+    triggerGroup,
+    {
+      group: "Cellular & Captures",
+      items: [
+        { token: "{{cellular.active_slot}}", description: "Active data SIM slot (1 or 2)" },
+        { token: "{{cellular.rat}}", description: "Current cellular network (RAT)" },
+        { token: "{{regex.1}}", description: "First regex capture group ({{regex.0}}..{{regex.9}})" },
+      ],
+    },
+  ];
+}
 
 export function isProbeStatusField(fieldName: string): boolean {
   return /^on_(?:router|device)_request_status\.[a-z0-9](?:[a-z0-9_]*[a-z0-9])?$/.test(fieldName);
@@ -532,63 +699,85 @@ export function buildProbeFields(outboundWebhooks: OutboundWebhookView[]): RuleF
       label: `Router Probe Status · ${w.name}`,
       category: "Router HTTP Probe",
       type: "Int",
-      placeholder: "HTTP status (200, 0 on error)",
-      example: "200",
-      setExample: "200, 204",
+      placeholder: "HTTP status code",
+      defaultOperator: "eq",
       presets: [
         { label: "200 OK", value: 200 },
         { label: "204 No Content", value: 204 },
         { label: "0 (Timeout/Err)", value: 0 },
       ],
-      tooltip: `Executes Outbound Webhook "${w.name}" (${w.rule_id}) from the Mudi 7 router over SSH.`,
+      tooltip: `Sends "${w.name}" from the Mudi 7 router and returns its HTTP status (0 on timeout/error).`,
     });
     result.push({
       name: `on_router_request_body.${w.rule_id}`,
       label: `Router Probe Body · ${w.name}`,
       category: "Router HTTP Probe",
       type: "String",
-      placeholder: "RE2 regex on response body…",
-      example: '"status":"ok"',
-      setExample: "",
+      placeholder: "RE2 pattern…",
+      defaultOperator: "matches",
       noTransform: true,
       probeBodyOnly: true,
-      tooltip: `Matches RE2 regex against the first 64 KiB of the response body from Mudi 7 router probe "${w.name}".`,
+      tooltip: `Matches an RE2 regex against the first 64 KiB of the router probe response for "${w.name}".`,
     });
     result.push({
       name: `on_device_request_status.${w.rule_id}`,
       label: `Device Probe Status · ${w.name}`,
       category: "Device HTTP Probe",
       type: "Int",
-      placeholder: "HTTP status (200, 0 on error)",
-      example: "200",
-      setExample: "200, 204",
+      placeholder: "HTTP status code",
+      defaultOperator: "eq",
       presets: [
         { label: "200 OK", value: 200 },
         { label: "204 No Content", value: 204 },
         { label: "0 (Timeout/Err)", value: 0 },
       ],
-      tooltip: `Executes Outbound Webhook "${w.name}" (${w.rule_id}) directly from this dashboard container/host.`,
+      tooltip: `Sends "${w.name}" from this dashboard host and returns its HTTP status (0 on timeout/error).`,
     });
     result.push({
       name: `on_device_request_body.${w.rule_id}`,
       label: `Device Probe Body · ${w.name}`,
       category: "Device HTTP Probe",
       type: "String",
-      placeholder: "RE2 regex on response body…",
-      example: '"status":"ok"',
-      setExample: "",
+      placeholder: "RE2 pattern…",
+      defaultOperator: "matches",
       noTransform: true,
       probeBodyOnly: true,
-      tooltip: `Matches RE2 regex against the first 64 KiB of the response body from dashboard-host probe "${w.name}".`,
+      tooltip: `Matches an RE2 regex against the first 64 KiB of the host probe response for "${w.name}".`,
     });
   }
   return result;
 }
 
+function enrichStaticField(field: RuleFieldDef, sources?: FieldDynamicSources): RuleFieldDef {
+  if (!sources) return field;
+  if (field.name === "sms.sim_name" && sources.simNames && sources.simNames.length > 0) {
+    return {
+      ...field,
+      presets: sources.simNames.map((n) => ({ label: n, value: n })),
+    };
+  }
+  if (field.name === "webhook.rule_id" && sources.inboundWebhooks && sources.inboundWebhooks.length > 0) {
+    return {
+      ...field,
+      presets: sources.inboundWebhooks.map((iw) => ({ label: iw.rule_id, value: iw.rule_id })),
+    };
+  }
+  if (field.name === "webhook.name" && sources.inboundWebhooks && sources.inboundWebhooks.length > 0) {
+    return {
+      ...field,
+      presets: sources.inboundWebhooks.map((iw) => ({ label: iw.name, value: iw.name })),
+    };
+  }
+  return field;
+}
+
 export function getAvailableFieldsForContext(
   ctx: RuleContext,
-  outboundWebhooks: OutboundWebhookView[],
+  sources: OutboundWebhookView[] | FieldDynamicSources = [],
 ): RuleFieldDef[] {
+  const normSources: FieldDynamicSources = Array.isArray(sources) ? { outboundWebhooks: sources } : sources;
+  const outboundWebhooks = normSources.outboundWebhooks || [];
+
   const staticFields = RULE_FIELDS.filter((f) => {
     if (f.category === "SMS") {
       return ctx.kind === "trigger" && ctx.triggerSource === "inbound_sms";
@@ -597,7 +786,7 @@ export function getAvailableFieldsForContext(
       return ctx.kind === "trigger" && ctx.triggerSource === "inbound_webhook";
     }
     return true;
-  });
+  }).map((f) => enrichStaticField(f, normSources));
 
   const dynamicWebhookFields: RuleFieldDef[] =
     ctx.kind === "trigger" && ctx.triggerSource === "inbound_webhook"
@@ -608,20 +797,17 @@ export function getAvailableFieldsForContext(
             category: "Inbound Webhook",
             type: "String",
             placeholder: "Header value",
-            example: "alert",
-            setExample: "alert, resolved",
-            tooltip:
-              "Match a request header by normalized underscore name (e.g. X-Event-Type → x_event_type). Authorization, Proxy-Authorization, and Cookie are stripped.",
+            defaultOperator: "eq",
+            tooltip: "Matches a header name with hyphens replaced by underscores. Auth and Cookie headers are stripped.",
           },
           {
             name: WEBHOOK_QUERY_CUSTOM_SENTINEL,
             label: "Query Parameter (webhook.query.<param>)",
             category: "Inbound Webhook",
             type: "String",
-            placeholder: "Query param value",
-            example: "switch",
-            setExample: "switch, reboot",
-            tooltip: "Match a URL query parameter value by key name (e.g. ?action=switch → action).",
+            placeholder: "Query parameter value",
+            defaultOperator: "eq",
+            tooltip: "Matches a URL query parameter by key name.",
           },
         ]
       : [];
@@ -629,9 +815,15 @@ export function getAvailableFieldsForContext(
   return [...staticFields, ...dynamicWebhookFields, ...buildProbeFields(outboundWebhooks)];
 }
 
-export function getFieldDef(fieldName: string, outboundWebhooks: OutboundWebhookView[] = []): RuleFieldDef {
+export function getFieldDef(
+  fieldName: string,
+  sources: OutboundWebhookView[] | FieldDynamicSources = [],
+): RuleFieldDef {
+  const normSources: FieldDynamicSources = Array.isArray(sources) ? { outboundWebhooks: sources } : sources;
+  const outboundWebhooks = normSources.outboundWebhooks || [];
+
   const found = RULE_FIELDS.find((f) => f.name === fieldName);
-  if (found) return found;
+  if (found) return enrichStaticField(found, normSources);
 
   if (isDynamicWebhookHeaderField(fieldName)) {
     const key = fieldName.slice("webhook.header.".length);
@@ -641,10 +833,8 @@ export function getFieldDef(fieldName: string, outboundWebhooks: OutboundWebhook
       category: "Inbound Webhook",
       type: "String",
       placeholder: "Header value",
-      example: "alert",
-      setExample: "alert, resolved",
-      tooltip:
-        "Match a request header by normalized underscore name (hyphens become underscores; Authorization/Cookie stripped).",
+      defaultOperator: "eq",
+      tooltip: "Matches a header name with hyphens replaced by underscores. Auth and Cookie headers are stripped.",
     };
   }
 
@@ -655,10 +845,9 @@ export function getFieldDef(fieldName: string, outboundWebhooks: OutboundWebhook
       label: key && key !== "__custom__" ? `Query Param: ${key}` : "Query Parameter",
       category: "Inbound Webhook",
       type: "String",
-      placeholder: "Query param value",
-      example: "switch",
-      setExample: "switch, reboot",
-      tooltip: "Match a URL query parameter value by parameter name.",
+      placeholder: "Query parameter value",
+      defaultOperator: "eq",
+      tooltip: "Matches a URL query parameter by key name.",
     };
   }
 
@@ -674,9 +863,8 @@ export function getFieldDef(fieldName: string, outboundWebhooks: OutboundWebhook
       label: `${isRouter ? "Router" : "Device"} Probe Status · ${ruleId}`,
       category: isRouter ? "Router HTTP Probe" : "Device HTTP Probe",
       type: "Int",
-      placeholder: "HTTP status (200, 0 on error)",
-      example: "200",
-      setExample: "200, 204",
+      placeholder: "HTTP status code",
+      defaultOperator: "eq",
       presets: [
         { label: "200 OK", value: 200 },
         { label: "204 No Content", value: 204 },
@@ -693,9 +881,8 @@ export function getFieldDef(fieldName: string, outboundWebhooks: OutboundWebhook
       label: `${isRouter ? "Router" : "Device"} Probe Body · ${ruleId}`,
       category: isRouter ? "Router HTTP Probe" : "Device HTTP Probe",
       type: "String",
-      placeholder: "RE2 regex on response body…",
-      example: '"status":"ok"',
-      setExample: "",
+      placeholder: "RE2 pattern…",
+      defaultOperator: "matches",
       noTransform: true,
       probeBodyOnly: true,
     };
@@ -704,28 +891,54 @@ export function getFieldDef(fieldName: string, outboundWebhooks: OutboundWebhook
   return RULE_FIELDS[0];
 }
 
-export function getEffectiveLeafType(leaf: DNFLeaf, outboundWebhooks: OutboundWebhookView[] = []): FieldValueType {
-  const fieldDef = getFieldDef(leaf.field, outboundWebhooks);
+export function getEffectiveLeafType(
+  leaf: DNFLeaf,
+  sources: OutboundWebhookView[] | FieldDynamicSources = [],
+): FieldValueType {
+  const fieldDef = getFieldDef(leaf.field, sources);
   if (fieldDef.type === "String" && !fieldDef.noTransform && leaf.transform === "len") {
     return "Int";
   }
   return fieldDef.type;
 }
 
-export function getLeafOperatorKey(leaf: DNFLeaf, outboundWebhooks: OutboundWebhookView[] = []): string {
-  const effType = getEffectiveLeafType(leaf, outboundWebhooks);
+export function getLeafOperatorKey(
+  leaf: DNFLeaf,
+  sources: OutboundWebhookView[] | FieldDynamicSources = [],
+): string {
+  const effType = getEffectiveLeafType(leaf, sources);
   if (effType === "Bool") return "bool";
   return `${leaf.negated ? "!" : ""}${leaf.operator}`;
 }
 
-export function getOperatorsForLeaf(leaf: DNFLeaf, outboundWebhooks: OutboundWebhookView[] = []): OperatorChoice[] {
-  if (isProbeBodyField(leaf.field)) {
+function getBaseOperatorsForField(fieldDef: RuleFieldDef, transform?: string): OperatorChoice[] {
+  if (fieldDef.probeBodyOnly || isProbeBodyField(fieldDef.name)) {
     return PROBE_BODY_OPERATORS;
   }
-  const effType = getEffectiveLeafType(leaf, outboundWebhooks);
-  if (effType === "Bool") return BOOL_OPERATORS;
-  const base = effType === "Int" ? INT_OPERATORS : STRING_OPERATORS;
-  const curKey = getLeafOperatorKey(leaf, outboundWebhooks);
+  if (fieldDef.type === "Bool") {
+    return BOOL_OPERATORS;
+  }
+  if (fieldDef.type === "String" && !fieldDef.noTransform && transform === "len") {
+    return LEN_INT_OPERATORS;
+  }
+  const pool = fieldDef.type === "Int" ? INT_OPERATORS : STRING_OPERATORS;
+  if (fieldDef.allowedOperators && fieldDef.allowedOperators.length > 0) {
+    const allowed = new Set(fieldDef.allowedOperators);
+    const filtered = pool.filter((o) => allowed.has(o.key));
+    if (filtered.length > 0) {
+      return filtered;
+    }
+  }
+  return pool;
+}
+
+export function getOperatorsForLeaf(
+  leaf: DNFLeaf,
+  sources: OutboundWebhookView[] | FieldDynamicSources = [],
+): OperatorChoice[] {
+  const fieldDef = getFieldDef(leaf.field, sources);
+  const base = getBaseOperatorsForField(fieldDef, leaf.transform);
+  const curKey = getLeafOperatorKey(leaf, sources);
   if (base.some((o) => o.key === curKey)) {
     return base;
   }
@@ -756,7 +969,7 @@ export function getBoolLeafValue(leaf: DNFLeaf): boolean {
 export function changeLeafField(
   leaf: DNFLeaf,
   nextFieldName: string,
-  outboundWebhooks: OutboundWebhookView[] = [],
+  sources: OutboundWebhookView[] | FieldDynamicSources = [],
 ): DNFLeaf {
   let resolvedName = nextFieldName;
   if (nextFieldName === WEBHOOK_HEADER_CUSTOM_SENTINEL) {
@@ -765,8 +978,8 @@ export function changeLeafField(
     resolvedName = isDynamicWebhookQueryField(leaf.field) ? leaf.field : "webhook.query.action";
   }
 
-  const nextField = getFieldDef(resolvedName, outboundWebhooks);
-  const prevType = getEffectiveLeafType(leaf, outboundWebhooks);
+  const nextField = getFieldDef(resolvedName, sources);
+  const prevType = getEffectiveLeafType(leaf, sources);
 
   if (nextField.probeBodyOnly) {
     return {
@@ -794,86 +1007,128 @@ export function changeLeafField(
     };
   }
 
-  if (prevType === nextField.type && !isProbeBodyField(leaf.field)) {
+  const nextTransform =
+    nextField.type === "String" && !nextField.noTransform ? leaf.transform : undefined;
+  const nextEffType: FieldValueType =
+    nextField.type === "String" && nextTransform === "len" ? "Int" : nextField.type;
+  const allowedOps = getBaseOperatorsForField(nextField, nextTransform);
+  const prevOpKey = `${leaf.negated ? "!" : ""}${leaf.operator}`;
+  const matchingOp = allowedOps.find((o) => o.key === prevOpKey);
+
+  // Pick-only fields must always have an allowed operator and a valid preset value.
+  if (nextField.pickOnly && nextField.presets && nextField.presets.length > 0) {
+    const chosenOp =
+      matchingOp ||
+      allowedOps.find((o) => o.key === nextField.defaultOperator) ||
+      allowedOps[0];
+    const presetVals = new Set(nextField.presets.map((p) => String(p.value)));
+    if (chosenOp.operator === "in") {
+      const existing = Array.isArray(leaf.value)
+        ? (leaf.value as (string | number)[]).filter((v) => presetVals.has(String(v)))
+        : [];
+      return {
+        negated: chosenOp.negated,
+        field: nextField.name,
+        operator: chosenOp.operator,
+        value: existing.length > 0 ? existing : [nextField.presets[0].value],
+      };
+    }
+    const kept =
+      leaf.value !== undefined && leaf.value !== null && presetVals.has(String(leaf.value))
+        ? nextField.presets.find((p) => String(p.value) === String(leaf.value))!.value
+        : nextField.presets[0].value;
     return {
-      ...leaf,
+      negated: chosenOp.negated,
       field: nextField.name,
-      transform: nextField.type === "String" && !nextField.noTransform ? leaf.transform : undefined,
+      operator: chosenOp.operator,
+      value: kept,
     };
   }
 
-  if (nextField.type === "Int") {
+  // Keep operator and value only when effective type matches and operator is valid for nextField.
+  if (prevType === nextEffType && matchingOp && !isProbeBodyField(leaf.field)) {
     return {
-      negated: false,
+      ...leaf,
       field: nextField.name,
-      operator: "eq",
-      value: nextField.name === "sms.slot" || nextField.name === "cellular.active_slot" ? 1 : 0,
+      transform: nextTransform,
+    };
+  }
+
+  const defaultChoice =
+    allowedOps.find((o) => o.key === nextField.defaultOperator) || allowedOps[0];
+
+  if (nextEffType === "Int") {
+    return {
+      negated: defaultChoice.negated,
+      field: nextField.name,
+      transform: nextTransform,
+      operator: defaultChoice.operator,
+      value: defaultChoice.operator === "in" ? [0] : 0,
     };
   }
 
   return {
-    negated: false,
+    negated: defaultChoice.negated,
     field: nextField.name,
-    operator: nextField.name === "sms.body" || nextField.name === "webhook.body" ? "contains" : "eq",
-    value: "",
+    transform: nextTransform,
+    operator: defaultChoice.operator,
+    value: defaultChoice.operator === "in" ? [] : "",
   };
 }
 
 export function changeLeafTransform(
   leaf: DNFLeaf,
   nextTransform: TransformName,
-  outboundWebhooks: OutboundWebhookView[] = [],
+  sources: OutboundWebhookView[] | FieldDynamicSources = [],
 ): DNFLeaf {
-  if (isProbeBodyField(leaf.field)) {
+  const fieldDef = getFieldDef(leaf.field, sources);
+  if (fieldDef.noTransform || isProbeBodyField(leaf.field)) {
     return { ...leaf, transform: undefined };
   }
-  const prevType = getEffectiveLeafType(leaf, outboundWebhooks);
+  const prevType = getEffectiveLeafType(leaf, sources);
   const nextLeaf: DNFLeaf = {
     ...leaf,
     transform: nextTransform || undefined,
   };
-  const nextType = getEffectiveLeafType(nextLeaf, outboundWebhooks);
+  const nextType = getEffectiveLeafType(nextLeaf, sources);
 
   if (prevType === nextType) {
     return nextLeaf;
   }
 
+  const allowedOps = getBaseOperatorsForField(fieldDef, nextLeaf.transform);
+  const curKey = `${leaf.negated ? "!" : ""}${leaf.operator}`;
+  const matchingOp = allowedOps.find((o) => o.key === curKey);
+
   if (nextType === "Int") {
-    const allowedIntOps = new Set(["eq", "ne", "gt", "ge", "lt", "le", "in"]);
-    const nextOp = allowedIntOps.has(leaf.operator) ? leaf.operator : "gt";
-    if (nextOp === "in") {
-      const nums = Array.isArray(leaf.value)
-        ? leaf.value.map((v) => Number(v)).filter((n) => Number.isFinite(n))
-        : [];
-      return {
-        ...nextLeaf,
-        operator: "in",
-        value: nums.length > 0 ? nums.map((n) => Math.trunc(n)) : [160],
-      };
-    }
+    const chosenOp = matchingOp || allowedOps.find((o) => o.key === "gt") || allowedOps[0];
     const parsed = Number(leaf.value);
     return {
       ...nextLeaf,
-      negated: allowedIntOps.has(leaf.operator) ? leaf.negated : false,
-      operator: nextOp,
+      negated: chosenOp.negated,
+      operator: chosenOp.operator,
       value: Number.isFinite(parsed) && String(leaf.value ?? "").trim() !== "" ? Math.trunc(parsed) : 0,
     };
   }
 
-  const allowedStrOps = new Set(["eq", "ne", "contains", "starts_with", "ends_with", "matches", "in"]);
-  const nextOp = allowedStrOps.has(leaf.operator) ? leaf.operator : "contains";
-  if (nextOp === "in") {
+  const chosenOp =
+    matchingOp ||
+    allowedOps.find((o) => o.key === fieldDef.defaultOperator) ||
+    allowedOps.find((o) => o.key === "contains") ||
+    allowedOps[0];
+  if (chosenOp.operator === "in") {
     const strs = Array.isArray(leaf.value) ? leaf.value.map((v) => String(v)) : [];
     return {
       ...nextLeaf,
+      negated: chosenOp.negated,
       operator: "in",
       value: strs.length > 0 ? strs : [""],
     };
   }
   return {
     ...nextLeaf,
-    negated: allowedStrOps.has(leaf.operator) ? leaf.negated : false,
-    operator: nextOp,
+    negated: chosenOp.negated,
+    operator: chosenOp.operator,
     value: leaf.value === undefined || leaf.value === null ? "" : String(leaf.value),
   };
 }
@@ -881,9 +1136,10 @@ export function changeLeafTransform(
 export function changeLeafOperator(
   leaf: DNFLeaf,
   choice: OperatorChoice,
-  outboundWebhooks: OutboundWebhookView[] = [],
+  sources: OutboundWebhookView[] | FieldDynamicSources = [],
 ): DNFLeaf {
-  const effType = getEffectiveLeafType(leaf, outboundWebhooks);
+  const fieldDef = getFieldDef(leaf.field, sources);
+  const effType = getEffectiveLeafType(leaf, sources);
   if (effType === "Bool") {
     return {
       negated: !getBoolLeafValue(leaf),
@@ -894,23 +1150,27 @@ export function changeLeafOperator(
 
   const wasIn = leaf.operator === "in";
   const willBeIn = choice.operator === "in";
+  const fallbackVal = fieldDef.presets?.[0]?.value ?? (effType === "Int" ? 0 : "");
   let nextValue = leaf.value;
 
   if (!wasIn && willBeIn) {
     if (effType === "Int") {
       const num = Number(leaf.value);
-      nextValue = Number.isFinite(num) && String(leaf.value ?? "").trim() !== "" ? [Math.trunc(num)] : [200];
+      nextValue =
+        Number.isFinite(num) && String(leaf.value ?? "").trim() !== ""
+          ? [Math.trunc(num)]
+          : [typeof fallbackVal === "number" ? fallbackVal : 0];
     } else {
       const str = String(leaf.value ?? "").trim();
-      nextValue = str ? [str] : [];
+      nextValue = str ? [str] : fieldDef.pickOnly && fallbackVal !== "" ? [fallbackVal] : [];
     }
   } else if (wasIn && !willBeIn) {
     const arr = Array.isArray(leaf.value) ? leaf.value : [];
     if (effType === "Int") {
       const first = Number(arr[0]);
-      nextValue = Number.isFinite(first) ? Math.trunc(first) : 200;
+      nextValue = Number.isFinite(first) ? Math.trunc(first) : typeof fallbackVal === "number" ? fallbackVal : 0;
     } else {
-      nextValue = arr.length > 0 ? String(arr[0]) : "";
+      nextValue = arr.length > 0 ? String(arr[0]) : String(fallbackVal);
     }
   }
 

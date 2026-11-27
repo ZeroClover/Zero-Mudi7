@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ArrowUp,
+  Braces,
   Check,
   ChevronDown,
   Clock,
@@ -20,7 +21,10 @@ import {
 import { formatActionType } from "@/lib/format";
 import {
   SCHEDULE_PRESET_CRON,
+  getShellVariableGroups,
+  getTemplateVariableGroups,
   type ActionConfig,
+  type ActionVariableGroup,
   type CronValidateResult,
   type DNFModel,
   type DiagnosticError,
@@ -33,11 +37,116 @@ import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { HelpPopover } from "@/components/ui/help-popover";
 import { Input, Textarea } from "@/components/ui/input";
 import { Switch } from "@/components/ui/table";
 import type { CredentialView } from "@/pages/CredentialsPage";
 import { ExpressionEditor } from "./ExpressionEditor";
 import { RuleSelect } from "./RuleSelect";
+
+function VariablePickerPopover({
+  groups,
+  hint,
+  onInsert,
+}: {
+  groups: ActionVariableGroup[];
+  hint: string;
+  onInsert: (token: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [openUpward, setOpenUpward] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    if (buttonRef.current) {
+      const rect = buttonRef.current.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      setOpenUpward(spaceBelow < 320 && rect.top > spaceBelow);
+    }
+    const handlePointerDown = (ev: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const handleEscape = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setOpen(false);
+        buttonRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [open]);
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        ref={buttonRef}
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className={cn(
+          "inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+          open
+            ? "border-blue-400 bg-blue-50 text-blue-700 dark:border-blue-500/60 dark:bg-blue-500/15 dark:text-blue-300"
+            : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-slate-100",
+        )}
+      >
+        <Braces className="h-3 w-3" />
+        <span>Variables</span>
+        <ChevronDown className={cn("h-3 w-3 transition-transform", open && "rotate-180")} />
+      </button>
+
+      {open && (
+        <div
+          className={cn(
+            "absolute right-0 z-50 w-[420px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xl dark:border-slate-700/90 dark:bg-slate-900 dark:shadow-2xl",
+            openUpward ? "bottom-[calc(100%+6px)]" : "top-[calc(100%+6px)]",
+          )}
+        >
+          <div className="border-b border-slate-100 px-3 py-2 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            {hint}
+          </div>
+          <div className="max-h-72 space-y-2.5 overflow-y-auto p-2.5">
+            {groups.map((grp) => (
+              <div key={grp.group}>
+                <div className="mb-1 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                  {grp.group}
+                </div>
+                <div className="space-y-0.5">
+                  {grp.items.map((item) => (
+                    <button
+                      key={item.token}
+                      type="button"
+                      onClick={() => {
+                        onInsert(item.token);
+                        setOpen(false);
+                      }}
+                      className="flex w-full cursor-pointer items-baseline justify-between gap-3 rounded-md px-2 py-1 text-left transition-colors hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <code className="shrink-0 font-mono text-[11px] font-medium text-blue-700 dark:text-blue-300">
+                        {item.token}
+                      </code>
+                      <span className="text-right text-[11px] text-slate-500 dark:text-slate-400">
+                        {item.description}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface RuleEditorProps {
   editingId: string;
@@ -65,6 +174,7 @@ interface RuleEditorProps {
   sshCreds: CredentialView[];
   outboundWebhooks: OutboundWebhookView[];
   inboundWebhooks: InboundWebhookView[];
+  simNames?: string[];
   onChangeRuleName: (v: string) => void;
   onChangeRuleEnabled: (v: boolean) => void;
   onChangeRuleKind: (v: RuleKind) => void;
@@ -124,6 +234,7 @@ export function RuleEditor({
   sshCreds,
   outboundWebhooks,
   inboundWebhooks,
+  simNames,
   onChangeRuleName,
   onChangeRuleEnabled,
   onChangeRuleKind,
@@ -145,6 +256,7 @@ export function RuleEditor({
 }: RuleEditorProps) {
   const [addActionOpen, setAddActionOpen] = useState(false);
   const addActionRef = useRef<HTMLDivElement | null>(null);
+  const textareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
 
   useEffect(() => {
     if (!addActionOpen) return;
@@ -165,6 +277,15 @@ export function RuleEditor({
   }, [addActionOpen]);
 
   const isInboundSMS = ruleKind === "trigger" && triggerSource === "inbound_sms";
+
+  const shellVarGroups = useMemo(
+    () => getShellVariableGroups({ kind: ruleKind, triggerSource }),
+    [ruleKind, triggerSource],
+  );
+  const templateVarGroups = useMemo(
+    () => getTemplateVariableGroups({ kind: ruleKind, triggerSource }),
+    [ruleKind, triggerSource],
+  );
 
   const addActionOfType = (type: ActionConfig["type"]) => {
     setAddActionOpen(false);
@@ -206,6 +327,29 @@ export function RuleEditor({
     onChangeActions(next);
   };
 
+  const insertIntoActionTextarea = (
+    refKey: string,
+    idx: number,
+    field: "script" | "template",
+    currentValue: string,
+    token: string,
+  ) => {
+    const el = textareaRefs.current[refKey];
+    if (!el) {
+      updateAction(idx, { [field]: currentValue + token });
+      return;
+    }
+    const start = el.selectionStart ?? currentValue.length;
+    const end = el.selectionEnd ?? currentValue.length;
+    const nextVal = currentValue.slice(0, start) + token + currentValue.slice(end);
+    updateAction(idx, { [field]: nextVal });
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + token.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
   const parsedRateLimitCount =
     rateLimitCount.trim() === "" ? Number.NaN : Number(rateLimitCount);
   const rateLimitCountValid =
@@ -228,12 +372,6 @@ export function RuleEditor({
         { value: "slot_2", label: "SIM Slot 2" },
       ];
 
-  const shellHint = isInboundSMS
-    ? "streamed via stdin with SMS_*, MATCH_0..9, AUTOMATION_TRIGGER_TYPE, and AUTOMATION_EVENT_JSON env vars"
-    : ruleKind === "schedule"
-      ? "streamed via stdin with SCHEDULE_*, MATCH_0..9, AUTOMATION_TRIGGER_TYPE, and AUTOMATION_EVENT_JSON env vars"
-      : "streamed via stdin with WEBHOOK_*, MATCH_0..9, AUTOMATION_TRIGGER_TYPE, and AUTOMATION_EVENT_JSON env vars";
-
   return (
     <form onSubmit={onSave} className="mx-auto max-w-6xl space-y-5">
       {/* Top Page Header */}
@@ -252,7 +390,7 @@ export function RuleEditor({
             {editingId ? "Edit Automation Rule" : "Create Automation Rule"}
           </h2>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Configure event triggers or extended 5-field Cron schedules, wirefilter conditions, and ordered actions.
+            Configure when this rule runs, what conditions it checks, and what actions to execute.
           </p>
         </div>
       </div>
@@ -275,7 +413,7 @@ export function RuleEditor({
               value={ruleName}
               onChange={(e) => onChangeRuleName(e.target.value)}
               required
-              placeholder="e.g. WAN Health Check Failover"
+              placeholder="Rule name"
               className="rounded-lg"
             />
           </div>
@@ -301,7 +439,7 @@ export function RuleEditor({
                   <div>
                     <div className="text-xs font-semibold">Triggered</div>
                     <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      Runs on newly arrived Inbound SMS or authenticated Inbound Webhook calls.
+                      Runs on incoming SMS or inbound webhook calls.
                     </div>
                   </div>
                 </button>
@@ -319,7 +457,7 @@ export function RuleEditor({
                   <div>
                     <div className="text-xs font-semibold">Scheduled</div>
                     <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      Runs periodically via 5-field Extended Cron presets or custom expressions.
+                      Runs on a recurring cron schedule.
                     </div>
                   </div>
                 </button>
@@ -339,12 +477,12 @@ export function RuleEditor({
                       {
                         value: "inbound_sms",
                         label: "Inbound SMS",
-                        sublabel: "Triggered by newly arrived non-stale SMS",
+                        sublabel: "Triggered by newly arrived SMS",
                       },
                       {
                         value: "inbound_webhook",
                         label: "Inbound Webhook",
-                        sublabel: "Triggered by external Bearer-authenticated HTTP calls",
+                        sublabel: "Triggered by authenticated HTTP calls",
                       },
                     ]}
                     onChange={(v) => onChangeTriggerSource(v as TriggerSource)}
@@ -395,7 +533,7 @@ export function RuleEditor({
                         {
                           value: "custom",
                           label: "Custom Cron Expression",
-                          sublabel: "5-field cron or descriptor (@hourly, @every 5m)",
+                          sublabel: "5-field cron or descriptor",
                         },
                       ]}
                       onChange={(v) => onChangeSchedulePreset(v as SchedulePreset)}
@@ -403,12 +541,18 @@ export function RuleEditor({
                   </div>
 
                   <div>
-                    <label
-                      htmlFor="cron-expression-input"
-                      className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
-                    >
-                      Cron Expression {schedulePreset !== "custom" && "(Preset)"}
-                    </label>
+                    <div className="mb-1.5 flex items-center gap-1">
+                      <label
+                        htmlFor="cron-expression-input"
+                        className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        Cron Expression {schedulePreset !== "custom" && "(Preset)"}
+                      </label>
+                      <HelpPopover
+                        text="5-field cron (min hour dom month dow, no seconds) or descriptors (@daily, @hourly, @every 1m). Minimum interval: 1 minute."
+                        label="Cron syntax help"
+                      />
+                    </div>
                     <Input
                       id="cron-expression-input"
                       value={
@@ -418,14 +562,9 @@ export function RuleEditor({
                       }
                       readOnly={schedulePreset !== "custom"}
                       onChange={(e) => onChangeCronExpression(e.target.value)}
-                      placeholder="*/5 * * * * or @every 5m"
+                      placeholder="5-field cron or descriptor"
                       className="rounded-lg font-mono text-xs"
                     />
-                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                      Standard 5-field cron (no seconds) or descriptors (<code className="font-mono">@daily</code>,{" "}
-                      <code className="font-mono">@hourly</code>, <code className="font-mono">@every 1m</code>). Min
-                      interval: 1 minute.
-                    </p>
                   </div>
                 </div>
 
@@ -485,7 +624,7 @@ export function RuleEditor({
             <div>
               <div className="text-xs font-medium text-slate-800 dark:text-slate-200">Enable this rule</div>
               <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                Disabled rules stay saved without executing on triggers or schedules.
+                Disabled rules stay saved without executing.
               </div>
             </div>
             <Switch checked={ruleEnabled} onCheckedChange={onChangeRuleEnabled} aria-label="Enable rule" />
@@ -498,6 +637,8 @@ export function RuleEditor({
         ruleKind={ruleKind}
         triggerSource={triggerSource}
         outboundWebhooks={outboundWebhooks}
+        inboundWebhooks={inboundWebhooks}
+        simNames={simNames}
         editorMode={editorMode}
         dnf={dnf}
         expression={expression}
@@ -551,7 +692,7 @@ export function RuleEditor({
                       label: "Send SMS",
                       desc: isInboundSMS
                         ? "Reply or send SMS via router modem"
-                        : "Send fixed-recipient SMS via active data or fixed SIM slot",
+                        : "Send SMS via active data or fixed SIM slot",
                       icon: Send,
                     },
                     {
@@ -600,6 +741,8 @@ export function RuleEditor({
           ) : (
             actions.map((act, idx) => {
               const Icon = getActionIcon(act.type);
+              const scriptRefKey = `script-${idx}`;
+              const templateRefKey = `template-${idx}`;
               return (
                 <div
                   key={idx}
@@ -725,18 +868,30 @@ export function RuleEditor({
                       </div>
 
                       <div>
-                        <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                          Script ({shellHint})
-                        </label>
+                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                          <label
+                            htmlFor={`action-script-${idx}`}
+                            className="text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                          >
+                            Script
+                          </label>
+                          <VariablePickerPopover
+                            groups={shellVarGroups}
+                            hint="Available as shell environment variables. Click any variable to insert."
+                            onInsert={(tok) =>
+                              insertIntoActionTextarea(scriptRefKey, idx, "script", act.script || "", tok)
+                            }
+                          />
+                        </div>
                         <Textarea
+                          id={`action-script-${idx}`}
+                          ref={(el) => {
+                            textareaRefs.current[scriptRefKey] = el;
+                          }}
                           rows={3}
                           value={act.script || ""}
                           onChange={(e) => updateAction(idx, { script: e.target.value })}
-                          placeholder={
-                            isInboundSMS
-                              ? 'logger -t mudi-auto "sms_rule_matched slot=$SMS_SLOT id=$SMS_ID"'
-                              : 'logger -t mudi-auto "automation_matched trigger=$AUTOMATION_TRIGGER_TYPE"'
-                          }
+                          placeholder="Enter shell commands…"
                           className="rounded-lg font-mono text-xs"
                         />
                       </div>
@@ -753,7 +908,7 @@ export function RuleEditor({
                           <Input
                             value={act.recipient || ""}
                             onChange={(e) => updateAction(idx, { recipient: e.target.value })}
-                            placeholder={isInboundSMS ? "+15550123456 or {{sms.sender}}" : "+15550123456"}
+                            placeholder={isInboundSMS ? "Phone number or {{sms.sender}}" : "Phone number"}
                             className="rounded-lg text-xs"
                           />
                         </div>
@@ -774,18 +929,30 @@ export function RuleEditor({
                         </div>
                       </div>
                       <div>
-                        <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                          Message Template
-                        </label>
+                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                          <label
+                            htmlFor={`action-template-${idx}`}
+                            className="text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                          >
+                            Message Template
+                          </label>
+                          <VariablePickerPopover
+                            groups={templateVarGroups}
+                            hint="Replaced with live event values when sending. Click any variable to insert."
+                            onInsert={(tok) =>
+                              insertIntoActionTextarea(templateRefKey, idx, "template", act.template || "", tok)
+                            }
+                          />
+                        </div>
                         <Textarea
+                          id={`action-template-${idx}`}
+                          ref={(el) => {
+                            textareaRefs.current[templateRefKey] = el;
+                          }}
                           rows={2}
                           value={act.template || ""}
                           onChange={(e) => updateAction(idx, { template: e.target.value })}
-                          placeholder={
-                            isInboundSMS
-                              ? "Reply template using {{sms.body}} or {{regex.1}}"
-                              : "Alert template using {{cellular.active_slot}}, {{schedule.fired_at}}, or {{webhook.body}}"
-                          }
+                          placeholder="Enter message text…"
                           className="rounded-lg text-xs"
                         />
                       </div>
@@ -921,8 +1088,8 @@ export function RuleEditor({
             <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
               <div className="font-medium text-slate-800 dark:text-slate-200">Independent Scheduled Evaluation</div>
               <p className="mt-1 text-[11px]">
-                Scheduled rules execute independently on their own cron ticks. Overlapping ticks while a previous run is
-                still active are automatically skipped (<code className="font-mono">skipped_overlap</code>).
+                Scheduled rules run independently on their own cron ticks. Overlapping ticks while a previous run is
+                still active are skipped automatically.
               </p>
             </div>
           )}
@@ -960,8 +1127,8 @@ export function RuleEditor({
               {!rateLimitCountValid
                 ? "Enter an integer >= 0 (0 disables rate limiting)."
                 : parsedRateLimitCount === 0
-                  ? "Rate limiting is disabled (0 = unlimited executions)."
-                  : `Sliding window limit: at most ${parsedRateLimitCount} executions every ${
+                  ? "Rate limiting is disabled (0 = unlimited)."
+                  : `At most ${parsedRateLimitCount} runs per ${
                       Number.isFinite(parsedRateLimitWindow) && parsedRateLimitWindow > 0 ? parsedRateLimitWindow : 300
                     } seconds.`}
             </p>

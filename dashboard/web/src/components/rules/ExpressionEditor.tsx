@@ -29,15 +29,18 @@ import {
   type DNFLeaf,
   type DNFModel,
   type DiagnosticError,
+  type FieldDynamicSources,
+  type FieldPreset,
   type RuleContext,
   type RuleKind,
   type TransformName,
   type TriggerSource,
 } from "@/lib/rules";
-import type { OutboundWebhookView } from "@/lib/webhooks";
+import type { InboundWebhookView, OutboundWebhookView } from "@/lib/webhooks";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { HelpPopover } from "@/components/ui/help-popover";
 import { Switch } from "@/components/ui/table";
 import { ExpressionCode } from "./ExpressionCode";
 import { RuleSelect, type RuleSelectOption } from "./RuleSelect";
@@ -158,6 +161,8 @@ interface ExpressionEditorProps {
   ruleKind: RuleKind;
   triggerSource: TriggerSource;
   outboundWebhooks: OutboundWebhookView[];
+  inboundWebhooks?: InboundWebhookView[];
+  simNames?: string[];
   editorMode: "visual" | "raw";
   dnf: DNFModel;
   expression: string;
@@ -247,6 +252,8 @@ export function ExpressionEditor({
   ruleKind,
   triggerSource,
   outboundWebhooks,
+  inboundWebhooks,
+  simNames,
   editorMode,
   dnf,
   expression,
@@ -265,9 +272,14 @@ export function ExpressionEditor({
     [ruleKind, triggerSource],
   );
 
+  const dynamicSources: FieldDynamicSources = useMemo(
+    () => ({ outboundWebhooks, inboundWebhooks, simNames }),
+    [outboundWebhooks, inboundWebhooks, simNames],
+  );
+
   const availableFields = useMemo(
-    () => getAvailableFieldsForContext(ruleCtx, outboundWebhooks),
-    [ruleCtx, outboundWebhooks],
+    () => getAvailableFieldsForContext(ruleCtx, dynamicSources),
+    [ruleCtx, dynamicSources],
   );
 
   const fieldOptions: RuleSelectOption[] = useMemo(
@@ -386,22 +398,21 @@ export function ExpressionEditor({
   const headingTitle =
     ruleKind === "schedule" ? "When scheduled conditions match…" : "When trigger conditions match…";
 
-  const rawPlaceholder =
-    ruleKind === "schedule"
-      ? 'cellular.slot1.data_available and on_router_request_status.wan_check not in {200, 204}'
-      : triggerSource === "inbound_webhook"
-        ? 'webhook.method eq "POST" and webhook.header.x_event eq "alert"'
-        : '(sms.slot eq 1 and sms.body matches r#"data.*?(limit|exhausted)"#)';
-
   return (
     <Card>
       <CardHeader className="pb-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <CardTitle>{headingTitle}</CardTitle>
+            <div className="flex items-center gap-1.5">
+              <CardTitle>{headingTitle}</CardTitle>
+              <HelpPopover
+                text="Passive SMS, webhook, and cellular conditions run first. Active HTTP probes are only executed if earlier conditions do not already determine the result."
+                label="Evaluation order info"
+              />
+            </div>
             <CardDescription className="mt-1">
-              Build match conditions visually, match unconditionally (<code className="font-mono">true</code>), or switch
-              to wirefilter syntax. Active HTTP probes short-circuit lazily after cheap conditions.
+              Build conditions visually, match unconditionally (<code className="font-mono">true</code>), or edit
+              wirefilter syntax directly.
             </CardDescription>
           </div>
           <div className="flex items-center gap-2">
@@ -429,7 +440,7 @@ export function ExpressionEditor({
                   Always match (<code className="font-mono">true</code>)
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Skip field predicates and run actions every time this{" "}
+                  Skip conditions and run actions every time this{" "}
                   {ruleKind === "schedule" ? "schedule fires" : "event triggers"}.
                 </div>
               </div>
@@ -442,9 +453,8 @@ export function ExpressionEditor({
 
             {dnf.match_all ? (
               <div className="rounded-lg border border-dashed border-blue-300/80 bg-blue-50/40 px-4 py-5 text-center text-xs text-slate-600 dark:border-blue-500/30 dark:bg-blue-950/20 dark:text-slate-300">
-                This rule evaluates to <code className="font-mono font-semibold">true</code> on every{" "}
-                {ruleKind === "schedule" ? "scheduled tick" : "matching trigger"}. Toggle off above to add conditional
-                predicates.
+                Always evaluates to <code className="font-mono font-semibold">true</code>. Toggle off above to add
+                conditions.
               </div>
             ) : (
               <div>
@@ -474,21 +484,22 @@ export function ExpressionEditor({
                         {/* AND rows within the same group */}
                         <div>
                           {grp.leaves.map((lf, lIdx) => {
-                            const fieldDef = getFieldDef(lf.field, outboundWebhooks);
-                            const effType = getEffectiveLeafType(lf, outboundWebhooks);
+                            const fieldDef = getFieldDef(lf.field, dynamicSources);
+                            const effType = getEffectiveLeafType(lf, dynamicSources);
                             const isBool = effType === "Bool";
                             const isIn = lf.operator === "in";
                             const isRegex = lf.operator === "matches";
                             const hasNextInGroup = lIdx < grp.leaves.length - 1;
                             const isLastRowOverall = isLastGroup && !hasNextInGroup;
 
-                            const opChoices = getOperatorsForLeaf(lf, outboundWebhooks);
-                            const opKey = getLeafOperatorKey(lf, outboundWebhooks);
+                            const opChoices = getOperatorsForLeaf(lf, dynamicSources);
+                            const opKey = getLeafOperatorKey(lf, dynamicSources);
                             const opOptions: RuleSelectOption[] = opChoices.map((c) => ({
                               value: c.key,
                               label: c.label,
                               badge: c.symbol,
                             }));
+                            const operatorLocked = isBool || opOptions.length <= 1;
 
                             const isHeaderLeaf = isDynamicWebhookHeaderField(lf.field);
                             const isQueryLeaf = isDynamicWebhookQueryField(lf.field);
@@ -517,26 +528,66 @@ export function ExpressionEditor({
                                     },
                                   ];
 
-                            const showTransform = fieldDef.type === "String" && !isProbeBodyField(lf.field);
-                            const hasPresets =
+                            const showTransform =
+                              fieldDef.type === "String" && !fieldDef.noTransform && !isProbeBodyField(lf.field);
+
+                            const presetApplicable =
                               !isBool &&
                               !lf.transform &&
-                              fieldDef.presets &&
-                              fieldDef.presets.length > 0 &&
+                              Boolean(fieldDef.presets && fieldDef.presets.length > 0) &&
                               (lf.operator === "eq" || lf.operator === "ne" || isIn);
 
-                            const helperText = isBool
-                              ? null
-                              : isRegex
-                                ? 'RE2 regex, e.g. "status":"ok" or data.*?(limit|exhausted)'
-                                : isIn
-                                  ? `Press Enter or comma to add · e.g. ${lf.transform === "len" ? "70, 160" : fieldDef.setExample}`
-                                  : lf.transform === "len"
-                                    ? "e.g. 160"
-                                    : `e.g. ${fieldDef.example}`;
+                            const isPickOnly = Boolean(fieldDef.pickOnly && presetApplicable);
+                            const hasQuickPick = Boolean(presetApplicable && !isPickOnly);
+
+                            // For pick-only fields, include any unlisted current value(s) from Raw mode so nothing is hidden.
+                            const pickOptions: FieldPreset[] = isPickOnly
+                              ? (() => {
+                                  const base = [...(fieldDef.presets || [])];
+                                  const known = new Set(base.map((p) => String(p.value)));
+                                  const currentVals = isIn
+                                    ? Array.isArray(lf.value)
+                                      ? (lf.value as (string | number)[])
+                                      : []
+                                    : lf.value !== undefined && lf.value !== null && String(lf.value) !== ""
+                                      ? [lf.value as string | number]
+                                      : [];
+                                  for (const cv of currentVals) {
+                                    if (!known.has(String(cv))) {
+                                      known.add(String(cv));
+                                      base.push({ label: String(cv), value: cv });
+                                    }
+                                  }
+                                  return base;
+                                })()
+                              : [];
 
                             const headerForbidden =
                               isHeaderLeaf && RESERVED_HEADER_KEYS.has(dynamicKey.toLowerCase());
+
+                            const applyPresetClick = (preset: FieldPreset, preventEmptySet: boolean) => {
+                              mutateLeaf(
+                                gIdx,
+                                lIdx,
+                                (cur) => {
+                                  if (isIn) {
+                                    const existing = Array.isArray(cur.value)
+                                      ? (cur.value as (string | number)[])
+                                      : [];
+                                    const exists = existing.some((v) => String(v) === String(preset.value));
+                                    if (exists && preventEmptySet && existing.length <= 1) {
+                                      return cur;
+                                    }
+                                    const nextVals = exists
+                                      ? existing.filter((v) => String(v) !== String(preset.value))
+                                      : [...existing, preset.value];
+                                    return { ...cur, value: nextVals };
+                                  }
+                                  return { ...cur, value: preset.value };
+                                },
+                                true,
+                              );
+                            };
 
                             return (
                               <div
@@ -547,7 +598,7 @@ export function ExpressionEditor({
                                   hasNextInGroup && "mb-2.5 md:mb-0",
                                 )}
                               >
-                                {/* Column 1: Field (+ dynamic header/query key + optional String transform) + vertical AND connector */}
+                                {/* Column 1: Field (+ inline HelpPopover + optional String transform + dynamic key) */}
                                 <div className="flex flex-col">
                                   <span className="mb-1 text-[11px] font-medium text-slate-500 md:hidden dark:text-slate-400">
                                     Field
@@ -561,18 +612,24 @@ export function ExpressionEditor({
                                       ariaLabel="Condition field"
                                       onChange={(nextField) =>
                                         mutateLeaf(gIdx, lIdx, (cur) =>
-                                          changeLeafField(cur, nextField, outboundWebhooks),
+                                          changeLeafField(cur, nextField, dynamicSources),
                                         )
                                       }
                                       className="min-w-0 flex-1"
                                       menuClassName="min-w-[290px]"
                                     />
+                                    {fieldDef.tooltip && (
+                                      <HelpPopover
+                                        text={fieldDef.tooltip}
+                                        label={`${fieldDef.label} details`}
+                                      />
+                                    )}
                                     {showTransform && (
                                       <TransformPicker
                                         value={(lf.transform || "") as TransformName}
                                         onChange={(nextT) =>
                                           mutateLeaf(gIdx, lIdx, (cur) =>
-                                            changeLeafTransform(cur, nextT, outboundWebhooks),
+                                            changeLeafTransform(cur, nextT, dynamicSources),
                                           )
                                         }
                                       />
@@ -602,7 +659,7 @@ export function ExpressionEditor({
                                               false,
                                             );
                                           }}
-                                          placeholder={isHeaderLeaf ? "x_event" : "action"}
+                                          placeholder={isHeaderLeaf ? "Header key" : "Parameter key"}
                                           className="h-7 min-w-0 flex-1 rounded-md border border-slate-300/90 bg-white px-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                                         />
                                       </div>
@@ -611,16 +668,6 @@ export function ExpressionEditor({
                                           Sensitive header stripped on ingress; cannot be matched.
                                         </p>
                                       )}
-                                    </div>
-                                  )}
-
-                                  {fieldDef.tooltip && (
-                                    <div
-                                      title={fieldDef.tooltip}
-                                      className="mt-1.5 flex items-start gap-1 text-[11px] text-slate-500 dark:text-slate-400"
-                                    >
-                                      <Info className="mt-0.5 h-3 w-3 shrink-0 text-blue-500 dark:text-blue-400" />
-                                      <span>{fieldDef.tooltip}</span>
                                     </div>
                                   )}
 
@@ -644,13 +691,13 @@ export function ExpressionEditor({
                                   <RuleSelect
                                     value={opKey}
                                     options={opOptions}
-                                    disabled={isBool}
+                                    disabled={operatorLocked}
                                     ariaLabel="Condition operator"
                                     onChange={(nextKey) => {
                                       const choice = opChoices.find((c) => c.key === nextKey);
                                       if (choice) {
                                         mutateLeaf(gIdx, lIdx, (cur) =>
-                                          changeLeafOperator(cur, choice, outboundWebhooks),
+                                          changeLeafOperator(cur, choice, dynamicSources),
                                         );
                                       }
                                     }}
@@ -658,7 +705,7 @@ export function ExpressionEditor({
                                   />
                                 </div>
 
-                                {/* Column 3: Value + helper hint / quick presets */}
+                                {/* Column 3: Value (+ Quick Pick when applicable) */}
                                 <div className={cn(hasNextInGroup && "md:pb-3.5")}>
                                   <span className="mb-1 block text-[11px] font-medium text-slate-500 md:hidden dark:text-slate-400">
                                     Value
@@ -680,6 +727,37 @@ export function ExpressionEditor({
                                       <span className="text-[13px] font-medium text-slate-700 dark:text-slate-300">
                                         {getBoolLeafValue(lf) ? "True" : "False"}
                                       </span>
+                                    </div>
+                                  ) : isPickOnly ? (
+                                    <div
+                                      role="group"
+                                      aria-label={`${fieldDef.label} value`}
+                                      className="flex min-h-9 flex-wrap items-center gap-1.5"
+                                    >
+                                      {pickOptions.map((preset) => {
+                                        const isActive = isIn
+                                          ? Array.isArray(lf.value) &&
+                                            lf.value.some((v) => String(v) === String(preset.value))
+                                          : String(lf.value) === String(preset.value);
+                                        return (
+                                          <button
+                                            key={String(preset.value)}
+                                            type="button"
+                                            aria-pressed={isActive}
+                                            title={preset.title}
+                                            onClick={() => applyPresetClick(preset, true)}
+                                            className={cn(
+                                              "inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/80",
+                                              isActive
+                                                ? "border-blue-500 bg-blue-50 text-blue-700 shadow-2xs dark:border-blue-500/70 dark:bg-blue-500/20 dark:text-blue-200"
+                                                : "border-slate-300/90 bg-white text-slate-600 hover:border-slate-400 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:bg-slate-900",
+                                            )}
+                                          >
+                                            {isIn && isActive && <Check className="h-3 w-3 shrink-0" />}
+                                            <span>{preset.label}</span>
+                                          </button>
+                                        );
+                                      })}
                                     </div>
                                   ) : isIn ? (
                                     <ValueTagInput
@@ -735,59 +813,40 @@ export function ExpressionEditor({
                                     </div>
                                   )}
 
-                                  {/* Contextual helper / preset chips below value */}
-                                  {(helperText || hasPresets) && (
-                                    <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-                                      {hasPresets ? (
-                                        <>
-                                          <span>Quick pick:</span>
-                                          {fieldDef.presets!.map((preset) => {
-                                            const isActive = isIn
-                                              ? Array.isArray(lf.value) &&
-                                                lf.value.some((v) => String(v) === String(preset.value))
-                                              : String(lf.value) === String(preset.value);
-                                            return (
-                                              <button
-                                                key={String(preset.value)}
-                                                type="button"
-                                                onClick={() =>
-                                                  mutateLeaf(
-                                                    gIdx,
-                                                    lIdx,
-                                                    (cur) => {
-                                                      if (isIn) {
-                                                        const existing = Array.isArray(cur.value)
-                                                          ? (cur.value as (string | number)[])
-                                                          : [];
-                                                        const exists = existing.some(
-                                                          (v) => String(v) === String(preset.value),
-                                                        );
-                                                        const nextVals = exists
-                                                          ? existing.filter((v) => String(v) !== String(preset.value))
-                                                          : [...existing, preset.value];
-                                                        return { ...cur, value: nextVals };
-                                                      }
-                                                      return { ...cur, value: preset.value };
-                                                    },
-                                                    true,
-                                                  )
-                                                }
-                                                className={cn(
-                                                  "cursor-pointer rounded border px-1.5 py-0.5 text-[11px] font-medium transition-colors",
-                                                  isActive
-                                                    ? "border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-500/40 dark:bg-blue-500/15 dark:text-blue-300"
-                                                    : "border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:border-slate-600",
-                                                )}
-                                              >
-                                                {preset.label}
-                                              </button>
-                                            );
-                                          })}
-                                        </>
-                                      ) : (
-                                        <span>{helperText}</span>
-                                      )}
+                                  {/* Quick Pick chips (or minimal Enter/comma hint for free-form set inputs) */}
+                                  {hasQuickPick ? (
+                                    <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                      <span>Quick Pick:</span>
+                                      {fieldDef.presets!.map((preset) => {
+                                        const isActive = isIn
+                                          ? Array.isArray(lf.value) &&
+                                            lf.value.some((v) => String(v) === String(preset.value))
+                                          : String(lf.value) === String(preset.value);
+                                        return (
+                                          <button
+                                            key={String(preset.value)}
+                                            type="button"
+                                            title={preset.title}
+                                            onClick={() => applyPresetClick(preset, false)}
+                                            className={cn(
+                                              "cursor-pointer rounded border px-1.5 py-0.5 text-[11px] font-medium transition-colors",
+                                              isActive
+                                                ? "border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-500/40 dark:bg-blue-500/15 dark:text-blue-300"
+                                                : "border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:border-slate-600",
+                                            )}
+                                          >
+                                            {preset.label}
+                                          </button>
+                                        );
+                                      })}
                                     </div>
+                                  ) : (
+                                    !isPickOnly &&
+                                    isIn && (
+                                      <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                                        Press Enter or comma to add
+                                      </div>
+                                    )
                                   )}
                                 </div>
 
@@ -904,7 +963,7 @@ export function ExpressionEditor({
                 onChange={(e) => onChangeExpression(e.target.value)}
                 rows={4}
                 spellCheck={false}
-                placeholder={rawPlaceholder}
+                placeholder="Enter wirefilter expression…"
                 className={cn(
                   "flex min-h-[116px] w-full rounded-lg border bg-slate-50/70 px-3.5 py-3 font-mono text-[13px] leading-relaxed text-slate-900 placeholder:text-slate-400 transition-colors focus-visible:bg-white focus-visible:outline-none focus-visible:ring-2 dark:bg-slate-950/90 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus-visible:bg-slate-950",
                   diagError

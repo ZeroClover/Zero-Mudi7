@@ -806,7 +806,7 @@ export function AutomationWebhooksPage() {
                   }
                 }}
                 required
-                placeholder="e.g. WAN Health Check"
+                placeholder="Webhook name"
               />
             </div>
             <div>
@@ -818,7 +818,7 @@ export function AutomationWebhooksPage() {
                   setOutRuleId(e.target.value.toLowerCase());
                 }}
                 required
-                placeholder="e.g. wan_check"
+                placeholder="Rule ID"
                 className="font-mono text-xs"
               />
               <p
@@ -869,7 +869,7 @@ export function AutomationWebhooksPage() {
             state={outURL}
             onChange={setOutURL}
             allowClear={false}
-            placeholder="https://hooks.example.com/notify"
+            placeholder="https://"
           />
 
           {outAuthType !== "basic" && (
@@ -918,7 +918,7 @@ export function AutomationWebhooksPage() {
               </Button>
             </div>
             {outSecretHeaders.length === 0 ? (
-              <p className="text-xs text-slate-500">No encrypted headers configured (e.g. X-API-Key).</p>
+              <p className="text-xs text-slate-500">No encrypted headers configured.</p>
             ) : (
               <div className="space-y-2">
                 {outSecretHeaders.map((sh, idx) => (
@@ -935,7 +935,7 @@ export function AutomationWebhooksPage() {
                           next[idx] = { ...sh, key: e.target.value };
                           setOutSecretHeaders(next);
                         }}
-                        placeholder="Header Name (e.g. X-API-Key)"
+                        placeholder="Header name"
                         className="h-8 flex-1 font-mono text-xs"
                       />
                       {sh.present ? (
@@ -1003,19 +1003,19 @@ export function AutomationWebhooksPage() {
               value={outHeadersText}
               onChange={(e) => setOutHeadersText(e.target.value)}
               rows={2}
-              placeholder="X-Source: mudi7"
+              placeholder="Header: Value"
             />
           </div>
 
           <div>
             <label className="mb-1 block text-xs text-slate-700 dark:text-slate-300">
-              Body Template (Optional JSON — empty sends context JSON for actions or empty body for probes)
+              Body Template (Optional JSON)
             </label>
             <Textarea
               value={outBodyTemplate}
               onChange={(e) => setOutBodyTemplate(e.target.value)}
               rows={3}
-              placeholder={'{"text":"[SIM {{cellular.active_slot}}] {{sms.body}}"}'}
+              placeholder="Optional JSON body template"
             />
           </div>
 
@@ -1056,7 +1056,7 @@ export function AutomationWebhooksPage() {
                 }
               }}
               required
-              placeholder="e.g. Home Assistant Trigger"
+              placeholder="Webhook name"
             />
           </div>
 
@@ -1069,7 +1069,7 @@ export function AutomationWebhooksPage() {
                 setInRuleId(e.target.value.toLowerCase());
               }}
               required
-              placeholder="e.g. home_assistant"
+              placeholder="Rule ID"
               className="font-mono text-xs"
             />
             <p

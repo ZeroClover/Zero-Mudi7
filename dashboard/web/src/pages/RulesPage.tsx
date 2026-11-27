@@ -84,14 +84,7 @@ export function RulesPage({
   const [isDNF, setIsDNF] = useState(true);
   const [diagError, setDiagError] = useState<DiagnosticError | null>(null);
   const [saveError, setSaveError] = useState("");
-  const [actions, setActions] = useState<ActionConfig[]>([
-    {
-      type: "exec_shell",
-      target: "router",
-      script: 'logger -t mudi-auto "sms_rule_matched slot=$SMS_SLOT id=$SMS_ID"',
-      timeout_seconds: 15,
-    },
-  ]);
+  const [actions, setActions] = useState<ActionConfig[]>([]);
   const [saving, setSaving] = useState(false);
 
   // Race-safe debounced parse & cron validation refs
@@ -466,14 +459,7 @@ export function RulesPage({
     setEditorMode("visual");
     setDiagError(null);
     setSaveError("");
-    setActions([
-      {
-        type: "exec_shell",
-        target: "router",
-        script: 'logger -t mudi-auto "sms_rule_matched slot=$SMS_SLOT id=$SMS_ID"',
-        timeout_seconds: 15,
-      },
-    ]);
+    setActions([]);
     setEditorOpen(true);
   };
 
@@ -723,6 +709,18 @@ export function RulesPage({
   };
 
   const emptyMSISDN = (cellularSnapshot?.slots || []).some((sl) => sl.iccid && !sl.msisdn);
+  const simNames = useMemo(() => {
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const sl of cellularSnapshot?.slots || []) {
+      const n = (sl.friendly_name || "").trim();
+      if (n && !seen.has(n)) {
+        seen.add(n);
+        names.push(n);
+      }
+    }
+    return names;
+  }, [cellularSnapshot]);
   const inboundById = useMemo(
     () => new Map(inboundWebhooks.map((w) => [w.id, w])),
     [inboundWebhooks],
@@ -757,6 +755,7 @@ export function RulesPage({
           sshCreds={creds}
           outboundWebhooks={outboundWebhooks}
           inboundWebhooks={inboundWebhooks}
+          simNames={simNames}
           onChangeRuleName={setRuleName}
           onChangeRuleEnabled={setRuleEnabled}
           onChangeRuleKind={handleRuleKindChange}
@@ -788,8 +787,7 @@ export function RulesPage({
             <div>
               <h2 className="text-base font-semibold">Automation Rules</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Triggered (Inbound SMS / Inbound Webhook) and Scheduled (5-field Extended Cron) rules powered by the Go
-                RE2 wirefilter engine.
+                Event-triggered (Inbound SMS / Inbound Webhook) and scheduled Cron automation rules.
               </p>
             </div>
             <Button size="sm" onClick={openNewRule}>
@@ -1002,7 +1000,7 @@ export function RulesPage({
                   <Input
                     value={dryWhRuleId}
                     onChange={(e) => setDryWhRuleId(e.target.value)}
-                    placeholder="e.g. home_assistant"
+                    placeholder="Webhook rule ID"
                     className="font-mono text-xs"
                   />
                 </div>
@@ -1023,7 +1021,7 @@ export function RulesPage({
                   <Input
                     value={dryWhContentType}
                     onChange={(e) => setDryWhContentType(e.target.value)}
-                    placeholder="application/json"
+                    placeholder="MIME media type"
                   />
                 </div>
               </div>
@@ -1032,7 +1030,7 @@ export function RulesPage({
                 <Input
                   value={dryWhQuery}
                   onChange={(e) => setDryWhQuery(e.target.value)}
-                  placeholder="action=switch&slot=2"
+                  placeholder="Query string"
                   className="font-mono text-xs"
                 />
               </div>
@@ -1106,7 +1104,7 @@ export function RulesPage({
                               [p.key]: { ...val, body: e.target.value },
                             }))
                           }
-                          placeholder='{"status":"ok"}'
+                          placeholder="Response body"
                           className="h-8 font-mono text-xs"
                         />
                       </div>
