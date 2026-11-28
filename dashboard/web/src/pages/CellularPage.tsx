@@ -448,7 +448,7 @@ export function CellularPage({
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <Signal className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-              Carrier QoS & AMBR ({snapshot?.qos?.rat || "Pending"})
+              Carrier QoS & AMBR
             </CardTitle>
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-xs">

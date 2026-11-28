@@ -54,7 +54,7 @@ Standalone containerized dashboard for the **GL.iNet GL-E5800 (Mudi 7)** 5G trav
 | `AUTH_DISABLED` | `false` | Set `true` behind an authenticating reverse proxy (disables browser login and UI password change; inbound webhooks still require Bearer token) |
 | `APP_SECRET_KEY` | — | Optional HKDF master key input; if unset, `/data/.master.key` (`0600`) is generated |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` (passwords, secrets, webhook URLs/tokens/bodies, subscriber IDs, phone numbers, and SMS bodies are redacted at all levels) |
-| `SWITCH_RECONNECT_GRACE_SECONDS` | `60` | Reconnect/verification grace window after `MANUAL_SWITCH` or `set_slot_type` |
+| `SWITCH_RECONNECT_GRACE_SECONDS` | `60` | Reconnect/verification grace window after SIM slot switch (`set_feature_config`) or `set_slot_type` |
 | `AUTOMATION_MAX_SMS_AGE` | `10m` | Maximum `Received` age for newly ingested SMS to trigger automation rules |
 | `SHELL_MAX_OUTPUT_BYTES` | `65536` | Per-stream (`stdout`/`stderr`) capture cap in bytes for `exec_shell` actions (audit still records total observed byte counts) |
 

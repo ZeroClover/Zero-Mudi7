@@ -2,8 +2,11 @@ package cellular
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -69,6 +72,139 @@ func (c *Collector) SwitchDataSIMAndWait(ctx context.Context, req SwitchSIMReque
 	}
 }
 
+func extractRPCError(raw []byte) string {
+	body := strings.TrimSpace(string(raw))
+	if body == "" {
+		return ""
+	}
+	idx := strings.IndexByte(body, '{')
+	if idx < 0 {
+		return ""
+	}
+	var env struct {
+		OK    *bool           `json:"ok"`
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body[idx:]), &env); err != nil {
+		return ""
+	}
+	if errRaw := strings.TrimSpace(string(env.Error)); errRaw != "" && errRaw != "null" && errRaw != `""` {
+		var s string
+		if json.Unmarshal(env.Error, &s) == nil && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+		var obj struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(env.Error, &obj) == nil && strings.TrimSpace(obj.Message) != "" {
+			return fmt.Sprintf("%s (code %d)", strings.TrimSpace(obj.Message), obj.Code)
+		}
+		return errRaw
+	}
+	if env.OK != nil && !*env.OK {
+		return "command returned ok=false"
+	}
+	return ""
+}
+
+func isSafeLocationID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// findFailoverLocationID extracts the modem-level failover location_id (e.g. "bcpu_p0133_v2c7c")
+// from `ubus call cellular.modem get_all_config '{"bus":"cpu"}'`.
+// Each slot_feature value is decoded independently so a non-object sibling never aborts discovery.
+func findFailoverLocationID(raw string) string {
+	var cfg struct {
+		SlotFeature map[string]json.RawMessage `json:"slot_feature"`
+	}
+	if err := parseSectionJSON(raw, &cfg); err != nil || len(cfg.SlotFeature) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(cfg.SlotFeature))
+	for k := range cfg.SlotFeature {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "bcpu_") || !isSafeLocationID(k) {
+			continue
+		}
+		var entry map[string]json.RawMessage
+		if json.Unmarshal(cfg.SlotFeature[k], &entry) != nil {
+			continue
+		}
+		if _, ok := entry["failover"]; ok {
+			return k
+		}
+	}
+	return ""
+}
+
+func buildSetCurrentSimCmd(locationID string, targetSlot int) (string, error) {
+	if !isSafeLocationID(locationID) {
+		return "", fmt.Errorf("invalid failover location_id %q", locationID)
+	}
+	type failoverPatch struct {
+		CurrentSim int `json:"current_sim"`
+	}
+	type featureData struct {
+		Failover failoverPatch `json:"failover"`
+	}
+	payload := struct {
+		LocationID string      `json:"location_id"`
+		Bus        string      `json:"bus"`
+		Data       featureData `json:"data"`
+	}{
+		LocationID: locationID,
+		Bus:        "cpu",
+		Data:       featureData{Failover: failoverPatch{CurrentSim: targetSlot}},
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return "ubus call cellular.modem set_feature_config " + shellSingleQuote(string(b)), nil
+}
+
+func (c *Collector) resolveFailoverLocationID(ctx context.Context) (string, error) {
+	c.mu.RLock()
+	locID := c.failoverLocationID
+	c.mu.RUnlock()
+	if locID != "" {
+		return locID, nil
+	}
+
+	const cmd = `ubus call cellular.modem get_all_config '{"bus":"cpu"}'`
+	// Read-only, idempotent query: use RunCommand so multi-path failover can retry on a healthy path.
+	out, errOut, err := c.connector.RunCommand(ctx, cmd, nil)
+	if err != nil {
+		return "", fmt.Errorf("get_all_config failed (%s): %w", string(errOut), err)
+	}
+	locID = findFailoverLocationID(string(out))
+	if locID == "" {
+		return "", fmt.Errorf("failover location_id not found in cellular.modem get_all_config")
+	}
+	c.mu.Lock()
+	c.failoverLocationID = locID
+	c.mu.Unlock()
+	return locID, nil
+}
+
 func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest, emitManualAudit bool) (<-chan SwitchOutcome, error) {
 	if !req.Confirmed {
 		return nil, fmt.Errorf("explicit confirmation is required before switching SIM slot")
@@ -95,10 +231,18 @@ func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest
 		dispatchCtx, dispatchCancel := context.WithTimeout(ctx, c.dispatchTimeout())
 		defer dispatchCancel()
 
+		// Resolve location_id before any router mutation so a discovery error cannot leave
+		// slot_priority partially modified.
+		locID, locErr := c.resolveFailoverLocationID(dispatchCtx)
+		if locErr != nil {
+			return locErr
+		}
+
 		if req.PinPriority {
 			prioCmd := fmt.Sprintf(`ubus call cellular.modem set_slot_priority_config '{"bus":"cpu","slot_priority":[%d,%d]}'`,
 				req.TargetSlot, otherSlot)
-			if _, errOut, err := c.connector.RunCommandNoRetry(dispatchCtx, prioCmd, nil); err != nil {
+			prioOut, errOut, err := c.connector.RunCommandNoRetry(dispatchCtx, prioCmd, nil)
+			if err != nil {
 				if isSwitchTransportUncertain(err) {
 					if logger != nil {
 						logger.Warn("set_slot_priority_config lost ssh transport; entering reconnect grace window", "target_slot", req.TargetSlot)
@@ -107,7 +251,10 @@ func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest
 				}
 				return fmt.Errorf("set_slot_priority_config failed (%s): %w", string(errOut), err)
 			}
-			// Check whether priority pinning already switched active data bearer before dispatching MANUAL_SWITCH.
+			if rpcErr := extractRPCError(prioOut); rpcErr != "" {
+				return fmt.Errorf("set_slot_priority_config failed: %s", rpcErr)
+			}
+			// Check whether priority pinning already switched active data bearer before dispatching set_feature_config.
 			checkCmd := fmt.Sprintf(`echo "===MS==="; ubus call cellular.modem status "{}"; echo "===CM==="; ubus call cellular.cm cm_get_status '{"bus":"cpu","slot":%d}'`, req.TargetSlot)
 			checkOut, _, checkErr := c.connector.RunCommandNoRetry(dispatchCtx, checkCmd, nil)
 			if checkErr != nil {
@@ -134,22 +281,36 @@ func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest
 				if len(ms.Modems) > 0 && len(cm.CMs) > 0 &&
 					ms.Modems[0].CurrentSimSlot == req.TargetSlot && cm.CMs[0].Status == 7 {
 					if logger != nil {
-						logger.Info("priority pinning already switched active slot; skipping redundant MANUAL_SWITCH", "target_slot", req.TargetSlot)
+						logger.Info("priority pinning already switched active slot; skipping redundant SIM switch", "target_slot", req.TargetSlot)
 					}
 					return nil
 				}
 			}
 		}
-		switchCmd := fmt.Sprintf(`ubus call cellular.failover switch_event '{"event":"MANUAL_SWITCH","slot":%d,"bus":"cpu"}'`, req.TargetSlot)
-		if _, errOut, err := c.connector.RunCommandNoRetry(dispatchCtx, switchCmd, nil); err != nil {
+
+		// Deep-merge only failover.current_sim via cellular.modem set_feature_config.
+		// This works identically whether automatic failover (enable_switch) is enabled or disabled
+		// without overwriting enable_switch, esim2_enable, slot_type, or timing settings.
+		switchCmd, marshalErr := buildSetCurrentSimCmd(locID, req.TargetSlot)
+		if marshalErr != nil {
+			return fmt.Errorf("build set_feature_config command: %w", marshalErr)
+		}
+		out, errOut, err := c.connector.RunCommandNoRetry(dispatchCtx, switchCmd, nil)
+		if err != nil {
 			if isSwitchTransportUncertain(err) {
 				// WAN disconnects before SSH exit status returns still enter the reconnect grace window.
 				if logger != nil {
-					logger.Warn("manual switch command lost ssh transport; entering reconnect grace window", "target_slot", req.TargetSlot)
+					logger.Warn("set_feature_config SIM switch lost ssh transport; entering reconnect grace window", "target_slot", req.TargetSlot)
 				}
 				return nil
 			}
-			return fmt.Errorf("MANUAL_SWITCH failed (%s): %w", string(errOut), err)
+			return fmt.Errorf("set_feature_config SIM switch failed (%s): %w", string(errOut), err)
+		}
+		if rpcErr := extractRPCError(out); rpcErr != "" {
+			c.mu.Lock()
+			c.failoverLocationID = ""
+			c.mu.Unlock()
+			return fmt.Errorf("set_feature_config SIM switch failed: %s", rpcErr)
 		}
 		return nil
 	})

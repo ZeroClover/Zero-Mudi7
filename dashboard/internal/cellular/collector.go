@@ -30,6 +30,7 @@ echo "===TRAFFIC==="; ubus call cellular.collect get_traffic '{"bus":"cpu"}'
 echo "===WAN_SPEED==="; ubus call gl-clients get_wan_speed "{}"
 echo "===IFACE_MODEM==="; ubus call network.interface.modem_cpu status "{}"
 echo "===FAILOVER==="; ubus call gl-session call '{"module":"modem","func":"get_slot_failover_config","params":{"bus":"cpu"}}'
+echo "===MODEM_CONFIG==="; ubus call cellular.modem get_all_config '{"bus":"cpu"}' || true
 `
 
 // Collector maintains cached cellular telemetry, signal history, QoS, and eSIM status.
@@ -48,6 +49,7 @@ type Collector struct {
 	lastSlot              int
 	lastRAT               string
 	bearerEpoch           uint64
+	failoverLocationID    string
 	switchDispatchTimeout time.Duration
 	history               map[int][]SignalSample
 	qos                   *QoSInfo
@@ -261,13 +263,15 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 		return nil, err
 	}
 
-	snap, err := ParseFastBatch(string(out), 24, time.Now().UTC())
+	rawOut := string(out)
+	snap, err := ParseFastBatch(rawOut, 24, time.Now().UTC())
 	if err != nil {
 		c.mu.Lock()
 		c.lastPollFailed = true
 		c.mu.Unlock()
 		return nil, err
 	}
+	discoveredLocID := findFailoverLocationID(splitSections(rawOut)["MODEM_CONFIG"])
 
 	c.registerSensitiveStrings(snap)
 
@@ -275,6 +279,9 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 	var needESIM bool
 
 	c.mu.Lock()
+	if discoveredLocID != "" {
+		c.failoverLocationID = discoveredLocID
+	}
 	// Append primary-cell radio samples to bounded ring buffer per slot
 	for i := range snap.Slots {
 		sl := &snap.Slots[i]
@@ -314,7 +321,7 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 	} else if c.qos != nil && c.qosSlot == snap.CurrentSimSlot {
 		snap.QoS = c.qos
 		for i := range snap.Slots {
-			if snap.Slots[i].ActiveData && snap.Slots[i].APN == "" && c.qos.APN != "" {
+			if snap.Slots[i].ActiveData && snap.Slots[i].APN == "" && c.qos.APN != "" && !strings.EqualFold(c.qos.APN, "ims") {
 				snap.Slots[i].APN = c.qos.APN
 			}
 		}

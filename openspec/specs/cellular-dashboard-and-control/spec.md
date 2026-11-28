@@ -43,12 +43,16 @@ The system SHALL display serving cell and all aggregated component carriers (`PC
 - **THEN** the dashboard displays `PCC` (`n41 60 MHz`) and both `SCC` legs (`n28 30 MHz`, `n41 100 MHz`) with total aggregated bandwidth (`190 MHz`) and renders every `-32768` metric field as `N/A`
 
 ### Requirement: Manual Data SIM Slot Switching Under Failover Mode
-The system SHALL display current Failover configuration (`enable_switch` and `slot_priority`), warn the user before switching if the target slot is unregistered or missing a SIM, and allow manually switching the active data session between `Slot 1` and `Slot 2` even while automatic Failover is enabled, offering both a manual switch (`MANUAL_SWITCH`) and an option to simultaneously update `slot_priority` to make the target slot primary, gated by explicit user confirmation in the UI.
+The system SHALL display current Failover configuration (`enable_switch` and `slot_priority`), warn the user before switching if the target slot is unregistered or missing a SIM, and allow manually switching the active data session between `Slot 1` and `Slot 2` regardless of whether automatic Failover (`enable_switch`) is enabled or disabled—deep-merging only `data.failover.current_sim` via `cellular.modem set_feature_config` (using the dynamically discovered modem `location_id`, preserving `enable_switch`, `esim2_enable`, `slot_type`, and timing settings, because `cellular.failover switch_event` `MANUAL_SWITCH` rejects requests with `failed to push event` whenever `enable_switch = false`)—with an option to simultaneously update `slot_priority` to make the target slot primary, gated by explicit user confirmation in the UI.
 
 #### Scenario: Manual switch to standby SIM while Failover is enabled without changing priority
-- **WHEN** automatic Failover is enabled with `slot_priority = [2, 1]` on active `Slot 2`, and the user confirms switching to registered `Slot 1` without pinning priority
-- **THEN** the system dispatches `MANUAL_SWITCH` for `Slot 1`, displays live dial transition states until `Slot 1` becomes active (`cm_get_status = 7`), and preserves `slot_priority = [2, 1]`
+- **WHEN** automatic Failover is enabled (`enable_switch = true`) with `slot_priority = [2, 1]` on active `Slot 2`, and the user confirms switching to registered `Slot 1` without pinning priority
+- **THEN** the system dispatches `cellular.modem set_feature_config` updating only `failover.current_sim = 1`, displays live dial transition states until `Slot 1` becomes active (`cm_get_status = 7`), and preserves `enable_switch = true`, `slot_priority = [2, 1]`, and existing `esim2_enable` / `slot_type` settings
+
+#### Scenario: Manual switch to standby SIM while Failover is disabled
+- **WHEN** automatic Failover is disabled (`enable_switch = false`) on active `Slot 2`, and the user confirms switching to registered `Slot 1`
+- **THEN** the system dispatches `cellular.modem set_feature_config` updating only `failover.current_sim = 1`, displays live dial transition states until `Slot 1` becomes active (`cm_get_status = 7`), and preserves `enable_switch = false` and existing `esim2_enable` / `slot_type` settings
 
 #### Scenario: Manual switch with priority pinning updates primary slot order
 - **WHEN** automatic Failover is enabled with `slot_priority = [2, 1]` and the user confirms switching to `Slot 1` with priority pinning selected
-- **THEN** the system updates `slot_priority` to `[1, 2]`, dispatches `MANUAL_SWITCH` for `Slot 1` if not already switched by priority update, and verifies `Slot 1` becomes the active data slot
+- **THEN** the system updates `slot_priority` to `[1, 2]`, dispatches `cellular.modem set_feature_config` (`failover.current_sim = 1`) if not already switched by priority update, and verifies `Slot 1` becomes the active data slot

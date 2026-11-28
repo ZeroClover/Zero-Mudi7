@@ -101,12 +101,58 @@ func TestQoSAndESIMParsers(t *testing.T) {
 		t.Fatalf("unexpected 5G SA QoS: %+v", sa)
 	}
 
-	// LTE / NSA raw AMBR fallback
+	// LTE / NSA Kbps decoding & multi-APN IMS filtering
 	lte := ParseQNWINFO(`+QNWINFO: "FDD LTE","00101","LTE BAND 3",1300`)
 	ParseLTEQoSInto(`+QNWCFG: "lte_qos",1,"data",9`, &lte)
 	ParseLTEAMBRInto(`+QNWCFG: "lte_ambr","data",300000,150000`, &lte)
-	if lte.RAT != "LTE" || *lte.QCI != 9 || lte.AMBRLabel != "APN-AMBR" || *lte.AMBRDownloadRaw != 300000 {
+	if lte.RAT != "LTE" || *lte.QCI != 9 || lte.AMBRLabel != "APN-AMBR" || *lte.AMBRDownloadRaw != 300000 || lte.AMBRDownload != "300 Mbps" || lte.AMBRUpload != "150 Mbps" {
 		t.Fatalf("unexpected LTE QoS: %+v", lte)
+	}
+
+	// Real-device multi-APN LTE output: skip "ims" even when listed first and format fractional Mbps
+	lteMulti := ParseQNWINFO(`+QNWINFO: "TDD LTE","46000","LTE BAND 41",40936`)
+	ParseLTEQoSInto("+QNWCFG: \"lte_qos\",6,\"ims\",5\n+QNWCFG: \"lte_qos\",5,\"cmhk\",9\nOK", &lteMulti)
+	ParseLTEAMBRInto("+QNWCFG: \"lte_ambr\",\"ims\",256,256\n+QNWCFG: \"lte_ambr\",\"cmhk\",1668640,4302640\nOK", &lteMulti)
+	if lteMulti.RAT != "LTE" || lteMulti.Duplex != "TDD" || lteMulti.APN != "cmhk" || *lteMulti.QCI != 9 || lteMulti.AMBRDownload != "1668.64 Mbps" || lteMulti.AMBRUpload != "4302.64 Mbps" {
+		t.Fatalf("unexpected multi-APN LTE QoS: %+v", lteMulti)
+	}
+
+	// Sub-1000 Kbps LTE AMBR on a non-IMS data APN formats as Kbps
+	lteLow := ParseQNWINFO(`+QNWINFO: "TDD LTE","46000","LTE BAND 41",40936`)
+	ParseLTEQoSInto(`+QNWCFG: "lte_qos",5,"iot",9`, &lteLow)
+	ParseLTEAMBRInto(`+QNWCFG: "lte_ambr","iot",256,128`, &lteLow)
+	if lteLow.APN != "iot" || *lteLow.QCI != 9 || lteLow.AMBRDownload != "256 Kbps" || lteLow.AMBRUpload != "128 Kbps" {
+		t.Fatalf("unexpected sub-1000 Kbps LTE AMBR: %+v", lteLow)
+	}
+
+	// IMS-only LTE and NR5G responses must never be published as data bearer QoS/AMBR
+	lteIMSOnly := ParseQNWINFO(`+QNWINFO: "TDD LTE","46000","LTE BAND 41",40936`)
+	ParseLTEQoSInto(`+QNWCFG: "lte_qos",6,"ims",5`, &lteIMSOnly)
+	ParseLTEAMBRInto(`+QNWCFG: "lte_ambr","ims",256,256`, &lteIMSOnly)
+	if lteIMSOnly.APN != "" || lteIMSOnly.QCI != nil || lteIMSOnly.AMBRDownload != "" || lteIMSOnly.AMBRUpload != "" {
+		t.Fatalf("expected IMS-only LTE response to leave data QoS/AMBR empty, got %+v", lteIMSOnly)
+	}
+
+	// Cross-APN / IMS AMBR mismatch: if QoS matched "cmhk" but AMBR lacks "cmhk", AMBR stays empty
+	lteMismatch := ParseQNWINFO(`+QNWINFO: "TDD LTE","46000","LTE BAND 41",40936`)
+	ParseLTEQoSInto("+QNWCFG: \"lte_qos\",5,\"cmhk\",9\n+QNWCFG: \"lte_qos\",6,\"ims\",5\nOK", &lteMismatch)
+	ParseLTEAMBRInto("+QNWCFG: \"lte_ambr\",\"ims\",256,256\n+QNWCFG: \"lte_ambr\",\"other\",500000,250000\nOK", &lteMismatch)
+	if lteMismatch.APN != "cmhk" || *lteMismatch.QCI != 9 || lteMismatch.AMBRDownload != "" || lteMismatch.AMBRUpload != "" {
+		t.Fatalf("expected mismatched/IMS AMBR not to leak onto cmhk data bearer, got %+v", lteMismatch)
+	}
+
+	// Multi-APN 5G SA prefers non-IMS data APN even when IMS appears first, and ignores mismatched AMBR
+	saMulti := ParseQNWINFO(`+QNWINFO: "TDD NR5G","46000","NR5G BAND 41",533070`)
+	ParseNR5GQoSInto("+QNWCFG: \"nr5g_qos\",1,\"ims\",1,5\n+QNWCFG: \"nr5g_qos\",2,\"cmhk\",1,8\nOK", &saMulti)
+	ParseNR5GAMBRInto("+QNWCFG: \"nr5g_ambr\",\"ims\",1,256,1,256\n+QNWCFG: \"nr5g_ambr\",\"cmhk\",6,4000,6,4000\nOK", &saMulti)
+	if saMulti.APN != "cmhk" || *saMulti.FiveQI != 8 || saMulti.AMBRDownload != "4000 Mbps" {
+		t.Fatalf("unexpected multi-APN 5G SA QoS: %+v", saMulti)
+	}
+	saMismatch := ParseQNWINFO(`+QNWINFO: "TDD NR5G","46000","NR5G BAND 41",533070`)
+	ParseNR5GQoSInto("+QNWCFG: \"nr5g_qos\",2,\"cmhk\",1,8\nOK", &saMismatch)
+	ParseNR5GAMBRInto("+QNWCFG: \"nr5g_ambr\",\"ims\",1,256,1,256\nOK", &saMismatch)
+	if saMismatch.APN != "cmhk" || *saMismatch.FiveQI != 8 || saMismatch.AMBRDownload != "" || saMismatch.AMBRUpload != "" {
+		t.Fatalf("expected IMS-only NR5G AMBR not to leak onto cmhk data bearer, got %+v", saMismatch)
 	}
 
 	// Empty standby AT response
@@ -220,7 +266,7 @@ func TestControlSwitchSIMAndStandbySlotType(t *testing.T) {
 							}
 							mu.Lock()
 							recordedCmds = append(recordedCmds, payload.Cmd)
-							if strings.Contains(payload.Cmd, "MANUAL_SWITCH") && strings.Contains(payload.Cmd, `"slot":2`) {
+							if strings.Contains(payload.Cmd, "set_feature_config") && strings.Contains(payload.Cmd, `"current_sim":2`) {
 								activeSlot = 2
 							}
 							if strings.Contains(payload.Cmd, "set_slot_type") && strings.Contains(payload.Cmd, `"type":1`) {
@@ -241,6 +287,10 @@ func TestControlSwitchSIMAndStandbySlotType(t *testing.T) {
 								resp = "===PROFILE_INFO===\n{\"result\":{\"eid\":\"8904\",\"profile_list\":[]}}\n===LPA_INFO2===\n"
 							case strings.Contains(payload.Cmd, "===MODEM_INFO==="):
 								resp = synthetic3CCBatch
+							case strings.Contains(payload.Cmd, "get_all_config"):
+								resp = `{"slot_feature":{"s1_bcpu_p0133_v2c7c":{"network_mode":"NR5G"},"bcpu_p0133_v2c7c":{"failover":{"enable_switch":true,"current_sim":1}}}}`
+							case strings.Contains(payload.Cmd, "set_feature_config"):
+								resp = `{"ok":true,"changed":true}`
 							}
 							_, _ = ch.Write([]byte(resp))
 							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
@@ -320,7 +370,7 @@ func TestControlSwitchSIMAndStandbySlotType(t *testing.T) {
 		}
 	}
 	if !gotSwitchEvent {
-		t.Fatal("expected MANUAL_SWITCH completion event")
+		t.Fatal("expected SIM switch completion event")
 	}
 
 	mu.Lock()
@@ -329,8 +379,8 @@ func TestControlSwitchSIMAndStandbySlotType(t *testing.T) {
 	if !strings.Contains(joined, `set_slot_priority_config '{"bus":"cpu","slot_priority":[2,1]}'`) {
 		t.Fatalf("expected set_slot_priority_config payload, got:\n%s", joined)
 	}
-	if !strings.Contains(joined, `switch_event '{"event":"MANUAL_SWITCH","slot":2,"bus":"cpu"}'`) {
-		t.Fatalf("expected MANUAL_SWITCH payload, got:\n%s", joined)
+	if !strings.Contains(joined, `set_feature_config '{"location_id":"bcpu_p0133_v2c7c","bus":"cpu","data":{"failover":{"current_sim":2}}}'`) {
+		t.Fatalf("expected set_feature_config SIM switch payload, got:\n%s", joined)
 	}
 }
 
@@ -459,7 +509,7 @@ func TestPinPriorityTransportDropSkipRedundantSwitchAndSupersededOutcome(t *test
 									return
 								}
 							}
-							if strings.Contains(p.Cmd, "MANUAL_SWITCH") && strings.Contains(p.Cmd, `"slot":2`) {
+							if strings.Contains(p.Cmd, "set_feature_config") && strings.Contains(p.Cmd, `"current_sim":2`) {
 								activeSlot = 2
 							}
 							cur := activeSlot
@@ -471,6 +521,10 @@ func TestPinPriorityTransportDropSkipRedundantSwitchAndSupersededOutcome(t *test
 								resp = "===MS===\n{\"modems\":[{\"current_sim_slot\":" + strconv.Itoa(cur) + "}]}\n===CM===\n{\"cms\":[{\"slot\":" + strconv.Itoa(cur) + ",\"status\":7}]}\n"
 							case strings.Contains(p.Cmd, "===MODEM_INFO==="):
 								resp = synthetic3CCBatch
+							case strings.Contains(p.Cmd, "get_all_config"):
+								resp = `{"slot_feature":{"bcpu_p0133_v2c7c":{"failover":{"enable_switch":true,"current_sim":1}}}}`
+							case strings.Contains(p.Cmd, "set_feature_config"):
+								resp = `{"ok":true,"changed":true}`
 							}
 							if resp != "" {
 								_, _ = ch.Write([]byte(resp))
@@ -513,7 +567,7 @@ func TestPinPriorityTransportDropSkipRedundantSwitchAndSupersededOutcome(t *test
 	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
 	col := NewCollector(conn, sched, broker, red)
 
-	// 1. If set_slot_priority_config already switched active slot -> skip redundant MANUAL_SWITCH
+	// 1. If set_slot_priority_config already switched active slot -> skip redundant set_feature_config
 	pinAutoSwitches.Store(true)
 	out1, err := col.SwitchDataSIMAndWait(context.Background(), SwitchSIMRequest{TargetSlot: 2, PinPriority: true, Confirmed: true})
 	if err != nil || !out1.OK {
@@ -521,9 +575,9 @@ func TestPinPriorityTransportDropSkipRedundantSwitchAndSupersededOutcome(t *test
 	}
 	mu.Lock()
 	for _, cmd := range recorded {
-		if strings.Contains(cmd, "MANUAL_SWITCH") {
+		if strings.Contains(cmd, "set_feature_config") {
 			mu.Unlock()
-			t.Fatalf("expected redundant MANUAL_SWITCH to be skipped when priority pin activated target slot")
+			t.Fatalf("expected redundant set_feature_config to be skipped when priority pin activated target slot")
 		}
 	}
 	recorded = nil
@@ -650,6 +704,9 @@ func TestSwitchDispatchBoundedWithoutCallerDeadline(t *testing.T) {
 	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
 	col := NewCollector(conn, sched, broker, red)
 	col.SetSwitchDispatchTimeout(150 * time.Millisecond)
+	col.mu.Lock()
+	col.failoverLocationID = "bcpu_p0133_v2c7c"
+	col.mu.Unlock()
 
 	start := time.Now()
 	if err := col.SwitchDataSIM(context.Background(), SwitchSIMRequest{TargetSlot: 2, Confirmed: true}); err != nil {
@@ -783,11 +840,11 @@ func TestPollSlowQoSDiscardsStaleResultOnBearerChange(t *testing.T) {
 	}
 	close(releaseSlot1)
 
-	// PollSlowQoS must discard Slot 1's NR5G-SA / 4000 Mbps result and re-poll Slot 2's LTE / 500 (raw)
+	// PollSlowQoS must discard Slot 1's NR5G-SA / 4000 Mbps result and re-poll Slot 2's LTE / 500 Kbps
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		snap := col.CurrentSnapshot(24)
-		if snap.QoS != nil && snap.QoS.RAT == "LTE" && snap.QoS.AMBRDownload == "500 (raw)" {
+		if snap.QoS != nil && snap.QoS.RAT == "LTE" && snap.QoS.AMBRDownload == "500 Kbps" {
 			return
 		}
 		if snap.QoS != nil && snap.QoS.RAT == "NR5G-SA" {
@@ -924,7 +981,7 @@ func TestPollSlowQoSSkipsBeforeFirstBearerDiscoveryAndPreventsWrongSlotQoS(t *te
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		cur := col.CurrentSnapshot(24)
-		if cur.QoS != nil && cur.QoS.RAT == "LTE" && cur.QoS.AMBRDownload == "500 (raw)" {
+		if cur.QoS != nil && cur.QoS.RAT == "LTE" && cur.QoS.AMBRDownload == "500 Kbps" {
 			return
 		}
 		if cur.QoS != nil && cur.QoS.RAT == "NR5G-SA" {
@@ -933,4 +990,539 @@ func TestPollSlowQoSSkipsBeforeFirstBearerDiscoveryAndPreventsWrongSlotQoS(t *te
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for slot-2 LTE QoS, final snap=%+v", col.CurrentSnapshot(24))
+}
+
+func TestPollSlowQoSRecoversFromInitialIMSOnlyOnEmptySIMAPN(t *testing.T) {
+	var dataPDNUp atomic.Bool
+
+	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer func() { _ = nc.Close() }()
+				_, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for nch := range chans {
+					ch, reqs2, _ := nch.Accept()
+					go func() {
+						defer func() { _ = ch.Close() }()
+						for r := range reqs2 {
+							if r.Type != "exec" {
+								if r.WantReply {
+									_ = r.Reply(false, nil)
+								}
+								continue
+							}
+							var p struct{ Cmd string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if r.WantReply {
+								_ = r.Reply(true, nil)
+							}
+							var resp string
+							switch {
+							case strings.Contains(p.Cmd, "===MODEM_INFO==="):
+								resp = "===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":false,\"current_sim_slot\":2}]}\n" +
+									"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7,\"type\":0,\"technology\":5,\"apn\":\"cmhk\"},{\"slot\":2,\"iccid\":\"89010000000000000002\",\"status\":7,\"type\":0,\"technology\":4,\"apn\":\"\"}]}\n" +
+									"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+15550100001\"},{\"slot\":2,\"phone_number\":\"+15550100002\"}]}\n" +
+									"===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":2}}\n"
+							case strings.Contains(p.Cmd, "AT+QNWINFO"):
+								resp = `+QNWINFO: "TDD LTE","46000","LTE BAND 41",40936`
+							case strings.Contains(p.Cmd, "lte_qos"):
+								if dataPDNUp.Load() {
+									resp = "+QNWCFG: \"lte_qos\",6,\"ims\",5\n+QNWCFG: \"lte_qos\",5,\"cmhk\",9\nOK"
+								} else {
+									resp = "+QNWCFG: \"lte_qos\",6,\"ims\",5\nOK"
+								}
+							case strings.Contains(p.Cmd, "lte_ambr"):
+								if dataPDNUp.Load() {
+									resp = "+QNWCFG: \"lte_ambr\",\"ims\",256,256\n+QNWCFG: \"lte_ambr\",\"cmhk\",1668640,4302640\nOK"
+								} else {
+									resp = "+QNWCFG: \"lte_ambr\",\"ims\",256,256\nOK"
+								}
+							}
+							if resp != "" {
+								_, _ = ch.Write([]byte(resp))
+							}
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	vault, _ := crypto.InitVault(dir, "ims-latch-test")
+	sqlDB, _ := db.Open(dir, vault)
+	defer func() { _ = sqlDB.Close() }()
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.DefaultConnectorConfig(10))
+	_, _ = conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
+	col := NewCollector(conn, sched, broker, red)
+
+	// Phase 1: Slot 2 has empty SIM_STATUS.apn and only IMS is registered in AT QoS/AMBR.
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	qos1, err := col.PollSlowQoS(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qos1.APN != "" || qos1.QCI != nil || qos1.AMBRDownload != "" || qos1.AMBRUpload != "" {
+		t.Fatalf("expected IMS-only phase to leave data QoS/AMBR empty, got %+v", qos1)
+	}
+	snap1, err := col.PollFast(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap1.Slots[1].APN != "" {
+		t.Fatalf("expected Slot 2 APN not to latch onto ims, got %q", snap1.Slots[1].APN)
+	}
+
+	// Phase 2: Internet PDN ("cmhk") comes up alongside "ims"; subsequent poll must pick "cmhk".
+	dataPDNUp.Store(true)
+	qos2, err := col.PollSlowQoS(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qos2.APN != "cmhk" || qos2.QCI == nil || *qos2.QCI != 9 || qos2.AMBRDownload != "1668.64 Mbps" || qos2.AMBRUpload != "4302.64 Mbps" {
+		t.Fatalf("expected data PDN recovery to report cmhk QCI 9 and 1668.64/4302.64 Mbps, got %+v", qos2)
+	}
+	snap2, err := col.PollFast(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap2.Slots[1].APN != "cmhk" {
+		t.Fatalf("expected Slot 2 APN backfill to report cmhk once data PDN is up, got %q", snap2.Slots[1].APN)
+	}
+}
+
+func TestPollSlowQoSRejectsMismatchedAPNWhenActiveAPNKnown(t *testing.T) {
+	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer func() { _ = nc.Close() }()
+				_, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for nch := range chans {
+					ch, reqs2, _ := nch.Accept()
+					go func() {
+						defer func() { _ = ch.Close() }()
+						for r := range reqs2 {
+							if r.Type != "exec" {
+								if r.WantReply {
+									_ = r.Reply(false, nil)
+								}
+								continue
+							}
+							var p struct{ Cmd string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if r.WantReply {
+								_ = r.Reply(true, nil)
+							}
+							var resp string
+							switch {
+							case strings.Contains(p.Cmd, "===MODEM_INFO==="):
+								resp = "===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":false,\"current_sim_slot\":1}]}\n" +
+									"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7,\"type\":0,\"technology\":4,\"apn\":\"cmhk\"}]}\n" +
+									"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"+15550100001\"}]}\n" +
+									"===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":1}}\n"
+							case strings.Contains(p.Cmd, "AT+QNWINFO"):
+								resp = `+QNWINFO: "TDD LTE","46000","LTE BAND 41",40936`
+							case strings.Contains(p.Cmd, "lte_qos"):
+								resp = "+QNWCFG: \"lte_qos\",6,\"ims\",5\nOK"
+							case strings.Contains(p.Cmd, "lte_ambr"):
+								resp = `+QNWCFG: "lte_ambr","enterprise",500000,250000`
+							}
+							if resp != "" {
+								_, _ = ch.Write([]byte(resp))
+							}
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	vault, _ := crypto.InitVault(dir, "known-apn-test")
+	sqlDB, _ := db.Open(dir, vault)
+	defer func() { _ = sqlDB.Close() }()
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.DefaultConnectorConfig(10))
+	_, _ = conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
+	col := NewCollector(conn, sched, broker, red)
+
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	qos, err := col.PollSlowQoS(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qos.APN != "" || qos.QCI != nil || qos.AMBRDownload != "" || qos.AMBRUpload != "" {
+		t.Fatalf("expected non-matching enterprise AMBR not to attach under known active APN cmhk, got %+v", qos)
+	}
+}
+
+func TestSwitchDataSIMViaSetFeatureConfig(t *testing.T) {
+	var mu sync.Mutex
+	var recorded []string
+	activeSlot := 2
+	slotMapCurrentSim := 2
+	currentLocID := "bcpu_p0133_v2c7c"
+	failNextSet := false
+	failNextPrio := false
+	failNextDiscovery := false
+	failNextModemConfig := false
+	holdNextSlot1Settle := false
+
+	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer func() { _ = nc.Close() }()
+				_, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for nch := range chans {
+					ch, reqs2, _ := nch.Accept()
+					go func() {
+						defer func() { _ = ch.Close() }()
+						for r := range reqs2 {
+							if r.Type != "exec" {
+								if r.WantReply {
+									_ = r.Reply(false, nil)
+								}
+								continue
+							}
+							var p struct{ Cmd string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if r.WantReply {
+								_ = r.Reply(true, nil)
+							}
+							mu.Lock()
+							recorded = append(recorded, p.Cmd)
+							curSlot := activeSlot
+							loc := currentLocID
+							var resp string
+							switch {
+							case strings.Contains(p.Cmd, "===MODEM_INFO==="):
+								if failNextModemConfig {
+									failNextModemConfig = false
+									resp = synthetic3CCBatch + "\n===MODEM_CONFIG===\nCommand failed: Not found\n"
+								} else {
+									resp = synthetic3CCBatch + "\n===MODEM_CONFIG===\n{\"slot_feature\":{\"version\":2,\"s1_" + loc + "\":{\"network_mode\":\"NR5G\"},\"" + loc + "\":{\"failover\":{\"enable_switch\":false,\"current_sim\":" + strconv.Itoa(slotMapCurrentSim) + "}}}}\n"
+								}
+							case strings.Contains(p.Cmd, "get_all_config"):
+								if failNextDiscovery {
+									failNextDiscovery = false
+									resp = `{"slot_feature":{"version":2}}`
+								} else {
+									resp = `{"slot_feature":{"version":2,"s1_` + loc + `":{"network_mode":"NR5G"},"s2_` + loc + `":{"network_mode":"NR5G"},"` + loc + `":{"failover":{"enable_switch":false,"esim2_enable":true,"current_sim":` + strconv.Itoa(slotMapCurrentSim) + `}}}}`
+								}
+							case strings.Contains(p.Cmd, "set_slot_priority_config"):
+								if failNextPrio {
+									failNextPrio = false
+									resp = `{"ok":false,"error":"priority rejected"}`
+								} else {
+									resp = `{"ok":true}`
+								}
+							case strings.Contains(p.Cmd, "set_feature_config"):
+								if failNextSet {
+									failNextSet = false
+									resp = `{"ok":false,"error":"lock failed"}`
+								} else {
+									target := 0
+									if strings.Contains(p.Cmd, `"current_sim":1`) {
+										target = 1
+									} else if strings.Contains(p.Cmd, `"current_sim":2`) {
+										target = 2
+									}
+									if target == slotMapCurrentSim {
+										resp = `{"ok":true,"changed":false}`
+									} else {
+										slotMapCurrentSim = target
+										if holdNextSlot1Settle && target == 1 {
+											holdNextSlot1Settle = false
+											// Simulate asynchronous bearer switch still settling while slot_map already updated
+										} else {
+											activeSlot = target
+										}
+										resp = `{"ok":true,"changed":true}`
+									}
+								}
+							case strings.Contains(p.Cmd, "===MS==="):
+								resp = "===MS===\n{\"modems\":[{\"current_sim_slot\":" + strconv.Itoa(curSlot) + "}]}\n===CM===\n{\"cms\":[{\"slot\":" + strconv.Itoa(curSlot) + ",\"status\":7}]}\n"
+							case strings.Contains(p.Cmd, `cellular.modem status`):
+								resp = `{"modems":[{"current_sim_slot":` + strconv.Itoa(curSlot) + `}]}`
+							}
+							mu.Unlock()
+							if resp != "" {
+								_, _ = ch.Write([]byte(resp))
+							}
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	vault, _ := crypto.InitVault(dir, "set-feature-switch")
+	sqlDB, _ := db.Open(dir, vault)
+	defer func() { _ = sqlDB.Close() }()
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.ConnectorConfig{
+		KeepaliveInterval:    time.Second,
+		KeepaliveTimeout:     time.Second,
+		StandbyProbeInterval: time.Second,
+		DialTimeout:          time.Second,
+		SwitchGraceWindow:    2 * time.Second,
+		SwitchPollInterval:   25 * time.Millisecond,
+		FailbackThreshold:    2,
+	})
+	_, _ = conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
+	col := NewCollector(conn, sched, broker, red)
+
+	// 1. Cold switch tolerates non-object siblings in slot_feature and sends minimal current_sim-only patch
+	out1, err := col.SwitchDataSIMAndWait(context.Background(), SwitchSIMRequest{TargetSlot: 1, Confirmed: true})
+	if err != nil || !out1.OK {
+		t.Fatalf("expected cold set_feature_config switch to succeed, got out=%+v err=%v", out1, err)
+	}
+	mu.Lock()
+	cmds1 := strings.Join(recorded, "\n")
+	recorded = nil
+	failNextModemConfig = true
+	mu.Unlock()
+	wantCmd1 := `ubus call cellular.modem set_feature_config '{"location_id":"bcpu_p0133_v2c7c","bus":"cpu","data":{"failover":{"current_sim":1}}}'`
+	if !strings.Contains(cmds1, wantCmd1) {
+		t.Fatalf("expected minimal set_feature_config payload %s, got:\n%s", wantCmd1, cmds1)
+	}
+	for _, forbidden := range []string{"enable_switch", "esim2_enable", "slot_type", "MANUAL_SWITCH"} {
+		if strings.Contains(cmds1, forbidden) {
+			t.Fatalf("unexpected field/command %q in switch commands:\n%s", forbidden, cmds1)
+		}
+	}
+
+	// 2. Optional MODEM_CONFIG failure in PollFast does not abort telemetry and guards exit status with || true
+	snapDegraded, err := col.PollFast(context.Background())
+	if err != nil || !snapDegraded.Available {
+		t.Fatalf("expected PollFast to stay available when MODEM_CONFIG fails, got snap=%+v err=%v", snapDegraded, err)
+	}
+	mu.Lock()
+	fastCmds := strings.Join(recorded, "\n")
+	recorded = nil
+	failNextSet = true
+	currentLocID = "bcpu_p9999_v2c7c"
+	mu.Unlock()
+	if !strings.Contains(fastCmds, `get_all_config '{"bus":"cpu"}' || true`) {
+		t.Fatalf("expected optional MODEM_CONFIG probe in fast batch to guard exit code with || true, got:\n%s", fastCmds)
+	}
+
+	// 3. RPC error fails fast and causes the next switch to re-discover a rotated location_id
+	if _, err := col.SwitchDataSIMAndWait(context.Background(), SwitchSIMRequest{TargetSlot: 2, Confirmed: true}); err == nil || !strings.Contains(err.Error(), "lock failed") {
+		t.Fatalf("expected fast error on set_feature_config JSON error, got err=%v", err)
+	}
+	mu.Lock()
+	recorded = nil
+	mu.Unlock()
+	outRotated, err := col.SwitchDataSIMAndWait(context.Background(), SwitchSIMRequest{TargetSlot: 2, Confirmed: true})
+	if err != nil || !outRotated.OK {
+		t.Fatalf("expected re-discovered rotated location_id switch to succeed, got out=%+v err=%v", outRotated, err)
+	}
+	mu.Lock()
+	cmdsRotated := strings.Join(recorded, "\n")
+	recorded = nil
+	// Hold bearer transition while slot_map updates to 1, then send a repeated request for slot 1
+	holdNextSlot1Settle = true
+	mu.Unlock()
+	if !strings.Contains(cmdsRotated, `"location_id":"bcpu_p9999_v2c7c"`) {
+		t.Fatalf("expected rotated location_id to be discovered after RPC error, got:\n%s", cmdsRotated)
+	}
+
+	// 4. Repeated request for the same target while first switch is still settling must stay idempotent
+	// and never issue a reverse write to the old slot.
+	if err := col.SwitchDataSIM(context.Background(), SwitchSIMRequest{TargetSlot: 1, Confirmed: true}); err != nil {
+		t.Fatalf("first in-flight switch to slot 1 failed: %v", err)
+	}
+	if err := col.SwitchDataSIM(context.Background(), SwitchSIMRequest{TargetSlot: 1, Confirmed: true}); err != nil {
+		t.Fatalf("repeated in-flight switch to slot 1 failed: %v", err)
+	}
+	mu.Lock()
+	cmdsRepeat := strings.Join(recorded, "\n")
+	recorded = nil
+	activeSlot = 1
+	failNextPrio = true
+	mu.Unlock()
+	if strings.Contains(cmdsRepeat, `"current_sim":2`) {
+		t.Fatalf("expected repeated target-1 switch never to write opposite slot 2, got:\n%s", cmdsRepeat)
+	}
+
+	// 5. set_slot_priority_config exit-0 JSON error fails fast without calling set_feature_config
+	if _, err := col.SwitchDataSIMAndWait(context.Background(), SwitchSIMRequest{TargetSlot: 2, PinPriority: true, Confirmed: true}); err == nil || !strings.Contains(err.Error(), "priority rejected") {
+		t.Fatalf("expected set_slot_priority_config JSON error to fail fast, got err=%v", err)
+	}
+	mu.Lock()
+	cmdsPrioErr := strings.Join(recorded, "\n")
+	recorded = nil
+	mu.Unlock()
+	if strings.Contains(cmdsPrioErr, "set_feature_config") {
+		t.Fatalf("expected failed set_slot_priority_config not to dispatch set_feature_config, got:\n%s", cmdsPrioErr)
+	}
+
+	// 6. Cold discovery failure with PinPriority=true must NOT mutate slot_priority first
+	colCold := NewCollector(conn, sched, broker, red)
+	mu.Lock()
+	failNextDiscovery = true
+	recorded = nil
+	mu.Unlock()
+	if _, err := colCold.SwitchDataSIMAndWait(context.Background(), SwitchSIMRequest{TargetSlot: 2, PinPriority: true, Confirmed: true}); err == nil {
+		t.Fatal("expected cold discovery failure to return an error")
+	}
+	mu.Lock()
+	cmdsColdFail := strings.Join(recorded, "\n")
+	mu.Unlock()
+	if strings.Contains(cmdsColdFail, "set_slot_priority_config") {
+		t.Fatalf("expected discovery failure to abort before mutating slot_priority, got:\n%s", cmdsColdFail)
+	}
+}
+
+func TestLocationIDValidationAndRPCErrorExtraction(t *testing.T) {
+	// Non-object siblings are skipped and unsafe keys are rejected
+	raw := `{"slot_feature":{"version":2,"bcpu_bad'id":{"failover":{"current_sim":1}},"bcpu_p0133_v2c7c":{"failover":{"current_sim":1}}}}`
+	if got := findFailoverLocationID(raw); got != "bcpu_p0133_v2c7c" {
+		t.Fatalf("expected bcpu_p0133_v2c7c, got %q", got)
+	}
+	unsafeOnly := `{"slot_feature":{"bcpu_bad'id;reboot":{"failover":{"current_sim":1}}}}`
+	if got := findFailoverLocationID(unsafeOnly); got != "" {
+		t.Fatalf("expected unsafe location_id to be rejected, got %q", got)
+	}
+	for _, bad := range []string{"", "bcpu_a'b", "bcpu_a;id", "bcpu a"} {
+		if _, err := buildSetCurrentSimCmd(bad, 1); err == nil {
+			t.Fatalf("expected buildSetCurrentSimCmd(%q) to fail", bad)
+		}
+	}
+	cmd, err := buildSetCurrentSimCmd("bcpu_p0133_v2c7c", 2)
+	if err != nil || cmd != `ubus call cellular.modem set_feature_config '{"location_id":"bcpu_p0133_v2c7c","bus":"cpu","data":{"failover":{"current_sim":2}}}'` {
+		t.Fatalf("unexpected buildSetCurrentSimCmd result: cmd=%q err=%v", cmd, err)
+	}
+
+	rpcCases := []struct {
+		raw     string
+		wantErr string
+	}{
+		{raw: `{"ok":true,"changed":true}`, wantErr: ""},
+		{raw: `{"ok":true,"changed":false}`, wantErr: ""},
+		{raw: `{"ok":false}`, wantErr: "command returned ok=false"},
+		{raw: `{"ok":false,"error":"lock failed"}`, wantErr: "lock failed"},
+		{raw: `{"error":"failed to push event"}`, wantErr: "failed to push event"},
+		{raw: `{"error":{"code":-1,"message":"denied"}}`, wantErr: "denied (code -1)"},
+	}
+	for _, tc := range rpcCases {
+		if got := extractRPCError([]byte(tc.raw)); got != tc.wantErr {
+			t.Fatalf("extractRPCError(%s) = %q, want %q", tc.raw, got, tc.wantErr)
+		}
+	}
 }

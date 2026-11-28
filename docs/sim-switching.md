@@ -27,24 +27,45 @@ Interpreting live output:
 
 ## Switching SIM Slots
 
-Manual slot switching is handled by `cellular.failover` (`libcmfailover.so`):
+Use `cellular.modem set_feature_config` to deep-merge only `failover.current_sim` into `/etc/config/cellular/slot_map.json`. This works identically whether automatic failover (`enable_switch`) is enabled or disabled, keeps the stock GL.iNet WebUI in sync, and leaves `enable_switch`, `esim2_enable`, `slot_type`, and timing settings untouched.
+
+1. Read the bus-level `location_id` (the key under `slot_feature` starting with `bcpu_` that contains `"failover"`, e.g. `bcpu_p0133_v2c7c`) from `cellular.modem get_all_config`:
 
 ```sh
-# Switch active data session to SIM 1
-ubus call cellular.failover switch_event '{"event":"MANUAL_SWITCH","slot":1,"bus":"cpu"}'
-
-# Switch active data session to SIM 2
-ubus call cellular.failover switch_event '{"event":"MANUAL_SWITCH","slot":2,"bus":"cpu"}'
+ubus call cellular.modem get_all_config '{"bus":"cpu"}'
+# Redacted excerpt showing where location_id appears:
+# {
+#   "slot_feature": {
+#     "s1_bcpu_p0133_v2c7c": { "network_mode": "NR5G", ... },
+#     "s2_bcpu_p0133_v2c7c": { "network_mode": "NR5G", ... },
+#     "bcpu_p0133_v2c7c": { "failover": { "enable_switch": false, "current_sim": 1, ... } }
+#   }
+# }
 ```
 
-Adjust preferred slot order if needed:
+2. Switch the active data slot (replace `<location_id>` with the key from step 1, and `<slot>` with `1` or `2`):
 
 ```sh
+ubus call cellular.modem set_feature_config '{"location_id":"<location_id>","bus":"cpu","data":{"failover":{"current_sim":<slot>}}}'
+```
+
+Adjust preferred slot order or toggle automatic failover if needed:
+
+```sh
+# Adjust failover priority order
 ubus call cellular.modem set_slot_priority_config '{"bus":"cpu","slot_priority":[1,2]}'
+
+# Disable automatic failover without changing the active slot or eSIM mode
+# First read current esim2_enable from get_slot_failover_config and pass the same boolean (false or true),
+# because modem.set_slot_failover_config resets omitted esim2_enable to false in libcm_modem.so.
+ubus call gl-session call '{"module":"modem","func":"set_slot_failover_config","params":{"bus":"cpu","enable_switch":false,"esim2_enable":<current_bool>}}'
 ```
 
 ## Caveats
 
 - Switching disconnects the active cellular data session and re-dials on the target slot.
 - Inspect `failover.enable_switch` and `slot_priority` in live config first: when automatic failover is enabled, a subsequent link failure can switch back to the higher-priority slot.
-- `AT+QUIMSLOT` is not used on this DSDS multi-sub modem (`-U 1` / `-U 2`); use `cellular.failover` instead.
+- `cellular.modem set_feature_config` returns `{"ok": true, "changed": false}` as a no-op when `/etc/config/cellular/slot_map.json` already has `failover.current_sim == <slot>` (for example, on a same-slot request or while an earlier switch to `<slot>` is still dialing). Normal firmware transitions keep `slot_map.json` and `current_sim_slot` synchronized via `_switch_sim_slot`.
+- `cellular.failover switch_event` (`MANUAL_SWITCH`) only works while `enable_switch` is `true`; when `enable_switch` is `false`, `cellular.failover` stops its event queue and returns exit code `0` with `{"error": "failed to push event"}`.
+- Calling `gl-session` `modem.set_slot_failover_config` without `esim2_enable` resets `esim2_enable` to `false` in `libcm_modem.so`; always pass the current `esim2_enable` value when toggling failover, and prefer `cellular.modem set_feature_config` for slot switching.
+- `AT+QUIMSLOT` is not used on this DSDS multi-sub modem (`-U 1` / `-U 2`); use `cellular.modem set_feature_config` instead.

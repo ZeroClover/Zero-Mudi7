@@ -795,13 +795,16 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 				"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7,\"type\":0,\"technology\":5},{\"slot\":2,\"iccid\":\"89010000000000000002\",\"status\":7,\"type\":0,\"technology\":5}]}\n" +
 				"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"imsi\":\"001010000000001\",\"phone_number\":\"+15550101111\"},{\"slot\":2,\"imsi\":\"001010000000002\",\"phone_number\":\"+15550102222\"}]}\n" +
 				"===CM_1===\n{\"cms\":[{\"slot\":1,\"status\":7}]}\n" +
-				"===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":" + strconv.Itoa(cur) + ",\"slot_priority\":[1,2]}}\n", 0
-		case strings.Contains(cmd, "MANUAL_SWITCH"):
-			mu.Lock()
-			activeSlot = 2
-			failBatchAfterSwitch.Store(true)
-			mu.Unlock()
-			return "", 0
+				"===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":" + strconv.Itoa(cur) + ",\"slot_priority\":[1,2]}}\n" +
+				"===MODEM_CONFIG===\n{\"slot_feature\":{\"bcpu_p0133_v2c7c\":{\"failover\":{\"enable_switch\":false,\"current_sim\":" + strconv.Itoa(cur) + "}}}}\n", 0
+		case strings.Contains(cmd, "set_feature_config"):
+			if strings.Contains(cmd, `"current_sim":2`) {
+				mu.Lock()
+				activeSlot = 2
+				failBatchAfterSwitch.Store(true)
+				mu.Unlock()
+			}
+			return `{"ok":true,"changed":true}`, 0
 		case strings.Contains(cmd, "===MS==="):
 			return "===MS===\n{\"modems\":[{\"current_sim_slot\":" + strconv.Itoa(cur) + "}]}\n===CM===\n{\"cms\":[{\"slot\":" + strconv.Itoa(cur) + ",\"status\":7}]}\n", 0
 		case strings.Contains(cmd, "===CLOCK==="):
@@ -960,7 +963,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 	}
 
 	// 6. Switch timeout inside multi-action rule MUST invalidate snap so follow-up send_sms fails closed instead of sending on pre-switch slot
-	// Note: mock's activeSlot is now 2 and only flips on MANUAL_SWITCH slot:2, so switching to slot_1 never confirms within 20ms.
+	// Note: mock's activeSlot is now 2 and only flips on set_feature_config current_sim:2, so switching to slot_1 never confirms within 20ms.
 	snapPreTimeout := cellular.Snapshot{
 		Available:      true,
 		CurrentSimSlot: 2,

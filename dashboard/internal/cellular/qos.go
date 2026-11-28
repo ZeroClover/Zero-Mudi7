@@ -30,6 +30,16 @@ func (c *Collector) PollSlowQoS(ctx context.Context) (*QoSInfo, error) {
 			return nil, nil
 		}
 		activeSlot := c.snapshot.CurrentSimSlot
+		activeAPN := ""
+		for _, sl := range c.snapshot.Slots {
+			if sl.Slot == activeSlot {
+				apn := strings.TrimSpace(sl.APN)
+				if !strings.EqualFold(apn, "ims") {
+					activeAPN = apn
+				}
+				break
+			}
+		}
 		startEpoch := c.bearerEpoch
 		c.mu.RUnlock()
 
@@ -42,17 +52,17 @@ func (c *Collector) PollSlowQoS(ctx context.Context) (*QoSInfo, error) {
 
 		if info.RAT == "NR5G-SA" {
 			if qosOut, err := c.scheduler.RunModemAT(ctx, activeSlot, `AT+QNWCFG="nr5g_qos"`); err == nil {
-				ParseNR5GQoSInto(qosOut, &info)
+				parseNR5GQoSInto(qosOut, &info, activeAPN)
 			}
 			if ambrOut, err := c.scheduler.RunModemAT(ctx, activeSlot, `AT+QNWCFG="nr5g_ambr"`); err == nil {
-				ParseNR5GAMBRInto(ambrOut, &info)
+				parseNR5GAMBRInto(ambrOut, &info, activeAPN, info.APN)
 			}
 		} else {
 			if qosOut, err := c.scheduler.RunModemAT(ctx, activeSlot, `AT+QNWCFG="lte_qos"`); err == nil {
-				ParseLTEQoSInto(qosOut, &info)
+				parseLTEQoSInto(qosOut, &info, activeAPN)
 			}
 			if ambrOut, err := c.scheduler.RunModemAT(ctx, activeSlot, `AT+QNWCFG="lte_ambr"`); err == nil {
-				ParseLTEAMBRInto(ambrOut, &info)
+				parseLTEAMBRInto(ambrOut, &info, activeAPN, info.APN)
 			}
 		}
 
@@ -127,15 +137,54 @@ func ParseQNWINFO(out string) QoSInfo {
 	return info
 }
 
+// selectDataAPNMatch chooses a non-IMS data bearer row from multi-APN AT+QNWCFG output:
+//   - Any "ims" (VoLTE/VoNR signaling) row is ignored so IMS never leaks into internet bearer QoS/AMBR.
+//   - If lockedAPN is non-empty (already matched in the paired QoS query), require an exact case-insensitive
+//     match on lockedAPN so AMBR from a different APN is never attributed to it.
+//   - Else if preferredAPN is non-empty and not "ims" (authoritative active data APN from SIM_STATUS),
+//     require an exact case-insensitive match on preferredAPN so another PDN context never leaks under it.
+//   - Otherwise (when SIM_STATUS reports no active APN), fall back to the first non-"ims" row, or nil if only "ims" exists.
+func selectDataAPNMatch(matches [][]string, apnIdx int, preferredAPN string, lockedAPN string) []string {
+	if len(matches) == 0 {
+		return nil
+	}
+	locked := strings.TrimSpace(lockedAPN)
+	if locked != "" && !strings.EqualFold(locked, "ims") {
+		for _, m := range matches {
+			if len(m) > apnIdx && strings.EqualFold(strings.TrimSpace(m[apnIdx]), locked) {
+				return m
+			}
+		}
+		return nil
+	}
+	pref := strings.TrimSpace(preferredAPN)
+	if pref != "" && !strings.EqualFold(pref, "ims") {
+		for _, m := range matches {
+			if len(m) > apnIdx && strings.EqualFold(strings.TrimSpace(m[apnIdx]), pref) {
+				return m
+			}
+		}
+		return nil
+	}
+	for _, m := range matches {
+		if len(m) > apnIdx && !strings.EqualFold(strings.TrimSpace(m[apnIdx]), "ims") {
+			return m
+		}
+	}
+	return nil
+}
+
 // ParseNR5GQoSInto decodes +QNWCFG: "nr5g_qos",<idx>,"<apn>",<qfi>,<5qi>.
 func ParseNR5GQoSInto(out string, info *QoSInfo) {
-	m := reNR5GQoS.FindStringSubmatch(out)
+	parseNR5GQoSInto(out, info, info.APN)
+}
+
+func parseNR5GQoSInto(out string, info *QoSInfo, preferredAPN string) {
+	m := selectDataAPNMatch(reNR5GQoS.FindAllStringSubmatch(out, -1), 2, preferredAPN, "")
 	if len(m) != 5 {
 		return
 	}
-	if info.APN == "" {
-		info.APN = m[2]
-	}
+	info.APN = strings.TrimSpace(m[2])
 	if qfi, err := strconv.Atoi(m[3]); err == nil {
 		info.QFI = &qfi
 	}
@@ -146,13 +195,21 @@ func ParseNR5GQoSInto(out string, info *QoSInfo) {
 
 // ParseNR5GAMBRInto decodes +QNWCFG: "nr5g_ambr","<apn>",<dl_unit>,<dl_val>,<ul_unit>,<ul_val>.
 func ParseNR5GAMBRInto(out string, info *QoSInfo) {
+	locked := ""
+	if info.FiveQI != nil || info.QFI != nil {
+		locked = info.APN
+	}
+	parseNR5GAMBRInto(out, info, info.APN, locked)
+}
+
+func parseNR5GAMBRInto(out string, info *QoSInfo, preferredAPN string, lockedAPN string) {
 	info.AMBRLabel = "Session-AMBR"
-	m := reNR5GAMBR.FindStringSubmatch(out)
+	m := selectDataAPNMatch(reNR5GAMBR.FindAllStringSubmatch(out, -1), 1, preferredAPN, lockedAPN)
 	if len(m) != 6 {
 		return
 	}
 	if info.APN == "" {
-		info.APN = m[1]
+		info.APN = strings.TrimSpace(m[1])
 	}
 	dlUnit, _ := strconv.Atoi(m[2])
 	dlVal, _ := strconv.ParseInt(m[3], 10, 64)
@@ -167,35 +224,57 @@ func ParseNR5GAMBRInto(out string, info *QoSInfo) {
 
 // ParseLTEQoSInto decodes +QNWCFG: "lte_qos",<idx>,"<apn>",<qci>.
 func ParseLTEQoSInto(out string, info *QoSInfo) {
-	m := reLTEQoS.FindStringSubmatch(out)
+	parseLTEQoSInto(out, info, info.APN)
+}
+
+func parseLTEQoSInto(out string, info *QoSInfo, preferredAPN string) {
+	m := selectDataAPNMatch(reLTEQoS.FindAllStringSubmatch(out, -1), 2, preferredAPN, "")
 	if len(m) != 4 {
 		return
 	}
-	if info.APN == "" {
-		info.APN = m[2]
-	}
+	info.APN = strings.TrimSpace(m[2])
 	if qci, err := strconv.Atoi(m[3]); err == nil {
 		info.QCI = &qci
 	}
 }
 
-// ParseLTEAMBRInto decodes +QNWCFG: "lte_ambr","<apn>",<dl_ambr>,<ul_ambr>, labeling it APN-AMBR
-// and preserving raw integer values when unit scaling is unconfirmed.
+// ParseLTEAMBRInto decodes +QNWCFG: "lte_ambr","<apn>",<dl_kbps>,<ul_kbps>, labeling it APN-AMBR.
 func ParseLTEAMBRInto(out string, info *QoSInfo) {
+	locked := ""
+	if info.QCI != nil {
+		locked = info.APN
+	}
+	parseLTEAMBRInto(out, info, info.APN, locked)
+}
+
+func parseLTEAMBRInto(out string, info *QoSInfo, preferredAPN string, lockedAPN string) {
 	info.AMBRLabel = "APN-AMBR"
-	m := reLTEAMBR.FindStringSubmatch(out)
+	m := selectDataAPNMatch(reLTEAMBR.FindAllStringSubmatch(out, -1), 1, preferredAPN, lockedAPN)
 	if len(m) != 4 {
 		return
 	}
 	if info.APN == "" {
-		info.APN = m[1]
+		info.APN = strings.TrimSpace(m[1])
 	}
 	dlRaw, _ := strconv.ParseInt(m[2], 10, 64)
 	ulRaw, _ := strconv.ParseInt(m[3], 10, 64)
 	info.AMBRDownloadRaw = &dlRaw
 	info.AMBRUploadRaw = &ulRaw
-	info.AMBRDownload = fmt.Sprintf("%d (raw)", dlRaw)
-	info.AMBRUpload = fmt.Sprintf("%d (raw)", ulRaw)
+	info.AMBRDownload = formatKbpsAMBR(dlRaw)
+	info.AMBRUpload = formatKbpsAMBR(ulRaw)
+}
+
+func formatKbpsAMBR(kbps int64) string {
+	if kbps < 1000 {
+		return fmt.Sprintf("%d Kbps", kbps)
+	}
+	whole := kbps / 1000
+	rem := kbps % 1000
+	if rem == 0 {
+		return fmt.Sprintf("%d Mbps", whole)
+	}
+	frac := strings.TrimRight(fmt.Sprintf("%03d", rem), "0")
+	return fmt.Sprintf("%d.%s Mbps", whole, frac)
 }
 
 func formatTS24501AMBR(unit int, val int64) string {
