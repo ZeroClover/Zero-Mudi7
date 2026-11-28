@@ -29,6 +29,10 @@ Spool directories under `/etc/spool/sms/`:
 
 Spool files contain RFC-822-style headers (`From`, `From_TOA`, `Sent`, `Received`, `Modem`, `Bus`, `Slot`, `Alphabet`, `Charset`, `Length`), a blank line, and the body.
 
+`incoming/` may also transiently contain internal `smstools3` non-SMS files lacking RFC-822 headers:
+- `<modem>-concatenated` (e.g., `GMS1-concatenated`) and `<modem>-concatenated.XXXXXX` while reassembling or purging multipart SMS when `saved` is not set in `/tmp/smstools.cfg` (raw PDU lines, unlinked once combined).
+- `*.LOCK` lock files and short-lived 0-byte/partial `<modem>.XXXXXX` files created via `mkstemp` during incoming writes or concatenation cleanup (the dashboard syncer also skips `*.tmp` files).
+
 Decode `UCS2` (`UTF-16BE`) bodies using the built-in `gl_modem` converter (check `which iconv` if an alternative is needed):
 
 ```sh

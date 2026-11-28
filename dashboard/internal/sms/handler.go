@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 )
 
 // Handler exposes HTTP REST endpoints for dual-slot SMS listing, reading, sending, and deletion.
@@ -147,13 +148,23 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, ErrNotFound.Error())
 		return
 	}
-	if deleteSpool && h.syncer != nil {
-		if spoolErr := h.syncer.DeleteFromRouterSpool(r.Context(), msg.SpoolDir, msg.SpoolBasename); spoolErr != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{
-				"error":         spoolErr.Error(),
-				"deleted_spool": false,
-			})
+	deletedSpool := false
+	if deleteSpool && h.syncer != nil && !isLegacyGhostMessage(msg) {
+		shared, sharedErr := h.store.HasOtherActiveWithBasename(id, msg.Direction, msg.SpoolBasename)
+		if sharedErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, sharedErr.Error())
 			return
+		}
+		if !shared {
+			var spoolErr error
+			deletedSpool, spoolErr = h.syncer.DeleteFromRouterSpool(r.Context(), msg.SpoolDir, msg.SpoolBasename)
+			if spoolErr != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{
+					"error":         spoolErr.Error(),
+					"deleted_spool": false,
+				})
+				return
+			}
 		}
 	}
 	if _, err := h.store.SoftDelete(id); err != nil {
@@ -164,7 +175,13 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted_spool": deleteSpool})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted_spool": deletedSpool})
+}
+
+// isLegacyGhostMessage identifies pre-fix inbound ghost rows with both empty sender and empty
+// body; such rows must never trigger physical spool removal on the router.
+func isLegacyGhostMessage(m *Message) bool {
+	return m.Direction == "inbound" && strings.TrimSpace(m.Sender) == "" && strings.TrimSpace(m.Body) == ""
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

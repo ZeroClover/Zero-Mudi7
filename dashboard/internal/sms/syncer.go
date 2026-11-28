@@ -195,6 +195,16 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		if known && prev.size == ent.size && prev.mtime == ent.mtime {
 			continue
 		}
+		if ent.size <= 0 {
+			if s.logger != nil {
+				s.logger.Debug("skipping empty sms spool file", "spool_dir", ent.dir)
+			}
+			s.mu.Lock()
+			s.seen[key] = fileStat{size: ent.size, mtime: ent.mtime}
+			delete(s.pendingBackfill, ent.name)
+			s.mu.Unlock()
+			continue
+		}
 
 		// Read exact file over SSH and verify read byte count matches reported size
 		fullPath := path.Join(spoolRoot, ent.dir, ent.name)
@@ -347,12 +357,15 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 }
 
 // DeleteFromRouterSpool removes the physical spool file matching dir/basename on the router.
-func (s *Syncer) DeleteFromRouterSpool(ctx context.Context, spoolDir, basename string) error {
-	if basename == "" || spoolDir == "staging" {
-		return nil
+// It returns (true, nil) only when at least one matching spool file existed and was removed,
+// and (false, nil) when basename is empty, staged, an ignored internal smstools3 artifact, or
+// already absent on the router.
+func (s *Syncer) DeleteFromRouterSpool(ctx context.Context, spoolDir, basename string) (bool, error) {
+	if basename == "" || spoolDir == "staging" || isIgnoredSpoolFile(basename) {
+		return false, nil
 	}
 	if s.connector == nil {
-		return router.ErrNoRouterEndpoint
+		return false, router.ErrNoRouterEndpoint
 	}
 	allowed := false
 	for _, d := range spoolDirs {
@@ -362,7 +375,7 @@ func (s *Syncer) DeleteFromRouterSpool(ctx context.Context, spoolDir, basename s
 		}
 	}
 	if !allowed || strings.Contains(basename, "/") || strings.Contains(basename, "..") {
-		return fmt.Errorf("invalid spool path")
+		return false, fmt.Errorf("invalid spool path")
 	}
 	var targets []string
 	if spoolDir == "incoming" || spoolDir == "storage" {
@@ -375,8 +388,15 @@ func (s *Syncer) DeleteFromRouterSpool(ctx context.Context, spoolDir, basename s
 			targets = append(targets, posixQuote(path.Join(spoolRoot, outDir, basename)))
 		}
 	}
-	_, _, err := s.connector.RunCommand(ctx, "rm -f "+strings.Join(targets, " "), nil)
-	return err
+	cmd := fmt.Sprintf(
+		`removed=0; for f in %s; do if [ -e "$f" ] || [ -L "$f" ]; then rm -f "$f" || exit 1; removed=1; fi; done; printf '%%s\n' "$removed"`,
+		strings.Join(targets, " "),
+	)
+	out, _, err := s.connector.RunCommand(ctx, cmd, nil)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) == "1", nil
 }
 
 func registerPhoneSecret(red *redact.Redactor, vals ...string) {
@@ -446,7 +466,7 @@ func parseInventoryOutput(raw string) (routerNow time.Time, routerLoc *time.Loca
 			if len(parts) != 2 {
 				continue
 			}
-			if parts[1] == "*" || strings.HasPrefix(parts[1], ".") {
+			if isIgnoredSpoolFile(parts[1]) {
 				continue
 			}
 			entries = append(entries, spoolEntry{
@@ -458,6 +478,21 @@ func parseInventoryOutput(raw string) (routerNow time.Time, routerLoc *time.Loca
 		}
 	}
 	return routerNow, routerLoc, entries
+}
+
+// isIgnoredSpoolFile reports whether a filename inside /etc/spool/sms/<dir> is an internal
+// smstools3 artifact (multipart concatenation buffers, lock files, .tmp files, or dotfiles)
+// rather than an SMS spool file. Short-lived mkstemp files that share the regular
+// <modem>.XXXXXX naming pattern are handled separately by the empty-file skip and parser checks.
+func isIgnoredSpoolFile(name string) bool {
+	if name == "" || name == "*" || strings.HasPrefix(name, ".") {
+		return true
+	}
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, "-concatenated") ||
+		strings.Contains(lower, "-concatenated.") ||
+		strings.HasSuffix(lower, ".lock") ||
+		strings.HasSuffix(lower, ".tmp")
 }
 
 func posixQuote(s string) string {

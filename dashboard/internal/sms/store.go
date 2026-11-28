@@ -243,6 +243,31 @@ func (s *Store) SoftDelete(id string) (*Message, error) {
 	return m, nil
 }
 
+// HasOtherActiveWithBasename reports whether another non-deleted, non-ghost message shares
+// the same direction and spool_basename. Legacy empty inbound ghost rows are excluded so
+// deleting a real SMS with delete_spool=true is not blocked by an unremoved ghost row.
+func (s *Store) HasOtherActiveWithBasename(excludeID, direction, spoolBasename string) (bool, error) {
+	if spoolBasename == "" {
+		return false, nil
+	}
+	var exists int
+	err := s.db.QueryRow(
+		`SELECT EXISTS(
+			SELECT 1 FROM sms_messages
+			WHERE deleted_at IS NULL
+			  AND direction = ?
+			  AND spool_basename = ?
+			  AND id != ?
+			  AND NOT (direction = 'inbound' AND TRIM(sender) = '' AND TRIM(body) = '')
+		)`,
+		direction, spoolBasename, excludeID,
+	).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists != 0, nil
+}
+
 // MarkAutomationEvaluated marks an SMS as evaluated by the automation engine.
 func (s *Store) MarkAutomationEvaluated(id, skipReason string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)

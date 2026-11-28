@@ -173,6 +173,25 @@ func (f *fakeSpoolRouter) handleExec(cmd string, stdin []byte) ([]byte, uint32) 
 		}
 		return nil, 0
 
+	case strings.HasPrefix(cmd, "removed=0; for f in "):
+		rest := strings.TrimPrefix(cmd, "removed=0; for f in ")
+		if idx := strings.Index(rest, "; do "); idx >= 0 {
+			rest = rest[:idx]
+		}
+		removed := false
+		for _, tok := range strings.Fields(rest) {
+			target := strings.Trim(tok, "'")
+			rel := strings.TrimPrefix(target, spoolRoot+"/")
+			if _, ok := f.files[rel]; ok {
+				delete(f.files, rel)
+				removed = true
+			}
+		}
+		if removed {
+			return []byte("1\n"), 0
+		}
+		return []byte("0\n"), 0
+
 	case strings.HasPrefix(cmd, "rm -f "):
 		rest := strings.TrimPrefix(cmd, "rm -f ")
 		for _, tok := range strings.Fields(rest) {
@@ -503,8 +522,8 @@ func TestInitialBackfillRetryAndSweepAndDeleteError(t *testing.T) {
 
 	// 3. Disconnecting connector causes DeleteFromRouterSpool to return an error (preventing false deleted_spool:true)
 	_, _ = conn.SetEndpoints(context.Background(), nil)
-	if err := syncer.DeleteFromRouterSpool(context.Background(), "incoming", "GSM1.pre"); err == nil {
-		t.Fatal("expected error deleting spool while router endpoint disconnected")
+	if deleted, err := syncer.DeleteFromRouterSpool(context.Background(), "incoming", "GSM1.pre"); err == nil || deleted {
+		t.Fatalf("expected error deleting spool while router endpoint disconnected, got deleted=%v err=%v", deleted, err)
 	}
 }
 
@@ -602,8 +621,8 @@ func TestBackfillCorruptFileSweepRetryOutboundDeleteAndPagination(t *testing.T) 
 	fake.mu.Lock()
 	fake.files["sent/dash_moved_out"] = []byte("To: +15550100123\n\nhi")
 	fake.mu.Unlock()
-	if err := syncer.DeleteFromRouterSpool(context.Background(), "outgoing", "dash_moved_out"); err != nil {
-		t.Fatal(err)
+	if deleted, err := syncer.DeleteFromRouterSpool(context.Background(), "outgoing", "dash_moved_out"); err != nil || !deleted {
+		t.Fatalf("expected DeleteFromRouterSpool to remove moved outbound file, got deleted=%v err=%v", deleted, err)
 	}
 	if _, stillThere := fake.files["sent/dash_moved_out"]; stillThere {
 		t.Fatal("expected DeleteFromRouterSpool for moved outbound message to remove sent/dash_moved_out")
@@ -733,5 +752,510 @@ func TestMarkReadBatchHandler(t *testing.T) {
 	}
 	if deleted, err := store.Get("m-del"); err != nil || deleted.IsRead {
 		t.Fatalf("expected soft-deleted message to remain unchanged, got err=%v is_read=%v", err, deleted.IsRead)
+	}
+}
+
+func TestParserRejectsNonSMSAndIncompleteSpoolFiles(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+
+	invalidCases := []struct {
+		name     string
+		spoolDir string
+		basename string
+		raw      string
+	}{
+		{
+			name:     "empty file",
+			spoolDir: "incoming",
+			basename: "GMS1.empty",
+			raw:      "",
+		},
+		{
+			name:     "smstools3 concatenated PDU buffer",
+			spoolDir: "incoming",
+			basename: "GMS1-concatenated",
+			raw:      "05 00 03 A1 03 01 07915892000000F0440BD023434D484B\n05 00 03 A1 03 02 07915892000000F0440BD023434D484B\n",
+		},
+		{
+			name:     "lock file",
+			spoolDir: "incoming",
+			basename: "GMS1.jlJCAC.LOCK",
+			raw:      "LOCKED\n",
+		},
+		{
+			name:     "half-written headers without blank line",
+			spoolDir: "incoming",
+			basename: "GMS1.half",
+			raw:      "From: #CMHKNotice\nSent: 26-11-28 07:17:12\nReceived: 26-11-28 07:17:26\nSlot: 1\n",
+		},
+		{
+			name:     "blank line with no headers",
+			spoolDir: "incoming",
+			basename: "GMS1.nohdr",
+			raw:      "not a header line\n\nbody",
+		},
+		{
+			name:     "inbound missing timestamp headers",
+			spoolDir: "incoming",
+			basename: "GMS1.nots",
+			raw:      "From: #CMHKNotice\nSlot: 1\nAlphabet: UTF-8\n\nHello",
+		},
+		{
+			name:     "inbound missing sender and empty body",
+			spoolDir: "incoming",
+			basename: "GMS1.nosender_empty",
+			raw:      "Received: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\n\n",
+		},
+		{
+			name:     "inbound missing sender and router metadata",
+			spoolDir: "incoming",
+			basename: "GMS1.nosender_nometa",
+			raw:      "Received: 26-11-28 07:17:26\n\nStray text",
+		},
+		{
+			name:     "outbound missing To header",
+			spoolDir: "outgoing",
+			basename: "dash_bad",
+			raw:      "Slot: 1\nAlphabet: UTF-8\n\nHello",
+		},
+		{
+			name:     "declared positive Length with empty UTF-8 body",
+			spoolDir: "incoming",
+			basename: "GMS1.trunc0",
+			raw:      "From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 5\n\n",
+		},
+		{
+			name:     "declared positive Length with partial UTF-8 body",
+			spoolDir: "incoming",
+			basename: "GMS1.trunc_utf8",
+			raw:      "From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 10\n\nhello",
+		},
+		{
+			name:     "declared positive Length with partial multibyte UTF-8 body",
+			spoolDir: "incoming",
+			basename: "GMS1.trunc_utf8_mb",
+			raw:      "From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 10\n\n你好世界测试",
+		},
+		{
+			name:     "UTF-8 body cut inside multibyte character",
+			spoolDir: "incoming",
+			basename: "GMS1.split_utf8_char",
+			raw:      "From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 1\n\n\xc3",
+		},
+		{
+			name:     "declared positive Length with partial even-byte UCS2 body",
+			spoolDir: "incoming",
+			basename: "GMS1.trunc_ucs2",
+			raw:      "From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UCS2\nCharset: UTF-16BE\nLength: 5\n\n\x00H\x00i",
+		},
+		{
+			name:     "oversized UCS2 Length does not overflow int64",
+			spoolDir: "incoming",
+			basename: "GMS1.overflow_ucs2",
+			raw:      "From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UCS2\nCharset: UTF-16BE\nLength: 4611686018427387904\n\n",
+		},
+		{
+			name:     "out-of-range Length header fails closed",
+			spoolDir: "incoming",
+			basename: "GMS1.range_len",
+			raw:      "From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 9223372036854775808\n\n",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if parsed, err := ParseSpoolFile([]byte(tc.raw), tc.spoolDir, tc.basename, loc); err == nil {
+				t.Fatalf("expected error for %s, got parsed=%+v", tc.name, parsed)
+			}
+		})
+	}
+
+	// Legitimate edge cases must still parse cleanly.
+	if m, err := ParseSpoolFile([]byte("From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 19\n\nVotre solde est 15€"), "incoming", "GMS1.utf8_charlen", loc); err != nil {
+		t.Fatalf("expected multibyte UTF-8 with rune-count Length to parse, got %v", err)
+	} else if m.Body != "Votre solde est 15€" {
+		t.Fatalf("unexpected parsed UTF-8 charlen body: %+v", m)
+	}
+	if m, err := ParseSpoolFile([]byte("From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 21\n\nVotre solde est 15€"), "incoming", "GMS1.utf8_bytelen", loc); err != nil {
+		t.Fatalf("expected multibyte UTF-8 with byte-count Length to parse, got %v", err)
+	} else if m.Body != "Votre solde est 15€" {
+		t.Fatalf("unexpected parsed UTF-8 bytelen body: %+v", m)
+	}
+	if m, err := ParseSpoolFile([]byte("From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 0\n\n"), "incoming", "GMS1.emptybody", loc); err != nil {
+		t.Fatalf("expected valid inbound SMS with empty body to parse, got %v", err)
+	} else if m.Sender != "#CMHKNotice" || m.Body != "" {
+		t.Fatalf("unexpected parsed empty-body inbound: %+v", m)
+	}
+
+	if m, err := ParseSpoolFile([]byte("From: \nReceived: 26-11-28 07:17:26\nSlot: 2\nBus: cpu\nAlphabet: UTF-8\n\nCarrier alert"), "incoming", "GMS2.anon", loc); err != nil {
+		t.Fatalf("expected valid anonymous inbound SMS with body and metadata to parse, got %v", err)
+	} else if m.Slot != 2 || m.Body != "Carrier alert" {
+		t.Fatalf("unexpected parsed anonymous inbound: %+v", m)
+	}
+
+	if m, err := ParseSpoolFile([]byte("To: +15550100123\n\nhi"), "sent", "dash_ok", loc); err != nil {
+		t.Fatalf("expected valid outbound SMS to parse, got %v", err)
+	} else if m.Direction != "outbound" || m.Recipient != "+15550100123" || m.Body != "hi" {
+		t.Fatalf("unexpected parsed outbound: %+v", m)
+	}
+}
+
+func TestSyncerIgnoresConcatenatedLockTempAndInFlightSpoolFiles(t *testing.T) {
+	fake := newFakeSpoolRouter("2026-11-28 07:17:27 +0800")
+	host, port := fake.startSSH(t)
+
+	dir := t.TempDir()
+	vault, err := crypto.InitVault(dir, "sms-concat-test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.Open(dir, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, err := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.DefaultConnectorConfig(60))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewStore(sqlDB)
+	syncer := NewSyncer(store, conn, nil, broker, red, logger, 5*time.Second, 10*time.Minute)
+
+	var freshMsgs []Message
+	var staleMsgs []Message
+	syncer.SetAutomationHooks(
+		func(_ context.Context, m Message) { freshMsgs = append(freshMsgs, m) },
+		func(_ context.Context, m Message) { staleMsgs = append(staleMsgs, m) },
+	)
+
+	// Complete initial onboarding backfill while spool is empty.
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1: multipart reassembly in flight (GMS1-concatenated, concat rewrite temp, .LOCK, .tmp,
+	// 0-byte mkstemp, partial header write, and headers+\n\n with truncated body shorter than Length).
+	fake.mu.Lock()
+	fake.cmds = nil
+	fake.files["incoming/GMS1-concatenated"] = []byte("05 00 03 A1 03 01 07915892000000F0440BD023434D484B\n")
+	fake.files["incoming/GMS1-concatenated.Ab12Cd"] = []byte("05 00 03 A1 03 01 07915892000000F0440BD023434D484B\n")
+	fake.files["incoming/GMS1.jlJCAC.LOCK"] = []byte("LOCKED\n")
+	fake.files["incoming/stats.tmp"] = []byte("tmp\n")
+	fake.files["incoming/GMS1.jlJCAC"] = []byte("")
+	fake.files["incoming/GMS1.half"] = []byte("From: #CMHKNotice\nSent: 26-11-28 07:17:12\n")
+	fake.files["incoming/GMS1.trunc"] = []byte("From: #CMHKNotice\nSent: 26-11-28 07:17:12\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 19\n\nTrunc")
+	fake.mu.Unlock()
+
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, err := store.List(ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("expected 0 messages during multipart/in-flight artifacts, got %+v", msgs)
+	}
+	if len(freshMsgs) != 0 || len(staleMsgs) != 0 {
+		t.Fatalf("expected 0 automation hooks during in-flight artifacts, got fresh=%d stale=%d", len(freshMsgs), len(staleMsgs))
+	}
+
+	// Ensure ignored internal files and 0-byte files were not even fetched via cat.
+	fake.mu.Lock()
+	for _, cmd := range fake.cmds {
+		if strings.HasPrefix(cmd, "cat ") {
+			for _, forbidden := range []string{"GMS1-concatenated", ".LOCK", "stats.tmp", "GMS1.jlJCAC"} {
+				if strings.Contains(cmd, forbidden) {
+					t.Fatalf("did not expect SyncOnce to cat %s (cmd=%q)", forbidden, cmd)
+				}
+			}
+		}
+	}
+	fake.mu.Unlock()
+
+	// Deleting a legacy ghost record pointing at GMS1-concatenated must NOT unlink an active router concat buffer
+	// and must report deleted=false.
+	if deleted, err := syncer.DeleteFromRouterSpool(context.Background(), "incoming", "GMS1-concatenated"); err != nil || deleted {
+		t.Fatalf("expected DeleteFromRouterSpool to skip internal file cleanly with deleted=false, got deleted=%v err=%v", deleted, err)
+	}
+	fake.mu.Lock()
+	if _, stillPresent := fake.files["incoming/GMS1-concatenated"]; !stillPresent {
+		t.Fatal("DeleteFromRouterSpool unexpectedly deleted active incoming/GMS1-concatenated")
+	}
+	// Pass 2: smsd finishes combining into GMS1.jlJCAC and unlinks concat/lock/tmp; GMS1.half and GMS1.trunc finish writing (same mtime, larger size).
+	delete(fake.files, "incoming/GMS1-concatenated")
+	delete(fake.files, "incoming/GMS1-concatenated.Ab12Cd")
+	delete(fake.files, "incoming/GMS1.jlJCAC.LOCK")
+	delete(fake.files, "incoming/stats.tmp")
+	fake.files["incoming/GMS1.jlJCAC"] = []byte("From: #CMHKNotice\nFrom_TOA: D0 alphanumeric, unknown\nSent: 26-11-28 07:17:12\nReceived: 26-11-28 07:17:26\nModem: GMS1\nBus: cpu\nSlot: 1\nAlphabet: UTF-8\nCharset: UTF-8\nLength: 42\nUDH: no\n\nWelcome to use data roaming service! Ready")
+	fake.files["incoming/GMS1.half"] = []byte("From: #CMHKNotice\nSent: 26-11-28 07:17:12\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\n\nComplete after retry")
+	fake.files["incoming/GMS1.trunc"] = []byte("From: #CMHKNotice\nSent: 26-11-28 07:17:12\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\nLength: 19\n\nTruncated then full")
+	fake.mu.Unlock()
+
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, err = store.List(ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("expected exactly 3 completed messages after reassembly, got %d: %+v", len(msgs), msgs)
+	}
+	if len(freshMsgs) != 3 {
+		t.Fatalf("expected 3 fresh automation triggers for completed messages, got %d", len(freshMsgs))
+	}
+	for _, m := range msgs {
+		if m.Sender != "#CMHKNotice" || m.Body == "" {
+			t.Fatalf("unexpected ghost or malformed message ingested: %+v", m)
+		}
+	}
+
+	// Verify HTTP DELETE /api/sms/{id}?delete_spool=true protects both internal files and shared basenames,
+	// reporting accurate deleted_spool booleans.
+	fake.mu.Lock()
+	fake.files["storage/GMS1.jlJCAC"] = fake.files["incoming/GMS1.jlJCAC"]
+	delete(fake.files, "incoming/GMS1.jlJCAC")
+	fake.files["incoming/GMS1-concatenated"] = []byte("05 00 03 B2 02 01 0791...\n")
+	fake.mu.Unlock()
+
+	// Seed two legacy ghost rows: one with basename GMS1-concatenated, one sharing GMS1.jlJCAC with the real SMS.
+	if _, _, err := store.UpsertInbound(Message{
+		ID:            "legacy-ghost-concat",
+		Direction:     "inbound",
+		Slot:          1,
+		Sender:        "",
+		Body:          "",
+		SpoolDir:      "incoming",
+		SpoolBasename: "GMS1-concatenated",
+		ContentHash:   "ghost-concat-hash",
+		Status:        "received",
+		ReceivedAt:    "2026-11-27T23:17:20Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.UpsertInbound(Message{
+		ID:            "legacy-ghost-shared",
+		Direction:     "inbound",
+		Slot:          1,
+		Sender:        "",
+		Body:          "",
+		SpoolDir:      "incoming",
+		SpoolBasename: "GMS1.jlJCAC",
+		ContentHash:   "ghost-shared-hash",
+		Status:        "received",
+		ReceivedAt:    "2026-11-27T23:17:25Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(store, syncer, nil)
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	callDelete := func(id string) (int, map[string]any) {
+		req := httptest.NewRequest(http.MethodDelete, "/api/sms/"+id+"?delete_spool=true", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode delete response for %s: %v", id, err)
+		}
+		return rec.Code, out
+	}
+
+	// 1) Deleting legacy concat ghost must preserve router concat buffer and return deleted_spool: false.
+	if code, body := callDelete("legacy-ghost-concat"); code != http.StatusOK || body["deleted_spool"] != false {
+		t.Fatalf("expected 200 with deleted_spool=false for concat ghost, got %d %v", code, body)
+	}
+	fake.mu.Lock()
+	if _, ok := fake.files["incoming/GMS1-concatenated"]; !ok {
+		fake.mu.Unlock()
+		t.Fatal("deleting legacy concat ghost unexpectedly removed active router concat buffer")
+	}
+	fake.mu.Unlock()
+
+	// 2) Deleting legacy ghost sharing GMS1.jlJCAC must preserve router storage/GMS1.jlJCAC and return deleted_spool: false.
+	if code, body := callDelete("legacy-ghost-shared"); code != http.StatusOK || body["deleted_spool"] != false {
+		t.Fatalf("expected 200 with deleted_spool=false for shared-basename ghost, got %d %v", code, body)
+	}
+	fake.mu.Lock()
+	if _, ok := fake.files["storage/GMS1.jlJCAC"]; !ok {
+		fake.mu.Unlock()
+		t.Fatal("deleting legacy shared-basename ghost unexpectedly deleted real router SMS storage/GMS1.jlJCAC")
+	}
+	fake.mu.Unlock()
+
+	// 3) Deleting the sole remaining active GMS1.jlJCAC row with delete_spool=true removes storage/GMS1.jlJCAC and returns deleted_spool: true.
+	var realID string
+	for _, m := range msgs {
+		if m.SpoolBasename == "GMS1.jlJCAC" {
+			realID = m.ID
+			break
+		}
+	}
+	if realID == "" {
+		t.Fatal("failed to locate real GMS1.jlJCAC message ID")
+	}
+	if code, body := callDelete(realID); code != http.StatusOK || body["deleted_spool"] != true {
+		t.Fatalf("expected 200 with deleted_spool=true for sole real SMS, got %d %v", code, body)
+	}
+	fake.mu.Lock()
+	if _, stillThere := fake.files["storage/GMS1.jlJCAC"]; stillThere {
+		fake.mu.Unlock()
+		t.Fatal("expected real router SMS storage/GMS1.jlJCAC to be deleted when sole active row deleted")
+	}
+	fake.mu.Unlock()
+
+	// 4) Reverse deletion order: soft-delete real SMS locally (delete_spool=false), then delete legacy ghost sharing its basename
+	// with delete_spool=true -> must still preserve the retained router spool file and return deleted_spool: false.
+	fake.mu.Lock()
+	fake.files["storage/GMS1.rev"] = []byte("From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\n\nRetained on router")
+	fake.mu.Unlock()
+	if _, _, err := store.UpsertInbound(Message{
+		ID:            "real-rev",
+		Direction:     "inbound",
+		Slot:          1,
+		Sender:        "#CMHKNotice",
+		Body:          "Retained on router",
+		SpoolDir:      "storage",
+		SpoolBasename: "GMS1.rev",
+		ContentHash:   "real-rev-hash",
+		Status:        "stored",
+		ReceivedAt:    "2026-11-27T23:17:26Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.UpsertInbound(Message{
+		ID:            "ghost-rev",
+		Direction:     "inbound",
+		Slot:          1,
+		Sender:        "",
+		Body:          "",
+		SpoolDir:      "incoming",
+		SpoolBasename: "GMS1.rev",
+		ContentHash:   "ghost-rev-hash",
+		Status:        "received",
+		ReceivedAt:    "2026-11-27T23:17:25Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	localDelReq := httptest.NewRequest(http.MethodDelete, "/api/sms/real-rev?delete_spool=false", nil)
+	localDelRec := httptest.NewRecorder()
+	mux.ServeHTTP(localDelRec, localDelReq)
+	if localDelRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on local soft-delete of real-rev, got %d", localDelRec.Code)
+	}
+	if code, body := callDelete("ghost-rev"); code != http.StatusOK || body["deleted_spool"] != false {
+		t.Fatalf("expected 200 with deleted_spool=false when deleting ghost after local soft-delete of real SMS, got %d %v", code, body)
+	}
+	fake.mu.Lock()
+	if _, ok := fake.files["storage/GMS1.rev"]; !ok {
+		fake.mu.Unlock()
+		t.Fatal("deleting ghost-rev unexpectedly removed retained router file storage/GMS1.rev")
+	}
+	fake.mu.Unlock()
+
+	// 5) Deleting a sole active row with delete_spool=true when the file is already absent on the router reports deleted_spool: false.
+	if _, _, err := store.UpsertInbound(Message{
+		ID:            "real-absent",
+		Direction:     "inbound",
+		Slot:          1,
+		Sender:        "#CMHKNotice",
+		Body:          "Already removed on router",
+		SpoolDir:      "storage",
+		SpoolBasename: "GMS1.alreadygone",
+		ContentHash:   "absent-hash",
+		Status:        "stored",
+		ReceivedAt:    "2026-11-27T23:17:27Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := callDelete("real-absent"); code != http.StatusOK || body["deleted_spool"] != false {
+		t.Fatalf("expected 200 with deleted_spool=false when router spool file is already absent, got %d %v", code, body)
+	}
+
+	// 6) Two active non-ghost rows sharing a basename directly exercise HasOtherActiveWithBasename:
+	// deleting the first with delete_spool=true preserves the router file (deleted_spool: false),
+	// and deleting the second removes it (deleted_spool: true).
+	fake.mu.Lock()
+	fake.files["storage/GMS1.dup"] = []byte("From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\n\nFull message")
+	fake.mu.Unlock()
+	for _, rec := range []Message{
+		{ID: "dup-1", Direction: "inbound", Slot: 1, Sender: "#CMHKNotice", Body: "Trunc", SpoolDir: "storage", SpoolBasename: "GMS1.dup", ContentHash: "dup-h1", Status: "stored", ReceivedAt: "2026-11-27T23:17:26Z"},
+		{ID: "dup-2", Direction: "inbound", Slot: 1, Sender: "#CMHKNotice", Body: "Full message", SpoolDir: "storage", SpoolBasename: "GMS1.dup", ContentHash: "dup-h2", Status: "stored", ReceivedAt: "2026-11-27T23:17:27Z"},
+	} {
+		if _, _, err := store.UpsertInbound(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, body := callDelete("dup-1"); code != http.StatusOK || body["deleted_spool"] != false {
+		t.Fatalf("expected 200 with deleted_spool=false when another active non-ghost row shares basename, got %d %v", code, body)
+	}
+	fake.mu.Lock()
+	if _, ok := fake.files["storage/GMS1.dup"]; !ok {
+		fake.mu.Unlock()
+		t.Fatal("deleting dup-1 unexpectedly removed shared router file storage/GMS1.dup")
+	}
+	fake.mu.Unlock()
+	if code, body := callDelete("dup-2"); code != http.StatusOK || body["deleted_spool"] != true {
+		t.Fatalf("expected 200 with deleted_spool=true when deleting final active row for GMS1.dup, got %d %v", code, body)
+	}
+	fake.mu.Lock()
+	if _, stillThere := fake.files["storage/GMS1.dup"]; stillThere {
+		fake.mu.Unlock()
+		t.Fatal("expected storage/GMS1.dup to be removed after deleting final active row")
+	}
+	fake.mu.Unlock()
+
+	// 7) Deleting the real SMS FIRST with delete_spool=true while a legacy ghost shares its basename
+	// removes the router file immediately (legacy ghosts do not block real SMS removal), and
+	// deleting the ghost afterward reports deleted_spool: false.
+	fake.mu.Lock()
+	fake.files["storage/GMS1.realFirst"] = []byte("From: #CMHKNotice\nReceived: 26-11-28 07:17:26\nSlot: 1\nAlphabet: UTF-8\n\nReal first")
+	fake.mu.Unlock()
+	if _, _, err := store.UpsertInbound(Message{
+		ID: "real-first", Direction: "inbound", Slot: 1, Sender: "#CMHKNotice", Body: "Real first",
+		SpoolDir: "storage", SpoolBasename: "GMS1.realFirst", ContentHash: "rf-1", Status: "stored", ReceivedAt: "2026-11-27T23:17:28Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.UpsertInbound(Message{
+		ID: "ghost-after", Direction: "inbound", Slot: 1, Sender: "", Body: "",
+		SpoolDir: "incoming", SpoolBasename: "GMS1.realFirst", ContentHash: "rf-ghost", Status: "received", ReceivedAt: "2026-11-27T23:17:27Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := callDelete("real-first"); code != http.StatusOK || body["deleted_spool"] != true {
+		t.Fatalf("expected 200 with deleted_spool=true when deleting real SMS first while ghost coexists, got %d %v", code, body)
+	}
+	fake.mu.Lock()
+	if _, stillThere := fake.files["storage/GMS1.realFirst"]; stillThere {
+		fake.mu.Unlock()
+		t.Fatal("expected storage/GMS1.realFirst to be removed when real SMS deleted first")
+	}
+	fake.mu.Unlock()
+	if code, body := callDelete("ghost-after"); code != http.StatusOK || body["deleted_spool"] != false {
+		t.Fatalf("expected 200 with deleted_spool=false when deleting leftover ghost afterward, got %d %v", code, body)
 	}
 }
