@@ -1,7 +1,9 @@
 package dsl
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -82,6 +84,15 @@ func unwrapParens(n Node) Node {
 	}
 }
 
+const (
+	jsMinSafeInt int64 = -9007199254740991
+	jsMaxSafeInt int64 = 9007199254740991
+)
+
+func isJSSafeInt64(v int64) bool {
+	return v >= jsMinSafeInt && v <= jsMaxSafeInt
+}
+
 func nodeToDNFLeaf(n Node, negated bool) (DNFLeaf, bool) {
 	n = unwrapParens(n)
 	switch node := n.(type) {
@@ -107,6 +118,11 @@ func nodeToDNFLeaf(n Node, negated bool) (DNFLeaf, bool) {
 		if !ok {
 			return DNFLeaf{}, false
 		}
+		if lit.Type == TypeInt {
+			if iv, isInt := lit.Value.(int64); isInt && !isJSSafeInt64(iv) {
+				return DNFLeaf{}, false
+			}
+		}
 		return DNFLeaf{
 			Negated:   negated,
 			Field:     field,
@@ -122,6 +138,11 @@ func nodeToDNFLeaf(n Node, negated bool) (DNFLeaf, bool) {
 		}
 		vals := make([]any, 0, len(node.Items))
 		for _, it := range node.Items {
+			if it.Type == TypeInt {
+				if iv, isInt := it.Value.(int64); isInt && !isJSSafeInt64(iv) {
+					return DNFLeaf{}, false
+				}
+			}
 			vals = append(vals, it.Value)
 		}
 		return DNFLeaf{
@@ -163,7 +184,11 @@ func FromDNF(model DNFModel) (string, *Diagnostic) {
 // FromDNFForContext serializes a Visual Builder DNFModel into a canonical wirefilter expression
 // and validates it against the supplied ParseContext.
 func FromDNFForContext(model DNFModel, pctx ParseContext) (string, *Diagnostic) {
+	pctx = normalizeParseContext(pctx)
 	if model.MatchAll {
+		if len(model.Groups) > 0 {
+			return "", &Diagnostic{Message: "match_all cannot be combined with condition groups"}
+		}
 		if _, diag := ParseForContext("true", pctx); diag != nil {
 			return "", diag
 		}
@@ -179,7 +204,7 @@ func FromDNFForContext(model DNFModel, pctx ParseContext) (string, *Diagnostic) 
 		}
 		leafStrs := make([]string, 0, len(g.Leaves))
 		for _, lf := range g.Leaves {
-			s, err := formatDNFLeaf(lf)
+			s, err := validateAndFormatDNFLeaf(lf, pctx)
 			if err != nil {
 				return "", &Diagnostic{Message: err.Error()}
 			}
@@ -198,60 +223,211 @@ func FromDNFForContext(model DNFModel, pctx ParseContext) (string, *Diagnostic) 
 	return expr, nil
 }
 
-func formatDNFLeaf(lf DNFLeaf) (string, error) {
+func isKnownDNFOperator(op string) bool {
+	switch op {
+	case "bool", "eq", "ne", "lt", "le", "gt", "ge", "contains", "starts_with", "ends_with", "matches", "in":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSignedDecimalDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	start := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return false
+		}
+		start = 1
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func checkJSSafeInt64(n int64) (int64, error) {
+	if !isJSSafeInt64(n) {
+		return 0, fmt.Errorf("integer %d exceeds Visual Builder safe range (±9007199254740991); use a safe placeholder to switch to raw expression mode for 64-bit values", n)
+	}
+	return n, nil
+}
+
+func parseStrictDNFInt(v any) (int64, error) {
+	switch x := v.(type) {
+	case int:
+		return checkJSSafeInt64(int64(x))
+	case int64:
+		return checkJSSafeInt64(x)
+	case json.Number:
+		n, err := strconv.ParseInt(x.String(), 10, 64)
+		if err != nil {
+			if isSignedDecimalDigits(x.String()) {
+				return 0, fmt.Errorf("integer %s exceeds Visual Builder safe range (±9007199254740991); use a safe placeholder to switch to raw expression mode for 64-bit values", x.String())
+			}
+			return 0, fmt.Errorf("expected exact integer value, got %q", x.String())
+		}
+		return checkJSSafeInt64(n)
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x || x < -9007199254740991 || x > 9007199254740991 {
+			return 0, fmt.Errorf("expected exact JS-safe integer (±9007199254740991), got %v", x)
+		}
+		return int64(x), nil
+	case string:
+		if isSignedDecimalDigits(x) {
+			n, err := strconv.ParseInt(x, 10, 64)
+			if err != nil || !isJSSafeInt64(n) {
+				return 0, fmt.Errorf("integer %s exceeds Visual Builder safe range (±9007199254740991); use a safe placeholder to switch to raw expression mode for 64-bit values", x)
+			}
+		}
+		return 0, fmt.Errorf("expected integer value, got %T", v)
+	default:
+		return 0, fmt.Errorf("expected integer value, got %T", v)
+	}
+}
+
+func validateAndFormatDNFLeaf(lf DNFLeaf, pctx ParseContext) (string, error) {
+	if lf.Field == "" {
+		return "", fmt.Errorf("field cannot be empty")
+	}
+	toks, diag := Lex(lf.Field)
+	if diag != nil || len(toks) != 2 || toks[0].Kind != TokIdent || toks[1].Kind != TokEOF || toks[0].Lexeme != lf.Field {
+		return "", fmt.Errorf("invalid DNF field %q", lf.Field)
+	}
+	p := &Parser{pctx: pctx}
+	if _, fDiag := p.resolveField(toks[0]); fDiag != nil {
+		return "", fmt.Errorf("%s", fDiag.Message)
+	}
+	fc, ok := LookupFieldConstraint(lf.Field)
+	if !ok {
+		return "", fmt.Errorf("unknown field %q", lf.Field)
+	}
+
+	if !isKnownDNFOperator(lf.Operator) {
+		return "", fmt.Errorf("unsupported DNF operator %q", lf.Operator)
+	}
+
+	switch lf.Transform {
+	case "", "lower", "upper", "len":
+	default:
+		return "", fmt.Errorf("unsupported transform %q", lf.Transform)
+	}
+	if lf.Transform != "" {
+		if lf.Operator == "bool" || fc.Type != TypeString || !fc.AllowTransforms {
+			return "", fmt.Errorf("transform %s() is not allowed on %q", lf.Transform, lf.Field)
+		}
+	}
+
+	if fc.Type == TypeBool {
+		if lf.Operator != "bool" || !fc.AllowsOp("bool") {
+			return "", fmt.Errorf("operator %q is not allowed for Bool field %q (use \"bool\")", lf.Operator, lf.Field)
+		}
+		if lf.Value != nil {
+			return "", fmt.Errorf("Bool field %q must not carry a comparison value", lf.Field)
+		}
+		if lf.Negated {
+			return "not " + lf.Field, nil
+		}
+		return lf.Field, nil
+	}
+
+	if lf.Operator == "bool" {
+		return "", fmt.Errorf("operator \"bool\" is only allowed on Bool fields, got %s field %q", fc.Type, lf.Field)
+	}
+
 	lhs := lf.Field
 	if lf.Transform != "" {
 		lhs = fmt.Sprintf("%s(%s)", lf.Transform, lf.Field)
 	}
-	switch lf.Operator {
-	case "bool":
-		if lf.Negated {
-			return "not " + lhs, nil
-		}
-		return lhs, nil
-	case "in":
+
+	effConstraint := fc
+	if lf.Transform == "len" {
+		effConstraint = LenConstraint
+	}
+	effOp := lf.Operator
+	if lf.Negated {
+		effOp = "!" + lf.Operator
+	}
+	if !effConstraint.AllowsOp(effOp) {
+		return "", fmt.Errorf("operator %q is not allowed for %s (allowed: %s)", formatOpForDiagnostic(effOp), lhs, effConstraint.FormatAllowedOps())
+	}
+
+	if lf.Operator == "in" {
 		items, ok := toAnySlice(lf.Value)
 		if !ok || len(items) == 0 {
 			return "", fmt.Errorf("operator 'in' requires non-empty set values")
 		}
 		parts := make([]string, 0, len(items))
 		for _, it := range items {
-			parts = append(parts, formatLiteral(it))
+			switch effConstraint.Type {
+			case TypeString:
+				s, isStr := it.(string)
+				if !isStr {
+					return "", fmt.Errorf("set element for String operand %q must be string, got %T", lhs, it)
+				}
+				parts = append(parts, quoteWirefilterString(s))
+			case TypeInt:
+				n, err := parseStrictDNFInt(it)
+				if err != nil {
+					return "", fmt.Errorf("set element for Int operand %q: %w", lhs, err)
+				}
+				parts = append(parts, strconv.FormatInt(n, 10))
+			default:
+				return "", fmt.Errorf("unsupported set operand type %s", effConstraint.Type)
+			}
 		}
 		if lf.Negated {
 			return fmt.Sprintf("%s not in {%s}", lhs, strings.Join(parts, " ")), nil
 		}
 		return fmt.Sprintf("%s in {%s}", lhs, strings.Join(parts, " ")), nil
-	case "matches":
-		strVal := fmt.Sprintf("%v", lf.Value)
+	}
+
+	if lf.Operator == "matches" {
+		strVal, isStr := lf.Value.(string)
+		if !isStr {
+			return "", fmt.Errorf("operator 'matches' requires string pattern, got %T", lf.Value)
+		}
 		if lf.Negated {
 			return fmt.Sprintf("%s not matches %s", lhs, formatRegexLiteral(strVal)), nil
 		}
 		return fmt.Sprintf("%s matches %s", lhs, formatRegexLiteral(strVal)), nil
+	}
+
+	var litStr string
+	switch effConstraint.Type {
+	case TypeString:
+		strVal, isStr := lf.Value.(string)
+		if !isStr {
+			return "", fmt.Errorf("value for String operand %q must be string, got %T", lhs, lf.Value)
+		}
+		litStr = quoteWirefilterString(strVal)
+	case TypeInt:
+		n, err := parseStrictDNFInt(lf.Value)
+		if err != nil {
+			return "", fmt.Errorf("value for Int operand %q: %w", lhs, err)
+		}
+		litStr = strconv.FormatInt(n, 10)
 	default:
-		core := fmt.Sprintf("%s %s %s", lhs, lf.Operator, formatLiteral(lf.Value))
+		return "", fmt.Errorf("unsupported operand type %s", effConstraint.Type)
+	}
+
+	switch lf.Operator {
+	case "contains", "starts_with", "ends_with":
+		if lf.Negated {
+			return fmt.Sprintf("%s not %s %s", lhs, lf.Operator, litStr), nil
+		}
+		return fmt.Sprintf("%s %s %s", lhs, lf.Operator, litStr), nil
+	default:
+		core := fmt.Sprintf("%s %s %s", lhs, lf.Operator, litStr)
 		if lf.Negated {
 			return fmt.Sprintf("not (%s)", core), nil
 		}
 		return core, nil
-	}
-}
-
-func formatLiteral(v any) string {
-	switch x := v.(type) {
-	case bool:
-		if x {
-			return "true"
-		}
-		return "false"
-	case int:
-		return strconv.Itoa(x)
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case float64:
-		return strconv.FormatInt(int64(x), 10)
-	default:
-		return quoteWirefilterString(fmt.Sprintf("%v", x))
 	}
 }
 
@@ -321,6 +497,12 @@ func toAnySlice(v any) ([]any, bool) {
 		}
 		return out, true
 	case []int:
+		out := make([]any, len(s))
+		for i, x := range s {
+			out[i] = x
+		}
+		return out, true
+	case []json.Number:
 		out := make([]any, len(s))
 		for i, x := range s {
 			out[i] = x

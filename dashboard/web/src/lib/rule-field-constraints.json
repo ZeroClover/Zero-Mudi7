@@ -1,0 +1,217 @@
+{
+  "len_operators": ["eq", "ne", "gt", "ge", "lt", "le"],
+  "static_fields": {
+    "sms.body": {
+      "type": "String",
+      "allowed_operators": [
+        "eq",
+        "ne",
+        "contains",
+        "!contains",
+        "starts_with",
+        "!starts_with",
+        "ends_with",
+        "!ends_with",
+        "matches",
+        "!matches",
+        "in",
+        "!in"
+      ],
+      "allow_transforms": true
+    },
+    "sms.sender": {
+      "type": "String",
+      "allowed_operators": [
+        "eq",
+        "ne",
+        "contains",
+        "!contains",
+        "starts_with",
+        "!starts_with",
+        "ends_with",
+        "!ends_with",
+        "matches",
+        "!matches",
+        "in",
+        "!in"
+      ],
+      "allow_transforms": true
+    },
+    "sms.sender.toa": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "in", "!in"],
+      "allow_transforms": false
+    },
+    "sms.slot": {
+      "type": "Int",
+      "allowed_operators": ["eq"],
+      "allow_transforms": false,
+      "allowed_int_values": [1, 2]
+    },
+    "sms.sim_name": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "contains", "!contains", "in", "!in"],
+      "allow_transforms": false
+    },
+    "sms.length": {
+      "type": "Int",
+      "allowed_operators": ["gt", "ge", "lt", "le", "eq", "ne"],
+      "allow_transforms": false
+    },
+    "webhook.rule_id": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "in", "!in"],
+      "allow_transforms": false
+    },
+    "webhook.name": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "contains", "!contains", "in", "!in"],
+      "allow_transforms": false
+    },
+    "webhook.method": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "in", "!in"],
+      "allow_transforms": false,
+      "allowed_string_values": ["GET", "POST", "PUT", "PATCH", "DELETE"]
+    },
+    "webhook.body": {
+      "type": "String",
+      "allowed_operators": [
+        "eq",
+        "ne",
+        "contains",
+        "!contains",
+        "starts_with",
+        "!starts_with",
+        "ends_with",
+        "!ends_with",
+        "matches",
+        "!matches",
+        "in",
+        "!in"
+      ],
+      "allow_transforms": true
+    },
+    "webhook.query": {
+      "type": "String",
+      "allowed_operators": [
+        "eq",
+        "ne",
+        "contains",
+        "!contains",
+        "starts_with",
+        "!starts_with",
+        "ends_with",
+        "!ends_with",
+        "matches",
+        "!matches"
+      ],
+      "allow_transforms": true
+    },
+    "webhook.content_type": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "starts_with", "!starts_with", "in", "!in"],
+      "allow_transforms": false
+    },
+    "cellular.active_slot": {
+      "type": "Int",
+      "allowed_operators": ["eq"],
+      "allow_transforms": false,
+      "allowed_int_values": [1, 2]
+    },
+    "cellular.rat": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "in", "!in"],
+      "allow_transforms": false,
+      "allowed_string_values": ["NR5G-SA", "NR5G-NSA", "NR5G", "LTE", "WCDMA"]
+    },
+    "cellular.failover_enabled": {
+      "type": "Bool",
+      "allowed_operators": ["bool"],
+      "allow_transforms": false
+    },
+    "cellular.slot1.sim_available": {
+      "type": "Bool",
+      "allowed_operators": ["bool"],
+      "allow_transforms": false
+    },
+    "cellular.slot2.sim_available": {
+      "type": "Bool",
+      "allowed_operators": ["bool"],
+      "allow_transforms": false
+    },
+    "cellular.esim.available": {
+      "type": "Bool",
+      "allowed_operators": ["bool"],
+      "allow_transforms": false
+    },
+    "cellular.slot1.registered": {
+      "type": "Bool",
+      "allowed_operators": ["bool"],
+      "allow_transforms": false
+    },
+    "cellular.slot2.registered": {
+      "type": "Bool",
+      "allowed_operators": ["bool"],
+      "allow_transforms": false
+    },
+    "cellular.slot1.data_available": {
+      "type": "Bool",
+      "allowed_operators": ["bool"],
+      "allow_transforms": false
+    },
+    "cellular.slot2.data_available": {
+      "type": "Bool",
+      "allowed_operators": ["bool"],
+      "allow_transforms": false
+    }
+  },
+  "dynamic_families": {
+    "webhook.header.*": {
+      "type": "String",
+      "allowed_operators": [
+        "eq",
+        "ne",
+        "contains",
+        "!contains",
+        "starts_with",
+        "!starts_with",
+        "ends_with",
+        "!ends_with",
+        "matches",
+        "!matches",
+        "in",
+        "!in"
+      ],
+      "allow_transforms": true
+    },
+    "webhook.query.*": {
+      "type": "String",
+      "allowed_operators": [
+        "eq",
+        "ne",
+        "contains",
+        "!contains",
+        "starts_with",
+        "!starts_with",
+        "ends_with",
+        "!ends_with",
+        "matches",
+        "!matches",
+        "in",
+        "!in"
+      ],
+      "allow_transforms": true
+    },
+    "probe_status": {
+      "type": "Int",
+      "allowed_operators": ["eq", "ne", "gt", "ge", "lt", "le", "in", "!in"],
+      "allow_transforms": false
+    },
+    "probe_body": {
+      "type": "String",
+      "allowed_operators": ["matches", "!matches"],
+      "allow_transforms": false
+    }
+  }
+}

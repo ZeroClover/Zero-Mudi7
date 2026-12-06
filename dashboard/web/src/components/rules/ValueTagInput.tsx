@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { X } from "lucide-react";
+import { parseSafeVisualInt } from "@/lib/rules";
 import { cn } from "@/lib/utils";
 
 interface ValueTagInputProps {
@@ -38,10 +39,14 @@ export function ValueTagInput({
     for (const p of parts) {
       if (valueType === "Int") {
         if (!/^-?\d+$/.test(p)) {
-          setDraftError("Enter integer values only");
+          setDraftError("Not added — enter integer values only");
           return;
         }
-        const n = parseInt(p, 10);
+        const n = parseSafeVisualInt(p);
+        if (n === null) {
+          setDraftError("Not added — integer exceeds safe range (±9,007,199,254,740,991); use Raw mode");
+          return;
+        }
         if (!existingSet.has(String(n))) {
           existingSet.add(String(n));
           added.push(n);

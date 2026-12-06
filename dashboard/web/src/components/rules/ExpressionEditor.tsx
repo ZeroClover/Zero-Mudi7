@@ -9,12 +9,14 @@ import {
   X,
 } from "lucide-react";
 import {
+  RESERVED_HEADER_KEYS,
   TRANSFORM_OPTIONS,
   WEBHOOK_HEADER_CUSTOM_SENTINEL,
   WEBHOOK_QUERY_CUSTOM_SENTINEL,
   changeLeafField,
   changeLeafOperator,
   changeLeafTransform,
+  getAllowedRawOperatorsForContext,
   getAvailableFieldsForContext,
   getBoolLeafValue,
   getEffectiveLeafType,
@@ -26,6 +28,9 @@ import {
   isProbeBodyField,
   makeDefaultDNFForContext,
   makeDefaultLeafForInsert,
+  parseSafeVisualInt,
+  resolveRawCursorOperand,
+  utf8ByteOffsetToUtf16Index,
   type DNFLeaf,
   type DNFModel,
   type DiagnosticError,
@@ -168,24 +173,37 @@ interface ExpressionEditorProps {
   expression: string;
   isDNF: boolean;
   diagError: DiagnosticError | null;
+  rawInvalid?: boolean;
   onUpdateDNF: (nextDNF: DNFModel, immediate?: boolean) => void;
   onChangeExpression: (nextExpression: string) => void;
   onSwitchToVisual: () => void;
   onSwitchToRaw: () => void;
 }
 
-const RAW_QUICK_OPERATORS = [
-  { label: "and", insert: " and " },
-  { label: "or", insert: " or " },
-  { label: "not", insert: "not " },
-  { label: "eq", insert: " eq " },
-  { label: "ne", insert: " ne " },
-  { label: "contains", insert: ' contains ""' },
-  { label: "matches", insert: ' matches r#""#' },
-  { label: "not matches", insert: ' not matches r#""#' },
-  { label: "in {…}", insert: ' in {""}' },
-  { label: "not in {…}", insert: " not in {200, 204}" },
-  { label: "true", insert: "true" },
+const RAW_LOGICAL_CHIPS = [
+  { label: "and", insert: " and ", title: "Logical AND" },
+  { label: "or", insert: " or ", title: "Logical OR" },
+  { label: "not", insert: "not ", title: "Logical negation" },
+  { label: "true", insert: "true", title: "Always match" },
+];
+
+const RAW_COMPARISON_CHIPS = [
+  { key: "eq", label: "eq", insert: " eq " },
+  { key: "ne", label: "ne", insert: " ne " },
+  { key: "gt", label: "gt", insert: " gt " },
+  { key: "ge", label: "ge", insert: " ge " },
+  { key: "lt", label: "lt", insert: " lt " },
+  { key: "le", label: "le", insert: " le " },
+  { key: "contains", label: "contains", insert: ' contains ""' },
+  { key: "!contains", label: "not contains", insert: ' not contains ""' },
+  { key: "starts_with", label: "starts_with", insert: ' starts_with ""' },
+  { key: "!starts_with", label: "not starts_with", insert: ' not starts_with ""' },
+  { key: "ends_with", label: "ends_with", insert: ' ends_with ""' },
+  { key: "!ends_with", label: "not ends_with", insert: ' not ends_with ""' },
+  { key: "matches", label: "matches", insert: ' matches r#""#' },
+  { key: "!matches", label: "not matches", insert: ' not matches r#""#' },
+  { key: "in", label: "in {…}", insert: ' in {""}' },
+  { key: "!in", label: "not in {…}", insert: ' not in {""}' },
 ];
 
 function NumericValueInput({
@@ -197,7 +215,7 @@ function NumericValueInput({
   value: unknown;
   placeholder: string;
   ariaLabel: string;
-  onCommit: (num: number) => void;
+  onCommit: (val: number | string) => void;
 }) {
   const numericStr = value === undefined || value === null ? "" : String(value);
   const [draft, setDraft] = useState(numericStr);
@@ -209,44 +227,58 @@ function NumericValueInput({
     }
   }, [numericStr, focused]);
 
-  const invalid = draft.trim() !== "" && !/^-?\d+$/.test(draft.trim());
+  const trimmedDraft = draft.trim();
+  const parsedSafe = parseSafeVisualInt(trimmedDraft);
+  const isOutOfRangeInt = trimmedDraft !== "" && /^-?\d+$/.test(trimmedDraft) && parsedSafe === null;
+  const invalid = trimmedDraft !== "" && parsedSafe === null;
 
   return (
-    <input
-      type="text"
-      inputMode="numeric"
-      aria-label={ariaLabel}
-      value={draft}
-      placeholder={placeholder}
-      onFocus={() => setFocused(true)}
-      onBlur={() => {
-        setFocused(false);
-        const trimmed = draft.trim();
-        if (/^-?\d+$/.test(trimmed)) {
-          onCommit(parseInt(trimmed, 10));
-        } else {
-          setDraft(numericStr);
-        }
-      }}
-      onChange={(e) => {
-        const next = e.target.value;
-        setDraft(next);
-        const trimmed = next.trim();
-        if (/^-?\d+$/.test(trimmed)) {
-          onCommit(parseInt(trimmed, 10));
-        }
-      }}
-      className={cn(
-        "flex h-9 w-full rounded-lg border px-3 text-[13px] text-slate-900 placeholder:text-slate-400 transition-colors focus-visible:outline-none focus-visible:ring-2 dark:text-slate-100 dark:placeholder:text-slate-500",
-        invalid
-          ? "border-red-400 bg-white focus-visible:ring-red-500/20 dark:border-red-500/70 dark:bg-slate-950"
-          : "border-slate-300/90 bg-white hover:border-slate-400 focus-visible:border-blue-500 focus-visible:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:hover:border-slate-600",
+    <div className="space-y-1">
+      <input
+        type="text"
+        inputMode="numeric"
+        aria-label={ariaLabel}
+        value={draft}
+        placeholder={placeholder}
+        onFocus={() => setFocused(true)}
+        onBlur={() => {
+          setFocused(false);
+          const trimmed = draft.trim();
+          const safe = parseSafeVisualInt(trimmed);
+          if (safe !== null) {
+            onCommit(safe);
+          } else if (trimmed === "" || trimmed === "-") {
+            setDraft(numericStr);
+          } else {
+            onCommit(trimmed);
+          }
+        }}
+        onChange={(e) => {
+          const next = e.target.value;
+          setDraft(next);
+          const trimmed = next.trim();
+          const safe = parseSafeVisualInt(trimmed);
+          if (safe !== null) {
+            onCommit(safe);
+          } else if (trimmed !== "" && trimmed !== "-") {
+            onCommit(trimmed);
+          }
+        }}
+        className={cn(
+          "flex h-9 w-full rounded-lg border px-3 text-[13px] text-slate-900 placeholder:text-slate-400 transition-colors focus-visible:outline-none focus-visible:ring-2 dark:text-slate-100 dark:placeholder:text-slate-500",
+          invalid
+            ? "border-red-400 bg-white focus-visible:ring-red-500/20 dark:border-red-500/70 dark:bg-slate-950"
+            : "border-slate-300/90 bg-white hover:border-slate-400 focus-visible:border-blue-500 focus-visible:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:hover:border-slate-600",
+        )}
+      />
+      {isOutOfRangeInt && (
+        <p className="text-[11px] leading-tight text-red-600 dark:text-red-400">
+          Exceeds Visual Builder safe integer range (±9,007,199,254,740,991). Enter a safe placeholder first, click Edit expression, then enter the 64-bit integer in Raw mode.
+        </p>
       )}
-    />
+    </div>
   );
 }
-
-const RESERVED_HEADER_KEYS = new Set(["authorization", "proxy_authorization", "cookie"]);
 
 export function ExpressionEditor({
   ruleKind,
@@ -259,6 +291,7 @@ export function ExpressionEditor({
   expression,
   isDNF,
   diagError,
+  rawInvalid = false,
   onUpdateDNF,
   onChangeExpression,
   onSwitchToVisual,
@@ -266,6 +299,13 @@ export function ExpressionEditor({
 }: ExpressionEditorProps) {
   const [copied, setCopied] = useState(false);
   const rawTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [rawCursorPos, setRawCursorPos] = useState<number>(expression.length);
+
+  useEffect(() => {
+    if (editorMode === "raw") {
+      setRawCursorPos(expression.length);
+    }
+  }, [editorMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const ruleCtx: RuleContext = useMemo(
     () => ({ kind: ruleKind, triggerSource }),
@@ -280,6 +320,22 @@ export function ExpressionEditor({
   const availableFields = useMemo(
     () => getAvailableFieldsForContext(ruleCtx, dynamicSources),
     [ruleCtx, dynamicSources],
+  );
+
+  const allowedContextRawOps = useMemo(
+    () => getAllowedRawOperatorsForContext(ruleCtx, dynamicSources),
+    [ruleCtx, dynamicSources],
+  );
+
+  const clampedCursorPos = Math.min(rawCursorPos, expression.length);
+  const cursorOperand = useMemo(
+    () => resolveRawCursorOperand(expression.slice(0, clampedCursorPos), ruleCtx, dynamicSources),
+    [expression, clampedCursorPos, ruleCtx, dynamicSources],
+  );
+
+  const visibleRawComparisonChips = useMemo(
+    () => RAW_COMPARISON_CHIPS.filter((c) => allowedContextRawOps.has(c.key)),
+    [allowedContextRawOps],
   );
 
   const fieldOptions: RuleSelectOption[] = useMemo(
@@ -318,16 +374,23 @@ export function ExpressionEditor({
   const insertAtCursor = (snippet: string) => {
     const el = rawTextareaRef.current;
     if (!el) {
-      onChangeExpression(expression ? `${expression}${snippet}` : snippet);
+      const next = expression ? `${expression}${snippet}` : snippet;
+      onChangeExpression(next);
+      setRawCursorPos(next.length);
       return;
     }
     const start = el.selectionStart ?? expression.length;
     const end = el.selectionEnd ?? expression.length;
-    const next = expression.slice(0, start) + snippet + expression.slice(end);
+    const effectiveSnippet =
+      snippet.startsWith(" ") && start > 0 && /\s$/.test(expression.slice(0, start))
+        ? snippet.slice(1)
+        : snippet;
+    const next = expression.slice(0, start) + effectiveSnippet + expression.slice(end);
+    const pos = start + effectiveSnippet.length;
     onChangeExpression(next);
+    setRawCursorPos(pos);
     requestAnimationFrame(() => {
       el.focus();
-      const pos = start + snippet.length;
       el.setSelectionRange(pos, pos);
     });
   };
@@ -376,21 +439,23 @@ export function ExpressionEditor({
   };
 
   const renderDiagnosticSnippet = (err: DiagnosticError) => {
-    if (!expression || err.end <= err.start || err.start < 0 || err.end > expression.length) {
+    const start = utf8ByteOffsetToUtf16Index(expression, err.start);
+    const end = utf8ByteOffsetToUtf16Index(expression, err.end);
+    if (!expression || end <= start || start < 0 || end > expression.length) {
       return null;
     }
-    const before = expression.slice(Math.max(0, err.start - 24), err.start);
-    const span = expression.slice(err.start, err.end);
-    const after = expression.slice(err.end, Math.min(expression.length, err.end + 24));
+    const before = expression.slice(Math.max(0, start - 24), start);
+    const span = expression.slice(start, end);
+    const after = expression.slice(end, Math.min(expression.length, end + 24));
     return (
       <div className="mt-1.5 overflow-x-auto rounded border border-red-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] text-slate-600 dark:border-red-500/30 dark:bg-slate-950/60 dark:text-slate-300">
-        {err.start > 24 && <span className="text-slate-400">…</span>}
+        {start > 24 && <span className="text-slate-400">…</span>}
         <span>{before}</span>
         <span className="rounded bg-red-100 px-0.5 font-semibold text-red-700 underline decoration-red-500 decoration-wavy dark:bg-red-500/25 dark:text-red-300">
           {span}
         </span>
         <span>{after}</span>
-        {err.end + 24 < expression.length && <span className="text-slate-400">…</span>}
+        {end + 24 < expression.length && <span className="text-slate-400">…</span>}
       </div>
     );
   };
@@ -540,27 +605,7 @@ export function ExpressionEditor({
                             const isPickOnly = Boolean(fieldDef.pickOnly && presetApplicable);
                             const hasQuickPick = Boolean(presetApplicable && !isPickOnly);
 
-                            // For pick-only fields, include any unlisted current value(s) from Raw mode so nothing is hidden.
-                            const pickOptions: FieldPreset[] = isPickOnly
-                              ? (() => {
-                                  const base = [...(fieldDef.presets || [])];
-                                  const known = new Set(base.map((p) => String(p.value)));
-                                  const currentVals = isIn
-                                    ? Array.isArray(lf.value)
-                                      ? (lf.value as (string | number)[])
-                                      : []
-                                    : lf.value !== undefined && lf.value !== null && String(lf.value) !== ""
-                                      ? [lf.value as string | number]
-                                      : [];
-                                  for (const cv of currentVals) {
-                                    if (!known.has(String(cv))) {
-                                      known.add(String(cv));
-                                      base.push({ label: String(cv), value: cv });
-                                    }
-                                  }
-                                  return base;
-                                })()
-                              : [];
+                            const pickOptions: FieldPreset[] = isPickOnly ? fieldDef.presets || [] : [];
 
                             const headerForbidden =
                               isHeaderLeaf && RESERVED_HEADER_KEYS.has(dynamicKey.toLowerCase());
@@ -701,7 +746,7 @@ export function ExpressionEditor({
                                         );
                                       }
                                     }}
-                                    menuClassName="min-w-[220px]"
+                                    menuClassName="w-max min-w-full sm:min-w-[310px] max-w-[calc(100vw-2rem)]"
                                   />
                                 </div>
 
@@ -912,14 +957,15 @@ export function ExpressionEditor({
         ) : (
           /* Raw Wirefilter Expression Editor */
           <div className="space-y-3">
-            {!isDNF && (
+            {!isDNF && !diagError && (
               <div className="flex items-start gap-2.5 rounded-lg border border-amber-200/90 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200">
                 <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                 <div>
-                  <span className="font-medium">Nested non-DNF logic detected.</span> This expression is valid and
-                  editable here without data loss, but requires DNF structure (<code className="font-mono">OR</code> of{" "}
-                  <code className="font-mono">AND</code> conditions, or <code className="font-mono">true</code>) to
-                  switch back to the Visual Builder.
+                  <span className="font-medium">Raw-only expression structure or 64-bit integer literal.</span> This
+                  expression is valid and editable here without data loss, but switching back to the Visual Builder
+                  requires DNF structure (<code className="font-mono">OR</code> of{" "}
+                  <code className="font-mono">AND</code> conditions, or <code className="font-mono">true</code>) with
+                  safe integers (±9,007,199,254,740,991).
                 </div>
               </div>
             )}
@@ -947,8 +993,10 @@ export function ExpressionEditor({
                   </button>
                   <button
                     type="button"
+                    disabled={rawInvalid}
                     onClick={onSwitchToVisual}
-                    className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-blue-600 transition-colors hover:text-blue-700 hover:underline dark:text-blue-400 dark:hover:text-blue-300"
+                    title={rawInvalid ? "Fix expression errors before switching to Visual Builder" : undefined}
+                    className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-blue-600 transition-colors hover:text-blue-700 hover:underline disabled:cursor-not-allowed disabled:opacity-45 disabled:no-underline dark:text-blue-400 dark:hover:text-blue-300"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" />
                     Use expression builder
@@ -960,7 +1008,13 @@ export function ExpressionEditor({
                 id="raw-rule-expression"
                 ref={rawTextareaRef}
                 value={expression}
-                onChange={(e) => onChangeExpression(e.target.value)}
+                onChange={(e) => {
+                  setRawCursorPos(e.target.selectionStart ?? e.target.value.length);
+                  onChangeExpression(e.target.value);
+                }}
+                onSelect={(e) => setRawCursorPos(e.currentTarget.selectionStart ?? expression.length)}
+                onClick={(e) => setRawCursorPos(e.currentTarget.selectionStart ?? expression.length)}
+                onKeyUp={(e) => setRawCursorPos(e.currentTarget.selectionStart ?? expression.length)}
                 rows={4}
                 spellCheck={false}
                 placeholder="Enter wirefilter expression…"
@@ -974,8 +1028,9 @@ export function ExpressionEditor({
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                 <span>
-                  Supports wirefilter operators, infix <code className="font-mono">not in</code> /{" "}
-                  <code className="font-mono">not matches</code>, RE2 regexes, and active HTTP probes.
+                  Supports wirefilter operators, infix <code className="font-mono">not contains</code> /{" "}
+                  <code className="font-mono">not starts_with</code> / <code className="font-mono">not ends_with</code> /{" "}
+                  <code className="font-mono">not in</code> / <code className="font-mono">not matches</code>, RE2 regexes, and active HTTP probes.
                 </span>
                 <span className="font-mono">{expression.length} characters</span>
               </div>
@@ -1007,17 +1062,65 @@ export function ExpressionEditor({
                   })}
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="mr-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">Operators:</span>
-                  {RAW_QUICK_OPERATORS.map((op) => (
+                  <span className="mr-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">Logic:</span>
+                  {RAW_LOGICAL_CHIPS.map((op) => (
                     <button
                       key={op.label}
                       type="button"
+                      title={op.title}
                       onClick={() => insertAtCursor(op.insert)}
                       className="cursor-pointer rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50/60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-blue-500/40 dark:hover:bg-blue-500/10"
                     >
                       {op.label}
                     </button>
                   ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="mr-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    {cursorOperand.status !== "none" ? `Operators (for ${cursorOperand.label}):` : "Operators:"}
+                  </span>
+                  {visibleRawComparisonChips.map((op) => {
+                    const isIntTarget = cursorOperand.status === "valid" && cursorOperand.valueType === "Int";
+                    const insertStr =
+                      op.key === "in"
+                        ? isIntTarget
+                          ? " in {200 204}"
+                          : ' in {""}'
+                        : op.key === "!in"
+                          ? isIntTarget
+                            ? " not in {200 204}"
+                            : ' not in {""}'
+                          : op.insert;
+
+                    let chipDisabled = false;
+                    let chipTitle = "";
+                    if (cursorOperand.status === "invalid") {
+                      chipDisabled = true;
+                      chipTitle = cursorOperand.reason;
+                    } else if (cursorOperand.status === "valid") {
+                      const allowedSet = new Set(cursorOperand.allowedOperators);
+                      if (!allowedSet.has(op.key)) {
+                        chipDisabled = true;
+                        chipTitle =
+                          cursorOperand.valueType === "Bool"
+                            ? "Boolean fields are used directly (field or not field) without comparison operators"
+                            : `Operator "${op.label}" is not allowed for ${cursorOperand.label}`;
+                      }
+                    }
+
+                    return (
+                      <button
+                        key={op.key}
+                        type="button"
+                        disabled={chipDisabled}
+                        title={chipTitle || undefined}
+                        onClick={() => insertAtCursor(insertStr)}
+                        className="cursor-pointer rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-slate-200 disabled:hover:bg-white dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-blue-500/40 dark:hover:bg-blue-500/10 dark:disabled:hover:border-slate-700 dark:disabled:hover:bg-slate-900"
+                      >
+                        {op.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -1073,7 +1176,9 @@ export function ExpressionEditor({
               <div className="min-w-0 flex-1">
                 <div className="font-medium">
                   Syntax / Type Error
-                  {diagError.end > diagError.start ? ` [${diagError.start}:${diagError.end}]` : ""}
+                  {diagError.end > diagError.start
+                    ? ` [${utf8ByteOffsetToUtf16Index(expression, diagError.start)}:${utf8ByteOffsetToUtf16Index(expression, diagError.end)}]`
+                    : ""}
                 </div>
                 <div className="mt-0.5 text-red-700/90 dark:text-red-300/90">{diagError.message}</div>
                 {renderDiagnosticSnippet(diagError)}

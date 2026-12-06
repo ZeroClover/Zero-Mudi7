@@ -78,6 +78,8 @@ type Rule struct {
 	RateLimitWindowSeconds int            `json:"rate_limit_window_seconds"`
 	Actions                []ActionConfig `json:"actions"`
 	IsDNF                  bool           `json:"is_dnf"`
+	ExpressionValid        bool           `json:"expression_valid"`
+	ExpressionError        string         `json:"expression_error,omitempty"`
 	CreatedAt              string         `json:"created_at"`
 	UpdatedAt              string         `json:"updated_at"`
 
@@ -465,15 +467,19 @@ func (s *Store) OutboundReferences() (map[string][]webhooks.Reference, map[strin
 			TriggerSource:        r.TriggerSource,
 			SkipOutboundIDLookup: true,
 		})
+		var rids []string
 		if diag == nil && ast != nil {
-			for _, rid := range dsl.ReferencedOutboundRuleIDs(ast) {
-				exprRefs[rid] = append(exprRefs[rid], webhooks.Reference{
-					Kind:  "automation_rule",
-					Usage: "expression",
-					ID:    r.ID,
-					Name:  r.Name,
-				})
-			}
+			rids = dsl.ReferencedOutboundRuleIDs(ast)
+		} else {
+			rids = dsl.ExtractOutboundRuleIDsLexical(r.Expression)
+		}
+		for _, rid := range rids {
+			exprRefs[rid] = append(exprRefs[rid], webhooks.Reference{
+				Kind:  "automation_rule",
+				Usage: "expression",
+				ID:    r.ID,
+				Name:  r.Name,
+			})
 		}
 	}
 	return actionRefs, exprRefs, nil
@@ -673,7 +679,12 @@ func scanRule(r rowScanner) (Rule, error) {
 		TriggerSource:        rule.TriggerSource,
 		SkipOutboundIDLookup: true,
 	}); diag == nil {
+		rule.ExpressionValid = true
 		_, rule.IsDNF = dsl.ToDNF(ast)
+	} else {
+		rule.ExpressionValid = false
+		rule.IsDNF = false
+		rule.ExpressionError = diag.Message
 	}
 	return rule, nil
 }

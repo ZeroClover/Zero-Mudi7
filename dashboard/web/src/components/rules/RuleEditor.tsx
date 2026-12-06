@@ -167,6 +167,7 @@ interface RuleEditorProps {
   expression: string;
   isDNF: boolean;
   diagError: DiagnosticError | null;
+  rawInvalid: boolean;
   saveError: string;
   actions: ActionConfig[];
   saving: boolean;
@@ -227,6 +228,7 @@ export function RuleEditor({
   expression,
   isDNF,
   diagError,
+  rawInvalid,
   saveError,
   actions,
   saving,
@@ -378,8 +380,9 @@ export function RuleEditor({
       <div className="space-y-2.5">
         <button
           type="button"
+          disabled={saving}
           onClick={onCancel}
-          className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-500 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+          className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-500 transition-colors hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-400 dark:hover:text-slate-100"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           Back to Automation Rules
@@ -395,6 +398,7 @@ export function RuleEditor({
         </div>
       </div>
 
+      <fieldset disabled={saving} className="min-w-0 space-y-5 border-0 p-0">
       {/* Card 1: Rule Details & Mode */}
       <Card>
         <CardHeader className="pb-4">
@@ -645,6 +649,7 @@ export function RuleEditor({
         expression={expression}
         isDNF={isDNF}
         diagError={diagError}
+        rawInvalid={rawInvalid}
         onUpdateDNF={onUpdateDNF}
         onChangeExpression={onChangeExpression}
         onSwitchToVisual={onSwitchToVisual}
@@ -1136,6 +1141,7 @@ export function RuleEditor({
           </div>
         </CardContent>
       </Card>
+      </fieldset>
 
       {saveError && (
         <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50/90 px-4 py-3 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/35 dark:text-red-300">
@@ -1146,13 +1152,13 @@ export function RuleEditor({
 
       {/* Bottom Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/90 bg-white px-5 py-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-900/70">
-        <Button type="button" variant="secondary" size="sm" onClick={onOpenDryRun}>
+        <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={onOpenDryRun}>
           <FlaskConical className="h-3.5 w-3.5" />
           Dry-Run Simulator
         </Button>
 
         <div className="flex items-center gap-2">
-          <Button type="button" variant="ghost" onClick={onCancel}>
+          <Button type="button" variant="ghost" disabled={saving} onClick={onCancel}>
             Cancel
           </Button>
           <Button
@@ -1161,7 +1167,8 @@ export function RuleEditor({
               saving ||
               !rateLimitCountValid ||
               cronInvalid ||
-              (editorMode === "visual" && diagError !== null)
+              (editorMode === "visual" && diagError !== null) ||
+              rawInvalid
             }
           >
             {saving ? "Saving…" : editingId ? "Save Changes" : "Create Rule"}

@@ -114,11 +114,13 @@ type Engine struct {
 	redactor  *redact.Redactor
 	logger    *slog.Logger
 
-	rateMu      sync.Mutex
-	ruleHits    map[string][]time.Time
-	httpClient  *http.Client
-	snapshotAge time.Duration
-	esimMaxAge  time.Duration
+	rateMu          sync.Mutex
+	ruleHits        map[string][]time.Time
+	warnedInvalidMu sync.Mutex
+	warnedInvalid   map[string]string
+	httpClient      *http.Client
+	snapshotAge     time.Duration
+	esimMaxAge      time.Duration
 }
 
 // NewEngine constructs an Automation Engine.
@@ -136,18 +138,19 @@ func NewEngine(
 	logger *slog.Logger,
 ) *Engine {
 	return &Engine{
-		store:     store,
-		smsStore:  smsStore,
-		creds:     creds,
-		webhooks:  whSvc,
-		connector: connector,
-		cellular:  cell,
-		sender:    sender,
-		runner:    runner,
-		broker:    broker,
-		redactor:  redactor,
-		logger:    logger,
-		ruleHits:  make(map[string][]time.Time),
+		store:         store,
+		smsStore:      smsStore,
+		creds:         creds,
+		webhooks:      whSvc,
+		connector:     connector,
+		cellular:      cell,
+		sender:        sender,
+		runner:        runner,
+		broker:        broker,
+		redactor:      redactor,
+		logger:        logger,
+		ruleHits:      make(map[string][]time.Time),
+		warnedInvalid: make(map[string]string),
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -262,6 +265,7 @@ func (e *Engine) evaluateAndExecuteRule(
 		SkipOutboundIDLookup: true,
 	})
 	if diag != nil {
+		e.warnInvalidStoredRuleOnce(rule, triggerType, diag)
 		return false
 	}
 
@@ -385,6 +389,27 @@ func (e *Engine) evaluateAndExecuteRule(
 		})
 	}
 	return true
+}
+
+func (e *Engine) warnInvalidStoredRuleOnce(rule Rule, triggerType string, diag *dsl.Diagnostic) {
+	e.warnedInvalidMu.Lock()
+	prev, seen := e.warnedInvalid[rule.ID]
+	if seen && prev == rule.UpdatedAt {
+		e.warnedInvalidMu.Unlock()
+		return
+	}
+	e.warnedInvalid[rule.ID] = rule.UpdatedAt
+	e.warnedInvalidMu.Unlock()
+
+	if e.logger != nil {
+		e.logger.Warn("skipping automation rule with invalid expression",
+			"rule_id", rule.ID,
+			"trigger_type", triggerType,
+			"reason", "invalid_expression",
+			"span_start", diag.Start,
+			"span_end", diag.End,
+		)
+	}
 }
 
 func (e *Engine) recordRuleEvalFailure(execID, triggerType, triggerRef, smsID string, rule Rule, errorCode string) {

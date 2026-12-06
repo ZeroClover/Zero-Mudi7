@@ -298,7 +298,9 @@ func (h *Handler) handleReorder(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RuleIDs []string `json:"rule_ids"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024))
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
@@ -317,7 +319,9 @@ func (h *Handler) handleParse(w http.ResponseWriter, r *http.Request) {
 		Expression    string        `json:"expression"`
 		DNF           *dsl.DNFModel `json:"dnf"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024))
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
@@ -340,11 +344,17 @@ func (h *Handler) handleParse(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, dsl.ParseResponse{Valid: false, Diagnostic: diag})
 			return
 		}
+		ast, pDiag := dsl.ParseForContext(expr, pctx)
+		if pDiag != nil {
+			writeJSON(w, http.StatusOK, dsl.ParseResponse{Valid: false, Diagnostic: pDiag})
+			return
+		}
+		dnfOut, isDNF := dsl.ToDNF(ast)
 		writeJSON(w, http.StatusOK, dsl.ParseResponse{
 			Valid:                true,
-			IsDNF:                true,
+			IsDNF:                isDNF,
 			NormalizedExpression: expr,
-			DNF:                  req.DNF,
+			DNF:                  dnfOut,
 		})
 		return
 	}

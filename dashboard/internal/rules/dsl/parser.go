@@ -6,11 +6,18 @@ import (
 	"strings"
 )
 
+type polarityResult struct {
+	leaf    Node
+	negated bool
+	ok      bool
+}
+
 // Parser parses and type-checks a wirefilter expression into an executable AST under a ParseContext.
 type Parser struct {
-	tokens []Token
-	pos    int
-	pctx   ParseContext
+	tokens        []Token
+	pos           int
+	pctx          ParseContext
+	polarityCache map[Node]polarityResult
 }
 
 // Parse lexes, parses, and statically type-checks an inbound_sms rule expression (legacy default context).
@@ -32,7 +39,7 @@ func ParseForContext(expr string, pctx ParseContext) (Node, *Diagnostic) {
 	if len(tokens) == 1 && tokens[0].Kind == TokEOF {
 		return nil, &Diagnostic{Start: 0, End: 0, Message: "expression cannot be empty"}
 	}
-	p := &Parser{tokens: tokens, pctx: pctx}
+	p := &Parser{tokens: tokens, pctx: pctx, polarityCache: make(map[Node]polarityResult)}
 	node, diag := p.parseOr()
 	if diag != nil {
 		return nil, diag
@@ -129,10 +136,14 @@ func (p *Parser) parseNot() (Node, *Diagnostic) {
 			sp := inner.NodeSpan()
 			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: "'not' requires a Bool operand"}
 		}
-		return &NotNode{
+		notNode := &NotNode{
 			Inner: inner,
 			Span:  Span{Start: op.Span.Start, End: inner.NodeSpan().End},
-		}, nil
+		}
+		if diag := p.validateLeafPolarity(notNode); diag != nil {
+			return nil, diag
+		}
+		return notNode, nil
 	}
 	return p.parseComparison()
 }
@@ -146,34 +157,54 @@ func (p *Parser) parseComparison() (Node, *Diagnostic) {
 	tok := p.peek()
 	switch tok.Kind {
 	case TokNot:
-		// Infix negation: field not in {...} | field not matches "..."
+		// Infix negation: field not in {...} | field not matches "..." | field not contains "..." | not starts_with | not ends_with
 		nextTok := p.peekAt(1)
 		switch nextTok.Kind {
 		case TokIn:
 			p.next() // consume 'not'
-			inNode, diag := p.parseInSuffix(left)
+			inNode, diag := p.parseInSuffix(left, true)
 			if diag != nil {
 				return nil, diag
 			}
 			return &NotNode{
 				Inner: inNode,
-				Span:  Span{Start: left.NodeSpan().Start, End: inNode.NodeSpan().End},
+				Infix: true,
+				Span:  inNode.NodeSpan(),
 			}, nil
 		case TokMatches:
 			p.next() // consume 'not'
-			cmpNode, diag := p.parseMatchesSuffix(left)
+			cmpNode, diag := p.parseMatchesSuffix(left, true)
 			if diag != nil {
 				return nil, diag
 			}
 			return &NotNode{
 				Inner: cmpNode,
-				Span:  Span{Start: left.NodeSpan().Start, End: cmpNode.NodeSpan().End},
+				Infix: true,
+				Span:  cmpNode.NodeSpan(),
+			}, nil
+		case TokContains, TokStartsWith, TokEndsWith:
+			p.next() // consume 'not'
+			opTok := p.next()
+			right, diag := p.parsePrimary()
+			if diag != nil {
+				return nil, diag
+			}
+			op := canonicalStringOp(opTok.Kind)
+			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
+			cmpNode, diag := p.buildStringPredicate(op, left, right, true, false, sp)
+			if diag != nil {
+				return nil, diag
+			}
+			return &NotNode{
+				Inner: cmpNode,
+				Infix: true,
+				Span:  sp,
 			}, nil
 		default:
 			return nil, &Diagnostic{
 				Start:   tok.Span.Start,
 				End:     tok.Span.End,
-				Message: "infix 'not' must be followed by 'in' or 'matches'",
+				Message: "infix 'not' must be followed by 'in', 'matches', 'contains', 'starts_with', or 'ends_with'",
 			}
 		}
 
@@ -184,28 +215,51 @@ func (p *Parser) parseComparison() (Node, *Diagnostic) {
 			return nil, diag
 		}
 		op := canonicalCompareOp(tok.Kind)
-		if (left.NodeType() != TypeBool && nodeContainsProbeBody(left)) || (right.NodeType() != TypeBool && nodeContainsProbeBody(right)) {
-			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
+		sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
+		if left.NodeType() != right.NodeType() {
+			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("type mismatch: cannot compare %s with %s", left.NodeType(), right.NodeType())}
+		}
+		if fn, ok := isDirectBoolField(left); ok {
 			return nil, &Diagnostic{
 				Start:   sp.Start,
 				End:     sp.End,
-				Message: fmt.Sprintf("operator %q is not allowed on active HTTP probe body fields; use 'matches' or 'not matches' with a RE2 regex", op),
+				Message: fmt.Sprintf("operator %q is not allowed on Bool field %q; use bare %q or \"not %s\"", op, fn.Name, fn.Name, fn.Name),
 			}
 		}
-		if left.NodeType() != right.NodeType() {
-			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
-			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("type mismatch: cannot compare %s with %s", left.NodeType(), right.NodeType())}
+		if fn, ok := isDirectBoolField(right); ok {
+			return nil, &Diagnostic{
+				Start:   sp.Start,
+				End:     sp.End,
+				Message: fmt.Sprintf("operator %q is not allowed on Bool field %q; use bare %q or \"not %s\"", op, fn.Name, fn.Name, fn.Name),
+			}
 		}
-		if (op == "lt" || op == "le" || op == "gt" || op == "ge") && left.NodeType() == TypeBool {
-			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
-			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("operator %q is not supported on Bool", op)}
+		if diag := checkOperandAllowedOp(resolveOperandConstraint(left), op, sp); diag != nil {
+			return nil, diag
 		}
-		return &CompareNode{
+		if diag := checkOperandAllowedOp(resolveOperandConstraint(right), flipCompareOp(op), sp); diag != nil {
+			return nil, diag
+		}
+		if (op == "lt" || op == "le" || op == "gt" || op == "ge") && left.NodeType() != TypeInt {
+			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("operator %q is only supported on Int operands, got %s", op, left.NodeType())}
+		}
+		if diag := checkClosedEnumLiteral(resolveOperandConstraint(left), right); diag != nil {
+			return nil, diag
+		}
+		if diag := checkClosedEnumLiteral(resolveOperandConstraint(right), left); diag != nil {
+			return nil, diag
+		}
+		cmp := &CompareNode{
 			Op:    op,
 			Left:  left,
 			Right: right,
-			Span:  Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End},
-		}, nil
+			Span:  sp,
+		}
+		if left.NodeType() == TypeBool {
+			if diag := p.validateLeafPolarity(cmp); diag != nil {
+				return nil, diag
+			}
+		}
+		return cmp, nil
 
 	case TokContains, TokStartsWith, TokEndsWith:
 		p.next()
@@ -214,74 +268,84 @@ func (p *Parser) parseComparison() (Node, *Diagnostic) {
 			return nil, diag
 		}
 		op := canonicalStringOp(tok.Kind)
-		if nodeContainsProbeBody(left) || nodeContainsProbeBody(right) {
-			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
-			return nil, &Diagnostic{
-				Start:   sp.Start,
-				End:     sp.End,
-				Message: fmt.Sprintf("operator %q is not allowed on active HTTP probe body fields; use 'matches' or 'not matches' with a RE2 regex", op),
-			}
-		}
-		if left.NodeType() != TypeString || right.NodeType() != TypeString {
-			sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
-			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("operator %q requires String operands (got %s and %s)", op, left.NodeType(), right.NodeType())}
-		}
-		return &CompareNode{
-			Op:    op,
-			Left:  left,
-			Right: right,
-			Span:  Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End},
-		}, nil
+		sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
+		return p.buildStringPredicate(op, left, right, false, false, sp)
 
 	case TokMatches:
-		return p.parseMatchesSuffix(left)
+		return p.parseMatchesSuffix(left, false)
 
 	case TokIn:
-		return p.parseInSuffix(left)
+		return p.parseInSuffix(left, false)
 	}
 
 	return left, nil
 }
 
-func (p *Parser) parseMatchesSuffix(left Node) (Node, *Diagnostic) {
+func (p *Parser) buildStringPredicate(op string, left Node, right Node, negated bool, fromFunction bool, sp Span) (*CompareNode, *Diagnostic) {
+	if left.NodeType() != TypeString || right.NodeType() != TypeString {
+		return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("operator %q requires String operands (got %s and %s)", op, left.NodeType(), right.NodeType())}
+	}
+	effOp := op
+	if negated {
+		effOp = "!" + op
+	}
+	if diag := checkOperandAllowedOp(resolveOperandConstraint(left), effOp, sp); diag != nil {
+		return nil, diag
+	}
+	if diag := checkOperandAllowedOp(resolveOperandConstraint(right), effOp, sp); diag != nil {
+		return nil, diag
+	}
+	return &CompareNode{
+		Op:           op,
+		Left:         left,
+		Right:        right,
+		FromFunction: fromFunction,
+		Span:         sp,
+	}, nil
+}
+
+func (p *Parser) parseMatchesSuffix(left Node, negated bool) (Node, *Diagnostic) {
 	p.next() // consume 'matches'
 	right, diag := p.parsePrimary()
 	if diag != nil {
 		return nil, diag
 	}
+	sp := Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End}
 	if left.NodeType() != TypeString {
-		sp := left.NodeSpan()
-		return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("'matches' requires String left operand, got %s", left.NodeType())}
+		lSpan := left.NodeSpan()
+		return nil, &Diagnostic{Start: lSpan.Start, End: lSpan.End, Message: fmt.Sprintf("'matches' requires String left operand, got %s", left.NodeType())}
+	}
+	effOp := "matches"
+	if negated {
+		effOp = "!matches"
+	}
+	if diag := checkOperandAllowedOp(resolveOperandConstraint(left), effOp, sp); diag != nil {
+		return nil, diag
+	}
+	if diag := checkOperandAllowedOp(resolveOperandConstraint(right), effOp, sp); diag != nil {
+		return nil, diag
 	}
 	lit, ok := right.(*LiteralNode)
 	if !ok || lit.Type != TypeString {
-		sp := right.NodeSpan()
-		return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: "'matches' requires a String regex literal"}
+		rSpan := right.NodeSpan()
+		return nil, &Diagnostic{Start: rSpan.Start, End: rSpan.End, Message: "'matches' requires a String regex literal"}
 	}
 	re, err := regexp.Compile(lit.Value.(string))
 	if err != nil {
-		sp := lit.NodeSpan()
-		return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("invalid RE2 regular expression: %v", err)}
+		lSpan := lit.NodeSpan()
+		return nil, &Diagnostic{Start: lSpan.Start, End: lSpan.End, Message: fmt.Sprintf("invalid RE2 regular expression: %v", err)}
 	}
 	return &CompareNode{
 		Op:         "matches",
 		Left:       left,
 		Right:      right,
 		CompiledRE: re,
-		Span:       Span{Start: left.NodeSpan().Start, End: right.NodeSpan().End},
+		Span:       sp,
 	}, nil
 }
 
-func (p *Parser) parseInSuffix(left Node) (Node, *Diagnostic) {
+func (p *Parser) parseInSuffix(left Node, negated bool) (Node, *Diagnostic) {
 	p.next() // consume 'in'
-	if nodeContainsProbeBody(left) {
-		sp := left.NodeSpan()
-		return nil, &Diagnostic{
-			Start:   sp.Start,
-			End:     sp.End,
-			Message: "operator 'in' is not allowed on active HTTP probe body fields; use 'matches' or 'not matches' with a RE2 regex",
-		}
-	}
 	if left.NodeType() != TypeString && left.NodeType() != TypeInt {
 		sp := left.NodeSpan()
 		return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("'in' requires String or Int operand, got %s", left.NodeType())}
@@ -319,10 +383,27 @@ func (p *Parser) parseInSuffix(left Node) (Node, *Diagnostic) {
 	if len(items) == 0 {
 		return nil, &Diagnostic{Start: lbrace.Span.Start, End: rbrace.Span.End, Message: "set literal cannot be empty"}
 	}
+	sp := Span{Start: left.NodeSpan().Start, End: rbrace.Span.End}
+	effOp := "in"
+	if negated {
+		effOp = "!in"
+	}
+	lc := resolveOperandConstraint(left)
+	if diag := checkOperandAllowedOp(lc, effOp, sp); diag != nil {
+		return nil, diag
+	}
+	if lc != nil && lc.Constraint.HasClosedEnum() {
+		for i := range items {
+			it := items[i]
+			if diag := checkClosedEnumLiteral(lc, &it); diag != nil {
+				return nil, diag
+			}
+		}
+	}
 	return &InNode{
 		Left:  left,
 		Items: items,
-		Span:  Span{Start: left.NodeSpan().Start, End: rbrace.Span.End},
+		Span:  sp,
 	}, nil
 }
 
@@ -377,30 +458,16 @@ func (p *Parser) parsePrimary() (Node, *Diagnostic) {
 			return nil, &Diagnostic{Start: fnTok.Span.Start, End: rp.Span.End, Message: "expected ')' closing function call"}
 		}
 		p.next()
-		if nodeContainsProbeBody(arg1) || nodeContainsProbeBody(arg2) {
-			sp := Span{Start: fnTok.Span.Start, End: rp.Span.End}
-			return nil, &Diagnostic{
-				Start:   sp.Start,
-				End:     sp.End,
-				Message: fmt.Sprintf("%s() is not allowed on active HTTP probe body fields; use 'matches' or 'not matches' with a RE2 regex", fnTok.Lexeme),
-			}
-		}
-		if arg1.NodeType() != TypeString || arg2.NodeType() != TypeString {
-			sp := Span{Start: fnTok.Span.Start, End: rp.Span.End}
-			return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("%s() requires String arguments", fnTok.Lexeme)}
-		}
-		return &CompareNode{
-			Op:           canonicalStringOp(fnTok.Kind),
-			Left:         arg1,
-			Right:        arg2,
-			FromFunction: true,
-			Span:         Span{Start: fnTok.Span.Start, End: rp.Span.End},
-		}, nil
+		sp := Span{Start: fnTok.Span.Start, End: rp.Span.End}
+		return p.buildStringPredicate(canonicalStringOp(fnTok.Kind), arg1, arg2, false, true, sp)
 
 	case TokIdent:
 		p.next()
 		// Function call: lower(...), upper(...), len(...)
 		if p.peek().Kind == TokLParen {
+			if tok.Lexeme != "lower" && tok.Lexeme != "upper" && tok.Lexeme != "len" {
+				return nil, &Diagnostic{Start: tok.Span.Start, End: tok.Span.End, Message: fmt.Sprintf("unknown function %q", tok.Lexeme)}
+			}
 			p.next()
 			arg, diag := p.parsePrimary()
 			if diag != nil {
@@ -411,17 +478,16 @@ func (p *Parser) parsePrimary() (Node, *Diagnostic) {
 				return nil, &Diagnostic{Start: tok.Span.Start, End: rp.Span.End, Message: "expected ')'"}
 			}
 			p.next()
-			if nodeContainsProbeBody(arg) {
-				sp := Span{Start: tok.Span.Start, End: rp.Span.End}
+			sp := Span{Start: tok.Span.Start, End: rp.Span.End}
+			if arg.NodeType() != TypeString {
+				return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("function %s() requires String argument, got %s", tok.Lexeme, arg.NodeType())}
+			}
+			if oc := resolveOperandConstraint(arg); oc != nil && !oc.Constraint.AllowTransforms {
 				return nil, &Diagnostic{
 					Start:   sp.Start,
 					End:     sp.End,
-					Message: fmt.Sprintf("function %s() is not allowed on active HTTP probe body fields", tok.Lexeme),
+					Message: fmt.Sprintf("function %s() is not allowed on %q", tok.Lexeme, oc.Label),
 				}
-			}
-			if arg.NodeType() != TypeString {
-				sp := Span{Start: tok.Span.Start, End: rp.Span.End}
-				return nil, &Diagnostic{Start: sp.Start, End: sp.End, Message: fmt.Sprintf("function %s() requires String argument, got %s", tok.Lexeme, arg.NodeType())}
 			}
 			var retType ValueType
 			switch tok.Lexeme {
@@ -429,14 +495,12 @@ func (p *Parser) parsePrimary() (Node, *Diagnostic) {
 				retType = TypeString
 			case "len":
 				retType = TypeInt
-			default:
-				return nil, &Diagnostic{Start: tok.Span.Start, End: tok.Span.End, Message: fmt.Sprintf("unknown function %q", tok.Lexeme)}
 			}
 			return &FuncCallNode{
 				Name: tok.Lexeme,
 				Arg:  arg,
 				Type: retType,
-				Span: Span{Start: tok.Span.Start, End: rp.Span.End},
+				Span: sp,
 			}, nil
 		}
 
@@ -506,6 +570,9 @@ func (p *Parser) resolveField(tok Token) (ValueType, *Diagnostic) {
 					Message: fmt.Sprintf("invalid webhook query parameter name %q (expected [a-zA-Z0-9_]+)", param),
 				}
 			}
+			if fc, ok := LookupFieldConstraint(name); ok {
+				return fc.Type, nil
+			}
 			return TypeString, nil
 		}
 		if strings.HasPrefix(name, "webhook.header.") {
@@ -525,6 +592,9 @@ func (p *Parser) resolveField(tok Token) (ValueType, *Diagnostic) {
 					Message: fmt.Sprintf("header %q is forbidden in rule expressions for security", lowered),
 				}
 			}
+			if fc, ok := LookupFieldConstraint(name); ok {
+				return fc.Type, nil
+			}
 			return TypeString, nil
 		}
 		return TypeUnknown, &Diagnostic{
@@ -535,7 +605,7 @@ func (p *Parser) resolveField(tok Token) (ValueType, *Diagnostic) {
 	}
 
 	// 4. Active HTTP probe fields (allowed in all rule modes)
-	if _, kind, ruleID, isProbe := ParseProbeField(name); isProbe {
+	if _, _, ruleID, isProbe := ParseProbeField(name); isProbe {
 		if len(ruleID) < 1 || len(ruleID) > 64 || !reRuleID.MatchString(ruleID) {
 			return TypeUnknown, &Diagnostic{
 				Start:   tok.Span.Start,
@@ -552,10 +622,14 @@ func (p *Parser) resolveField(tok Token) (ValueType, *Diagnostic) {
 				}
 			}
 		}
-		if kind == "status" {
-			return TypeInt, nil
+		if fc, ok := LookupFieldConstraint(name); ok {
+			return fc.Type, nil
 		}
-		return TypeString, nil
+		return TypeUnknown, &Diagnostic{
+			Start:   tok.Span.Start,
+			End:     tok.Span.End,
+			Message: fmt.Sprintf("unknown field %q", name),
+		}
 	}
 
 	return TypeUnknown, &Diagnostic{
@@ -595,4 +669,226 @@ func canonicalStringOp(k TokenKind) string {
 	default:
 		return ""
 	}
+}
+
+func isDirectBoolField(n Node) (*FieldNode, bool) {
+	for {
+		switch x := n.(type) {
+		case *ParenNode:
+			n = x.Inner
+		case *NotNode:
+			n = x.Inner
+		case *FieldNode:
+			if x.Type == TypeBool {
+				return x, true
+			}
+			return nil, false
+		default:
+			return nil, false
+		}
+	}
+}
+
+func flipCompareOp(op string) string {
+	switch op {
+	case "lt":
+		return "gt"
+	case "le":
+		return "ge"
+	case "gt":
+		return "lt"
+	case "ge":
+		return "le"
+	default:
+		return op
+	}
+}
+
+func checkOperandAllowedOp(oc *OperandConstraint, op string, sp Span) *Diagnostic {
+	if oc == nil {
+		return nil
+	}
+	if oc.Constraint.AllowsOp(op) {
+		return nil
+	}
+	return &Diagnostic{
+		Start:   sp.Start,
+		End:     sp.End,
+		Message: fmt.Sprintf("operator %q is not allowed for %s (allowed: %s)", formatOpForDiagnostic(op), oc.Label, oc.Constraint.FormatAllowedOps()),
+	}
+}
+
+func checkClosedEnumLiteral(oc *OperandConstraint, operand Node) *Diagnostic {
+	if oc == nil || !oc.Constraint.HasClosedEnum() {
+		return nil
+	}
+	lit, ok := unwrapParens(operand).(*LiteralNode)
+	if !ok {
+		return nil
+	}
+	if len(oc.Constraint.AllowedIntValues) > 0 {
+		v, ok := lit.Value.(int64)
+		if !ok {
+			return nil
+		}
+		for _, allowed := range oc.Constraint.AllowedIntValues {
+			if v == allowed {
+				return nil
+			}
+		}
+		strs := make([]string, len(oc.Constraint.AllowedIntValues))
+		for i, a := range oc.Constraint.AllowedIntValues {
+			strs[i] = fmt.Sprintf("%d", a)
+		}
+		return &Diagnostic{
+			Start:   lit.Span.Start,
+			End:     lit.Span.End,
+			Message: fmt.Sprintf("value %d is not allowed for %s (allowed: %s)", v, oc.Label, strings.Join(strs, ", ")),
+		}
+	}
+	if len(oc.Constraint.AllowedStrValues) > 0 {
+		s, ok := lit.Value.(string)
+		if !ok {
+			return nil
+		}
+		for _, allowed := range oc.Constraint.AllowedStrValues {
+			if s == allowed {
+				return nil
+			}
+		}
+		quoted := make([]string, len(oc.Constraint.AllowedStrValues))
+		for i, a := range oc.Constraint.AllowedStrValues {
+			quoted[i] = fmt.Sprintf("%q", a)
+		}
+		return &Diagnostic{
+			Start:   lit.Span.Start,
+			End:     lit.Span.End,
+			Message: fmt.Sprintf("value %q is not allowed for %s (allowed: %s)", s, oc.Label, strings.Join(quoted, ", ")),
+		}
+	}
+	return nil
+}
+
+func evalConstBoolLiteral(n Node) (val bool, ok bool) {
+	neg := false
+	for {
+		switch x := n.(type) {
+		case *ParenNode:
+			n = x.Inner
+		case *NotNode:
+			neg = !neg
+			n = x.Inner
+		case *LiteralNode:
+			if x.Type != TypeBool {
+				return false, false
+			}
+			b, isBool := x.Value.(bool)
+			if !isBool {
+				return false, false
+			}
+			if neg {
+				return !b, true
+			}
+			return b, true
+		default:
+			return false, false
+		}
+	}
+}
+
+func (p *Parser) leafPolarity(n Node) (leaf Node, negated bool, ok bool) {
+	n = unwrapParens(n)
+	if p != nil && p.polarityCache != nil {
+		if cached, hit := p.polarityCache[n]; hit {
+			return cached.leaf, cached.negated, cached.ok
+		}
+	}
+	res := p.computeLeafPolarity(n)
+	if p != nil && p.polarityCache != nil {
+		p.polarityCache[n] = res
+	}
+	return res.leaf, res.negated, res.ok
+}
+
+func (p *Parser) computeLeafPolarity(n Node) polarityResult {
+	switch node := n.(type) {
+	case *NotNode:
+		innerLeaf, neg, isLeaf := p.leafPolarity(node.Inner)
+		if !isLeaf {
+			return polarityResult{}
+		}
+		return polarityResult{leaf: innerLeaf, negated: !neg, ok: true}
+
+	case *CompareNode:
+		if (node.Op == "eq" || node.Op == "ne") && node.Left.NodeType() == TypeBool && node.Right.NodeType() == TypeBool {
+			lVal, lConst := evalConstBoolLiteral(node.Left)
+			rVal, rConst := evalConstBoolLiteral(node.Right)
+			if lConst && !rConst {
+				innerLeaf, neg, isLeaf := p.leafPolarity(node.Right)
+				if !isLeaf {
+					return polarityResult{}
+				}
+				if (node.Op == "eq" && !lVal) || (node.Op == "ne" && lVal) {
+					neg = !neg
+				}
+				return polarityResult{leaf: innerLeaf, negated: neg, ok: true}
+			}
+			if rConst && !lConst {
+				innerLeaf, neg, isLeaf := p.leafPolarity(node.Left)
+				if !isLeaf {
+					return polarityResult{}
+				}
+				if (node.Op == "eq" && !rVal) || (node.Op == "ne" && rVal) {
+					neg = !neg
+				}
+				return polarityResult{leaf: innerLeaf, negated: neg, ok: true}
+			}
+			return polarityResult{}
+		}
+		if resolveOperandConstraint(node.Left) != nil || resolveOperandConstraint(node.Right) != nil {
+			return polarityResult{leaf: node, ok: true}
+		}
+		return polarityResult{}
+
+	case *InNode:
+		if resolveOperandConstraint(node.Left) != nil {
+			return polarityResult{leaf: node, ok: true}
+		}
+		return polarityResult{}
+
+	default:
+		return polarityResult{}
+	}
+}
+
+func (p *Parser) validateLeafPolarity(root Node) *Diagnostic {
+	leaf, negated, ok := p.leafPolarity(root)
+	if !ok {
+		return nil
+	}
+	sp := root.NodeSpan()
+	switch l := leaf.(type) {
+	case *CompareNode:
+		lOp := l.Op
+		rOp := flipCompareOp(l.Op)
+		if negated {
+			lOp = "!" + lOp
+			rOp = "!" + rOp
+		}
+		if diag := checkOperandAllowedOp(resolveOperandConstraint(l.Left), lOp, sp); diag != nil {
+			return diag
+		}
+		if diag := checkOperandAllowedOp(resolveOperandConstraint(l.Right), rOp, sp); diag != nil {
+			return diag
+		}
+	case *InNode:
+		op := "in"
+		if negated {
+			op = "!in"
+		}
+		if diag := checkOperandAllowedOp(resolveOperandConstraint(l.Left), op, sp); diag != nil {
+			return diag
+		}
+	}
+	return nil
 }

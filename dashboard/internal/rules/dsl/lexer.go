@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode"
+	"unicode/utf8"
 )
 
 // TokenKind identifies lexical token categories in wirefilter expressions.
@@ -45,10 +45,10 @@ type Span struct {
 
 // Token is a single lexed token with source span.
 type Token struct {
-	Kind  TokenKind
+	Kind   TokenKind
 	Lexeme string
-	Value any
-	Span  Span
+	Value  any
+	Span   Span
 }
 
 // Diagnostic describes a syntax, type, or regex compile error with exact source span.
@@ -264,7 +264,11 @@ func Lex(input string) ([]Token, *Diagnostic) {
 			continue
 		}
 
-		return nil, &Diagnostic{Start: i, End: i + 1, Message: fmt.Sprintf("unexpected character %q", c)}
+		r, size := utf8.DecodeRuneInString(input[i:])
+		if size < 1 {
+			size = 1
+		}
+		return nil, &Diagnostic{Start: i, End: i + size, Message: fmt.Sprintf("unexpected character %q", r)}
 	}
 
 	tokens = append(tokens, Token{Kind: TokEOF, Span: Span{Start: n, End: n}})
@@ -272,11 +276,11 @@ func Lex(input string) ([]Token, *Diagnostic) {
 }
 
 func isIdentStart(r rune) bool {
-	return unicode.IsLetter(r) || r == '_'
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
 }
 
 func isIdentCont(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '.'
+	return isIdentStart(r) || (r >= '0' && r <= '9') || r == '.'
 }
 
 func keywordOrIdent(w string) TokenKind {

@@ -1,9 +1,14 @@
 package dsl
 
 import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDSLPrecedenceFieldsRegexAndDNFRoundTrip(t *testing.T) {
@@ -39,7 +44,7 @@ func TestDSLPrecedenceFieldsRegexAndDNFRoundTrip(t *testing.T) {
 	}
 
 	// 2. All fields, bare Bool leaves, functions, and operator precedence (and binds tighter than or)
-	allFieldsExpr := `cellular.failover_enabled and sms.length > 5 and sms.sender.toa contains "inter" and sms.sim_name != "" and cellular.rat == "NR5G-SA" or sms.slot == 2 and not cellular.failover_enabled`
+	allFieldsExpr := `cellular.failover_enabled and sms.length > 5 and sms.sender.toa eq "91 international, ISDN/telephone" and sms.sim_name != "" and cellular.rat == "NR5G-SA" or sms.slot == 2 and not cellular.failover_enabled`
 	allAST, diag := Parse(allFieldsExpr)
 	if diag != nil {
 		t.Fatalf("allFieldsExpr failed: %v", diag)
@@ -47,7 +52,7 @@ func TestDSLPrecedenceFieldsRegexAndDNFRoundTrip(t *testing.T) {
 	allRes := Eval(allAST, EvalContext{
 		SMSBody:                 "Hello World",
 		SMSSender:               "+15550100123",
-		SMSSenderTOA:            "91 international",
+		SMSSenderTOA:            "91 international, ISDN/telephone",
 		SMSSlot:                 1,
 		SMSSimName:              "SIM1",
 		CellularActiveSlot:      1,
@@ -122,13 +127,13 @@ func TestDSLPrecedenceFieldsRegexAndDNFRoundTrip(t *testing.T) {
 		t.Fatalf("expected \\u3000 escape match, diag=%+v", diag)
 	}
 
-	// 7. Boolean sub-expression comparison evaluates accurately
-	boolCmpAST, diag := Parse(`(sms.slot eq 1) eq true and (sms.slot eq 2) eq false`)
+	// 7. Compound boolean sub-expression comparison evaluates accurately
+	boolCmpAST, diag := Parse(`(sms.slot eq 1 and sms.body contains "a") eq true and (sms.slot eq 1 and sms.body contains "b") eq false`)
 	if diag != nil {
 		t.Fatal(diag)
 	}
-	if !Eval(boolCmpAST, EvalContext{SMSSlot: 1}, "").Matched {
-		t.Fatal("expected (sms.slot eq 1) eq true and (sms.slot eq 2) eq false to evaluate true")
+	if !Eval(boolCmpAST, EvalContext{SMSSlot: 1, SMSBody: "a"}, "").Matched {
+		t.Fatal("expected compound boolean comparison to evaluate true")
 	}
 }
 
@@ -562,6 +567,459 @@ func TestDoubleNegationCapturesRoundTripAndBoolCompareShortCircuit(t *testing.T)
 			if got.Captures[i] != tc.wantCap[i] {
 				t.Fatalf("expr=%q capture[%d]=%q want=%q", tc.expr, i, got.Captures[i], tc.wantCap[i])
 			}
+		}
+	}
+}
+
+func TestPerFieldConstraintsOperatorsNegationTransformsAndEnums(t *testing.T) {
+	outboundIDs := map[string]struct{}{
+		"wan_check": {},
+		"api_probe": {},
+	}
+	smsCtx := ParseContext{Kind: KindTrigger, TriggerSource: TriggerSourceInboundSMS, OutboundRuleIDs: outboundIDs}
+	whCtx := ParseContext{Kind: KindTrigger, TriggerSource: TriggerSourceInboundWebhook, OutboundRuleIDs: outboundIDs}
+
+	// 1. Disallowed field operators across direct, reversed, field-to-field, and function forms
+	disallowedSMS := []string{
+		`cellular.active_slot ne 1`,
+		`1 ne cellular.active_slot`,
+		`cellular.active_slot ne sms.slot`,
+		`sms.slot gt 1`,
+		`sms.sender.toa contains "inter"`,
+		`contains(sms.sender.toa, "91")`,
+		`"NR5G" not contains cellular.rat`,
+		`sms.body not contains cellular.rat`,
+		`sms.length in {10 20}`,
+		`len(sms.body) in {10 20}`,
+		`sms.body gt "a"`,
+		`sms.sim_name starts_with "SIM"`,
+		`sms.sim_name !starts_with "SIM"`,
+		`sms.sim_name matches r#"SIM"#`,
+		`on_router_request_body.wan_check contains "ok"`,
+		`"ok" not ends_with on_router_request_body.wan_check`,
+	}
+	for _, expr := range disallowedSMS {
+		if _, diag := ParseForContext(expr, smsCtx); diag == nil || diag.End <= diag.Start {
+			t.Fatalf("expected operator rejection with non-empty span for %q, got %+v", expr, diag)
+		}
+	}
+	for _, expr := range []string{
+		`webhook.query in {"a=1"}`,
+		`webhook.query not in {"a=1"}`,
+		`webhook.content_type contains "json"`,
+		`webhook.name ends_with "hook"`,
+		`webhook.rule_id contains "ha"`,
+		`webhook.method contains "POST"`,
+	} {
+		if _, diag := ParseForContext(expr, whCtx); diag == nil || diag.End <= diag.Start {
+			t.Fatalf("expected webhook operator rejection with span for %q, got %+v", expr, diag)
+		}
+	}
+
+	// 2. Single-leaf negation and Bool-literal inversion bypasses rejected vs valid ones accepted
+	rejectedNegations := []string{
+		`not (cellular.active_slot eq 1)`,
+		`(sms.slot eq 2) eq false`,
+		`not ((sms.slot eq 2))`,
+		`not not (cellular.active_slot eq 1)`,
+		`(cellular.active_slot eq 1) eq false`,
+		`(cellular.active_slot eq 1) eq (false)`,
+		`(cellular.active_slot eq 1) eq (not true)`,
+		`not ((cellular.active_slot eq 1) eq true)`,
+		`((cellular.active_slot eq 1) eq true) eq false`,
+		`(sms.slot eq 2) ne true`,
+		`false eq (sms.slot eq 1)`,
+		`not (sms.body eq "x")`,
+		`not (sms.length gt 10)`,
+		`!(cellular.active_slot eq 1)`,
+	}
+	for _, expr := range rejectedNegations {
+		if _, diag := ParseForContext(expr, smsCtx); diag == nil {
+			t.Fatalf("expected single-leaf negation/inversion rejection for %q", expr)
+		}
+	}
+	allowedNegationsAndCompound := []string{
+		`not (sms.body contains "spam")`,
+		`(sms.body contains "spam") eq false`,
+		`(sms.body contains "spam") eq (not true)`,
+		`not (on_router_request_status.wan_check in {200 204})`,
+		`not (sms.slot eq 1 and sms.body contains "spam")`,
+		`(on_device_request_status.wan_check eq 200 and sms.slot eq 2) eq false`,
+		`not not (sms.body matches "(OK)")`,
+		`(not (sms.body matches "(OK)")) eq (false or false)`,
+	}
+	for _, expr := range allowedNegationsAndCompound {
+		if _, diag := ParseForContext(expr, smsCtx); diag != nil {
+			t.Fatalf("expected %q to be accepted, got %v", expr, diag)
+		}
+	}
+
+	// 3. Transform permissions & inner-field operator preservation
+	for _, expr := range []string{
+		`lower(cellular.rat) eq "lte"`,
+		`lower((cellular.rat)) eq "lte"`,
+		`len(sms.sender.toa) gt 5`,
+		`lower(upper(cellular.rat)) eq "lte"`,
+		`len(lower(sms.sender.toa)) gt 1`,
+		`lower(sms.sim_name) eq "sim1"`,
+	} {
+		if _, diag := ParseForContext(expr, smsCtx); diag == nil {
+			t.Fatalf("expected transform rejection for %q", expr)
+		}
+	}
+	for _, expr := range []string{
+		`upper(webhook.method) eq "POST"`,
+		`lower(webhook.query) in {"a=1"}`,
+		`lower(webhook.content_type) eq "application/json"`,
+		`len(webhook.rule_id) gt 0`,
+		`lower(webhook.name) eq "test"`,
+	} {
+		if _, diag := ParseForContext(expr, whCtx); diag == nil {
+			t.Fatalf("expected webhook transform/op rejection for %q", expr)
+		}
+	}
+	for _, expr := range []string{
+		`lower(sms.body) not starts_with "ad"`,
+		`len(sms.body) ge 20`,
+		`len(lower(sms.body)) eq 5`,
+	} {
+		if _, diag := ParseForContext(expr, smsCtx); diag != nil {
+			t.Fatalf("expected valid transformed sms expr %q, got %v", expr, diag)
+		}
+	}
+	if _, diag := ParseForContext(`lower(webhook.query) starts_with "a=" and len(webhook.query) gt 0`, whCtx); diag != nil {
+		t.Fatalf("expected valid transformed webhook.query expr, got %v", diag)
+	}
+
+	// 4. Closed-enum literal validation vs valid field-to-field equality
+	for _, bad := range []string{
+		`cellular.active_slot eq 3`,
+		`3 eq cellular.active_slot`,
+		`sms.slot eq 0`,
+		`cellular.rat eq "4G"`,
+		`cellular.rat not in {"LTE" "6G"}`,
+	} {
+		if _, diag := ParseForContext(bad, smsCtx); diag == nil || diag.End <= diag.Start {
+			t.Fatalf("expected closed-enum rejection with literal span for %q, got %+v", bad, diag)
+		}
+	}
+	for _, bad := range []string{
+		`webhook.method eq "TRACE"`,
+		`webhook.method in {"POST" "OPTIONS"}`,
+	} {
+		if _, diag := ParseForContext(bad, whCtx); diag == nil || diag.End <= diag.Start {
+			t.Fatalf("expected webhook.method enum rejection for %q, got %+v", bad, diag)
+		}
+	}
+	for _, good := range []string{
+		`cellular.active_slot eq 2`,
+		`sms.slot eq cellular.active_slot`,
+		`cellular.rat not in {"WCDMA"}`,
+	} {
+		if _, diag := ParseForContext(good, smsCtx); diag != nil {
+			t.Fatalf("expected valid closed-enum/field-to-field expr %q, got %v", good, diag)
+		}
+	}
+	if _, diag := ParseForContext(`webhook.method in {"POST" "PUT"}`, whCtx); diag != nil {
+		t.Fatalf("expected valid webhook.method set expr, got %v", diag)
+	}
+
+	// 5. Direct Bool-field comparisons rejected while bare/negated Bool fields accepted
+	for _, bad := range []string{
+		`cellular.failover_enabled eq true`,
+		`true eq cellular.failover_enabled`,
+		`(not cellular.slot1.registered) ne false`,
+		`cellular.slot1.registered eq cellular.slot2.registered`,
+		`not cellular.failover_enabled eq true`,
+	} {
+		if _, diag := ParseForContext(bad, smsCtx); diag == nil {
+			t.Fatalf("expected Bool-field comparison rejection for %q", bad)
+		}
+	}
+	for _, good := range []string{
+		`cellular.failover_enabled`,
+		`not cellular.slot1.registered`,
+	} {
+		if _, diag := ParseForContext(good, smsCtx); diag != nil {
+			t.Fatalf("expected bare/negated Bool field %q to pass, got %v", good, diag)
+		}
+	}
+
+	// 6. Native infix `not` and `!` aliases for contains / starts_with / ends_with + UTF-8 byte spans on CJK text
+	infixExpr := `sms.body not contains "spam" and sms.sender !starts_with "+1900" and lower(sms.body) not ends_with "promo"`
+	if _, diag := ParseForContext(infixExpr, smsCtx); diag != nil {
+		t.Fatalf("expected infix negated string predicates to parse, got %v", diag)
+	}
+	cjkExpr := `sms.body contains "验证码" and cellular.active_slot ne 1`
+	_, cjkDiag := ParseForContext(cjkExpr, smsCtx)
+	if cjkDiag == nil {
+		t.Fatal("expected diagnostic for cellular.active_slot ne 1 after CJK text")
+	}
+	wantSub := "cellular.active_slot ne 1"
+	wantStart := strings.Index(cjkExpr, wantSub)
+	wantEnd := wantStart + len(wantSub)
+	if cjkDiag.Start != wantStart || cjkDiag.End != wantEnd {
+		t.Fatalf("CJK diagnostic span = [%d:%d] (%q), want [%d:%d] (%q)",
+			cjkDiag.Start, cjkDiag.End, cjkExpr[cjkDiag.Start:cjkDiag.End], wantStart, wantEnd, wantSub)
+	}
+}
+
+func TestInfixNegationTracePolarityAndProbeNotice(t *testing.T) {
+	smsCtx := ParseContext{
+		Kind:            KindTrigger,
+		TriggerSource:   TriggerSourceInboundSMS,
+		OutboundRuleIDs: map[string]struct{}{"wan_check": {}},
+	}
+
+	// 1. Passive infix-negated string predicates evaluate true with Result=true on every trace row
+	exprPassive := `sms.body not contains "spam" and sms.sender not starts_with "+1900" and lower(sms.body) not ends_with "promo"`
+	astPassive, diag := ParseForContext(exprPassive, smsCtx)
+	if diag != nil {
+		t.Fatal(diag)
+	}
+	resPassive := Eval(astPassive, EvalContext{SMSBody: "hello", SMSSender: "10086"}, exprPassive)
+	if !resPassive.Matched || len(resPassive.Trace) != 3 {
+		t.Fatalf("expected matched=true with 3 trace rows, got %+v", resPassive)
+	}
+	for i, tr := range resPassive.Trace {
+		if !tr.Result || tr.Skipped {
+			t.Fatalf("trace[%d] expected Result=true Skipped=false, got %+v", i, tr)
+		}
+	}
+
+	// 2. Evaluated active probe with infix `not in` preserves Result=true and Notice without double-tracing inner leaf
+	exprProbe := `on_router_request_status.wan_check not in {200}`
+	astProbe, diag := ParseForContext(exprProbe, smsCtx)
+	if diag != nil {
+		t.Fatal(diag)
+	}
+	resProbe := Eval(astProbe, EvalContext{
+		ProbeExec: func(string, string) ProbeResponse {
+			return ProbeResponse{StatusCode: 0, Notice: "simulated default (status 0, empty body; no live probe executed)"}
+		},
+	}, exprProbe)
+	if !resProbe.Matched || len(resProbe.Trace) != 1 {
+		t.Fatalf("expected matched=true with 1 trace row, got %+v", resProbe)
+	}
+	tr := resProbe.Trace[0]
+	if !tr.Result || tr.Skipped || tr.Expression != exprProbe || !strings.Contains(tr.Notice, "simulated default") {
+		t.Fatalf("unexpected probe infix-negated trace: %+v", tr)
+	}
+
+	// 3. Passively short-circuited infix-negated probe emits a single Skipped=true trace (no inner leaf duplicate)
+	exprShort := `sms.slot eq 2 and on_router_request_status.wan_check not in {200}`
+	astShort, diag := ParseForContext(exprShort, smsCtx)
+	if diag != nil {
+		t.Fatal(diag)
+	}
+	resShort := Eval(astShort, EvalContext{
+		SMSSlot: 1,
+		ProbeExec: func(string, string) ProbeResponse {
+			t.Fatal("probe must not be executed when passively short-circuited")
+			return ProbeResponse{}
+		},
+	}, exprShort)
+	if resShort.Matched || len(resShort.Trace) != 2 {
+		t.Fatalf("expected matched=false with 2 trace rows, got %+v", resShort)
+	}
+	if resShort.Trace[0].Result || resShort.Trace[0].Skipped {
+		t.Fatalf("expected first passive trace Result=false Skipped=false, got %+v", resShort.Trace[0])
+	}
+	if !resShort.Trace[1].Skipped || resShort.Trace[1].Expression != `on_router_request_status.wan_check not in {200}` {
+		t.Fatalf("expected second skipped probe trace on infix NotNode span, got %+v", resShort.Trace[1])
+	}
+}
+
+func TestStrictDNFValidationAndCanonicalInfixNegation(t *testing.T) {
+	smsCtx := ParseContext{
+		Kind:            KindTrigger,
+		TriggerSource:   TriggerSourceInboundSMS,
+		OutboundRuleIDs: map[string]struct{}{"wan_check": {}},
+	}
+
+	// 1. Canonical serialization emits native infix `not contains`, `not starts_with`, `not ends_with`
+	inExpr := `sms.body not contains "spam" and sms.sender not starts_with "+1900" and lower(sms.body) not ends_with "promo"`
+	ast, diag := ParseForContext(inExpr, smsCtx)
+	if diag != nil {
+		t.Fatal(diag)
+	}
+	model, isDNF := ToDNF(ast)
+	if !isDNF || model == nil {
+		t.Fatal("expected DNF")
+	}
+	outExpr, diag := FromDNFForContext(*model, smsCtx)
+	if diag != nil {
+		t.Fatalf("FromDNFForContext failed: %v", diag)
+	}
+	if outExpr != inExpr {
+		t.Fatalf("canonical DNF mismatch: got %q, want %q", outExpr, inExpr)
+	}
+
+	// 2. Reject tampered or mistyped DNF payloads before formatting
+	badModels := []struct {
+		name  string
+		model DNFModel
+	}{
+		{
+			name: "match_all with non-empty groups",
+			model: DNFModel{
+				MatchAll: true,
+				Groups:   []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.slot", Operator: "eq", Value: 1}}}},
+			},
+		},
+		{
+			name:  "disallowed operator ne on cellular.active_slot",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "cellular.active_slot", Operator: "ne", Value: 1}}}}},
+		},
+		{
+			name:  "negated eq on cellular.active_slot",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Negated: true, Field: "cellular.active_slot", Operator: "eq", Value: 1}}}}},
+		},
+		{
+			name:  "forbidden transform lower on cellular.rat",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "cellular.rat", Transform: "lower", Operator: "eq", Value: "lte"}}}}},
+		},
+		{
+			name:  "fractional float 1.5 on sms.slot",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.slot", Operator: "eq", Value: 1.5}}}}},
+		},
+		{
+			name:  "imprecise json.Number 1.0000000000000001 on sms.slot",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.slot", Operator: "eq", Value: json.Number("1.0000000000000001")}}}}},
+		},
+		{
+			name:  "out-of-domain 3 on sms.slot",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.slot", Operator: "eq", Value: 3}}}}},
+		},
+		{
+			name:  "mistyped int 42 for String sms.body",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.body", Operator: "contains", Value: 42}}}}},
+		},
+		{
+			name:  "mistyped slice for scalar String sms.body",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.body", Operator: "eq", Value: []string{"a"}}}}}},
+		},
+		{
+			name:  "keyword field true",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "true", Operator: "eq", Value: "x"}}}}},
+		},
+		{
+			name:  "whitespace-padded field",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: " cellular.active_slot ", Operator: "eq", Value: 1}}}}},
+		},
+		{
+			name:  "expression injection in field",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "(cellular.active_slot==1)==false", Operator: "eq", Value: 1}}}}},
+		},
+		{
+			name:  "unbalanced paren in field",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "(sms.body", Operator: "contains", Value: "x"}}}}},
+		},
+		{
+			name:  "malformed operator string",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.body", Operator: "eq \"x\" or true #", Value: "y"}}}}},
+		},
+		{
+			name:  "non-nil value on bool field",
+			model: DNFModel{Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "cellular.failover_enabled", Operator: "bool", Value: true}}}}},
+		},
+	}
+	for _, tc := range badModels {
+		if expr, d := FromDNFForContext(tc.model, smsCtx); d == nil {
+			t.Fatalf("%s: expected rejection, got expr=%q", tc.name, expr)
+		}
+	}
+
+	// Verify len() DNF validation diagnostic includes "len(sms.body)" for both operator and value checks (I-9, deepseek-N1).
+	if _, d := FromDNFForContext(DNFModel{
+		Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.body", Transform: "len", Operator: "contains", Value: 5}}}},
+	}, smsCtx); d == nil || !strings.Contains(d.Message, "len(sms.body)") {
+		t.Fatalf("expected operator diagnostic mentioning len(sms.body), got %v", d)
+	}
+	if _, d := FromDNFForContext(DNFModel{
+		Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.body", Transform: "len", Operator: "eq", Value: int64(9007199254740993)}}}},
+	}, smsCtx); d == nil || !strings.Contains(d.Message, "len(sms.body)") {
+		t.Fatalf("expected value diagnostic mentioning len(sms.body), got %v", d)
+	}
+
+	// Verify JS-unsafe int64 is rejected in FromDNFForContext as well as staying non-DNF in ToDNF (I-4, astra-R2-B1).
+	for _, tc := range []struct {
+		name string
+		val  any
+	}{
+		{name: "json.Number above MAX_SAFE_INTEGER", val: json.Number("9007199254740993")},
+		{name: "int64 above MAX_SAFE_INTEGER", val: int64(9007199254740993)},
+		{name: "json.Number below MIN_SAFE_INTEGER", val: json.Number("-9007199254740992")},
+	} {
+		if expr, d := FromDNFForContext(DNFModel{
+			Groups: []DNFGroup{{Leaves: []DNFLeaf{{Field: "sms.length", Operator: "eq", Value: tc.val}}}},
+		}, smsCtx); d == nil {
+			t.Fatalf("%s: expected FromDNFForContext rejection, got expr=%q", tc.name, expr)
+		}
+	}
+	largeIntExpr := `sms.length eq 9007199254740993`
+	largeAST, err := ParseForContext(largeIntExpr, smsCtx)
+	if err != nil {
+		t.Fatalf("expected valid parse for large int64, got %v", err)
+	}
+	if _, ok := ToDNF(largeAST); ok {
+		t.Fatalf("expected ToDNF to stay false for JS-unsafe int64 literal")
+	}
+
+	// Verify deeply nested ! unary prefix parses in linear time (I-5, claude-N3).
+	deepNotExpr := strings.Repeat("!", 64000) + `(sms.body contains "x")`
+	start := time.Now()
+	if _, err := ParseForContext(deepNotExpr, smsCtx); err != nil {
+		t.Fatalf("expected valid parse for deeply nested ! prefix, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("expected linear-time parse for 64000 nested ! prefixes (<2s), took %v", elapsed)
+	}
+
+	// Verify 4-byte UTF-8 unexpected character reports full byte span [Start, End) (I-11).
+	_, lexDiag := Lex(`sms.body contains "ok" 😀`)
+	if lexDiag == nil {
+		t.Fatalf("expected lex diagnostic for unexpected emoji")
+	}
+	if lexDiag.End-lexDiag.Start != 4 {
+		t.Fatalf("expected 4-byte UTF-8 span for emoji, got %+v", lexDiag)
+	}
+}
+
+func TestFieldConstraintsParityWithFrontend(t *testing.T) {
+	jsonPath := filepath.Join("..", "..", "..", "web", "src", "lib", "rule-field-constraints.json")
+	raw, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("read frontend constraints json %s: %v", jsonPath, err)
+	}
+	var got ExportedConstraintsSchema
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&got); err != nil {
+		t.Fatalf("decode frontend constraints json: %v", err)
+	}
+
+	want := ExportFieldConstraints()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("frontend rule-field-constraints.json drifted from Go schema.go\ngot:  %+v\nwant: %+v", got, want)
+	}
+
+	for fieldName, valType := range FieldSchema {
+		fc, ok := got.StaticFields[fieldName]
+		if !ok {
+			t.Fatalf("FieldSchema key %q missing from StaticFields", fieldName)
+		}
+		if fc.Type != valType.String() {
+			t.Fatalf("field %q type mismatch: json=%q schema=%q", fieldName, fc.Type, valType.String())
+		}
+		if len(fc.AllowedOperators) == 0 {
+			t.Fatalf("field %q has empty allowed_operators", fieldName)
+		}
+	}
+	for _, fam := range []string{"webhook.header.*", "webhook.query.*", "probe_status", "probe_body"} {
+		df, ok := got.DynamicFamilies[fam]
+		if !ok || len(df.AllowedOperators) == 0 {
+			t.Fatalf("dynamic family %q missing or empty in json: %+v", fam, df)
 		}
 	}
 }

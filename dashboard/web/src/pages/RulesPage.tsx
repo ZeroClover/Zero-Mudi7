@@ -13,6 +13,7 @@ import {
   extractReferencedProbes,
   makeDefaultDNFForContext,
   makeDefaultExpressionForContext,
+  utf8ByteOffsetToUtf16Index,
   type ActionConfig,
   type AutomationRule,
   type CronValidateResult,
@@ -42,6 +43,11 @@ interface ParseResponse {
   normalized_expression?: string;
   dnf?: DNFModel;
   diagnostic?: DiagnosticError;
+}
+
+function makeRawValidationKey(kind: RuleKind, triggerSource: TriggerSource, expr: string): string {
+  const effectiveSource = kind === "schedule" ? "" : triggerSource;
+  return `${kind}:${effectiveSource}:${expr}`;
 }
 
 export function RulesPage({
@@ -83,6 +89,7 @@ export function RulesPage({
   const [dnf, setDnf] = useState<DNFModel>(DEFAULT_DNF);
   const [isDNF, setIsDNF] = useState(true);
   const [diagError, setDiagError] = useState<DiagnosticError | null>(null);
+  const [validatedRawKey, setValidatedRawKey] = useState<string | null>(null);
   const [saveError, setSaveError] = useState("");
   const [actions, setActions] = useState<ActionConfig[]>([]);
   const [saving, setSaving] = useState(false);
@@ -245,6 +252,7 @@ export function RulesPage({
         if (res.valid && res.normalized_expression) {
           setExpression(res.normalized_expression);
           setDiagError(null);
+          setValidatedRawKey(null);
           setIsDNF(true);
           return { ok: true, expr: res.normalized_expression };
         }
@@ -287,6 +295,7 @@ export function RulesPage({
       const seq = ++parseSeqRef.current;
       const k = ctxOverride?.kind ?? ruleKind;
       const ts = k === "schedule" ? "" : ctxOverride?.triggerSource ?? triggerSource;
+      const reqKey = makeRawValidationKey(k, ts, expr);
       try {
         const res = await apiFetch<ParseResponse>("/api/rules/parse", {
           method: "POST",
@@ -297,6 +306,7 @@ export function RulesPage({
           }),
         });
         if (seq !== parseSeqRef.current) return;
+        setValidatedRawKey(reqKey);
         if (!res.valid) {
           setDiagError(res.diagnostic || { start: 0, end: 0, message: "Invalid expression" });
           return;
@@ -312,6 +322,7 @@ export function RulesPage({
 
   const handleChangeRawExpression = useCallback(
     (nextExpr: string) => {
+      parseSeqRef.current += 1;
       setExpression(nextExpr);
       if (rawTimerRef.current !== null) {
         window.clearTimeout(rawTimerRef.current);
@@ -328,28 +339,38 @@ export function RulesPage({
   const switchToVisual = async () => {
     clearTimers();
     const seq = ++parseSeqRef.current;
+    const snapKind = ruleKind;
+    const snapSource = ruleKind === "schedule" ? "" : triggerSource;
+    const snapExpr = expression;
+    const snapKey = makeRawValidationKey(snapKind, snapSource, snapExpr);
     try {
       const res = await apiFetch<ParseResponse>("/api/rules/parse", {
         method: "POST",
         body: JSON.stringify({
-          kind: ruleKind,
-          trigger_source: ruleKind === "schedule" ? "" : triggerSource,
-          expression,
+          kind: snapKind,
+          trigger_source: snapSource,
+          expression: snapExpr,
         }),
       });
       if (seq !== parseSeqRef.current) return;
       if (!res.valid) {
+        setValidatedRawKey(snapKey);
         setDiagError(res.diagnostic || { start: 0, end: 0, message: "Invalid expression" });
         return;
       }
       setDiagError(null);
       setIsDNF(res.is_dnf);
       if (res.is_dnf && res.dnf) {
+        setValidatedRawKey(null);
         setDnf(res.dnf);
         if (res.normalized_expression) setExpression(res.normalized_expression);
         setEditorMode("visual");
+      } else {
+        setValidatedRawKey(snapKey);
       }
     } catch (err) {
+      if (seq !== parseSeqRef.current) return;
+      setValidatedRawKey(null);
       setDiagError({
         start: 0,
         end: 0,
@@ -366,6 +387,7 @@ export function RulesPage({
         return;
       }
     }
+    setValidatedRawKey(null);
     setEditorMode("raw");
   };
 
@@ -385,9 +407,12 @@ export function RulesPage({
 
   const handleRuleKindChange = (nextKind: RuleKind) => {
     if (nextKind === ruleKind) return;
+    clearTimers();
     const nextSource: TriggerSource = nextKind === "schedule" ? "" : triggerSource || "inbound_sms";
     setRuleKind(nextKind);
     setTriggerSource(nextSource);
+    setDiagError(null);
+    setValidatedRawKey(null);
     setSaveError("");
 
     // Switch new-rule default rate limit cleanly between Triggered (5) and Scheduled (0) unless user edited it
@@ -403,7 +428,6 @@ export function RulesPage({
       const nextDNF = makeDefaultDNFForContext({ kind: nextKind, triggerSource: nextSource });
       setDnf(nextDNF);
       setExpression(makeDefaultExpressionForContext({ kind: nextKind, triggerSource: nextSource }));
-      setDiagError(null);
       setIsDNF(true);
       void syncFromDNFNow(nextDNF, { kind: nextKind, triggerSource: nextSource });
     } else if (editorMode === "visual") {
@@ -415,7 +439,10 @@ export function RulesPage({
 
   const handleTriggerSourceChange = (nextSource: TriggerSource) => {
     if (nextSource === triggerSource) return;
+    clearTimers();
     setTriggerSource(nextSource);
+    setDiagError(null);
+    setValidatedRawKey(null);
     setSaveError("");
     if (nextSource !== "inbound_webhook") {
       setInboundWebhookId("");
@@ -427,7 +454,6 @@ export function RulesPage({
       const nextDNF = makeDefaultDNFForContext({ kind: "trigger", triggerSource: nextSource });
       setDnf(nextDNF);
       setExpression(makeDefaultExpressionForContext({ kind: "trigger", triggerSource: nextSource }));
-      setDiagError(null);
       setIsDNF(true);
       void syncFromDNFNow(nextDNF, { kind: "trigger", triggerSource: nextSource });
     } else if (editorMode === "visual") {
@@ -439,6 +465,7 @@ export function RulesPage({
 
   const openNewRule = () => {
     clearTimers();
+    parseSeqRef.current += 1;
     setEditingId("");
     setEditingPriority(0);
     setRuleName("");
@@ -458,6 +485,7 @@ export function RulesPage({
     setIsDNF(true);
     setEditorMode("visual");
     setDiagError(null);
+    setValidatedRawKey(null);
     setSaveError("");
     setActions([]);
     setEditorOpen(true);
@@ -465,6 +493,7 @@ export function RulesPage({
 
   const openEditRule = async (r: AutomationRule) => {
     clearTimers();
+    const seq = ++parseSeqRef.current;
     const k: RuleKind = r.kind === "schedule" ? "schedule" : "trigger";
     const ts: TriggerSource =
       k === "schedule" ? "" : r.trigger_source === "inbound_webhook" ? "inbound_webhook" : "inbound_sms";
@@ -492,8 +521,10 @@ export function RulesPage({
     setExpression(r.expression);
     setActions(r.actions.length > 0 ? structuredClone(r.actions) : [{ type: "exec_shell", target: "router", script: "" }]);
     setDiagError(null);
+    setValidatedRawKey(null);
     setSaveError("");
 
+    const rawKey = makeRawValidationKey(k, ts, r.expression);
     try {
       const res = await apiFetch<ParseResponse>("/api/rules/parse", {
         method: "POST",
@@ -503,19 +534,34 @@ export function RulesPage({
           expression: r.expression,
         }),
       });
+      if (seq !== parseSeqRef.current) return;
       setIsDNF(res.is_dnf);
       if (res.valid && res.is_dnf && res.dnf) {
+        setValidatedRawKey(null);
         setDnf(res.dnf);
         setEditorMode("visual");
       } else {
         setEditorMode("raw");
-        if (!res.valid && res.diagnostic) {
-          setDiagError(res.diagnostic);
+        setValidatedRawKey(rawKey);
+        if (!res.valid) {
+          setDiagError(res.diagnostic || { start: 0, end: 0, message: "Invalid expression" });
         }
       }
     } catch {
-      setIsDNF(r.is_dnf);
+      if (seq !== parseSeqRef.current) return;
       setEditorMode("raw");
+      if (r.expression_valid === false) {
+        setIsDNF(false);
+        setDiagError({
+          start: 0,
+          end: 0,
+          message: r.expression_error || "Invalid rule expression",
+        });
+        setValidatedRawKey(rawKey);
+      } else {
+        setIsDNF(r.is_dnf);
+        setValidatedRawKey(null);
+      }
     }
     setEditorOpen(true);
   };
@@ -523,6 +569,9 @@ export function RulesPage({
   const saveRule = async (e: React.FormEvent) => {
     e.preventDefault();
     clearTimers();
+    const modeAtSubmit = editorMode;
+    const rawKeyAtSubmit = makeRawValidationKey(ruleKind, triggerSource, expression);
+    let seqAtSubmit = parseSeqRef.current;
     setSaving(true);
     setDiagError(null);
     setSaveError("");
@@ -535,6 +584,7 @@ export function RulesPage({
           return;
         }
         exprToSave = synced.expr;
+        seqAtSubmit = parseSeqRef.current;
       }
 
       const parsedCount = Number(rateLimitCount);
@@ -571,18 +621,36 @@ export function RulesPage({
       if (editingId && editingPriority > 0) {
         payload.priority = editingPriority;
       }
-      if (editingId) {
-        await apiFetch(`/api/rules/${editingId}`, { method: "PUT", body: JSON.stringify(payload) });
-      } else {
-        await apiFetch("/api/rules", { method: "POST", body: JSON.stringify(payload) });
-      }
-      setEditorOpen(false);
+      const saved = editingId
+        ? await apiFetch<AutomationRule>(`/api/rules/${editingId}`, {
+            method: "PUT",
+            body: JSON.stringify(payload),
+          })
+        : await apiFetch<AutomationRule>("/api/rules", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
       await loadAll();
+      if (parseSeqRef.current === seqAtSubmit) {
+        setEditorOpen(false);
+      } else {
+        if (!editingId && saved?.id) {
+          setEditingId(saved.id);
+          setEditingPriority(saved.priority);
+        }
+        setSaveError(
+          "Previous revision was saved while you continued editing; save again to apply your latest changes.",
+        );
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Save failed";
       const errObj = err as { data?: { diagnostic?: DiagnosticError } };
-      if (errObj?.data?.diagnostic) {
+      const stillSameDraft = parseSeqRef.current === seqAtSubmit;
+      if (errObj?.data?.diagnostic && stillSameDraft) {
         setDiagError(errObj.data.diagnostic);
+        if (modeAtSubmit === "raw") {
+          setValidatedRawKey(rawKeyAtSubmit);
+        }
       } else {
         setSaveError(msg);
       }
@@ -598,9 +666,12 @@ export function RulesPage({
     let currentExpr = expression;
     if (editorMode === "visual") {
       const synced = await syncFromDNFNow(dnf);
-      if (synced.ok && synced.expr) {
-        currentExpr = synced.expr;
+      if (!synced.ok || !synced.expr) {
+        return;
       }
+      currentExpr = synced.expr;
+    } else if (validatedRawKey !== makeRawValidationKey(ruleKind, triggerSource, expression)) {
+      void validateRawExpression(expression);
     }
     const probes = extractReferencedProbes(currentExpr);
     setDrySimProbes((prev) => {
@@ -620,25 +691,40 @@ export function RulesPage({
     if (target < 0 || target >= rules.length) return;
     const next = [...rules];
     [next[idx], next[target]] = [next[target], next[idx]];
-    await apiFetch("/api/rules/reorder", {
-      method: "PUT",
-      body: JSON.stringify({ rule_ids: next.map((r) => r.id) }),
-    });
-    await loadAll();
+    try {
+      setError("");
+      await apiFetch("/api/rules/reorder", {
+        method: "PUT",
+        body: JSON.stringify({ rule_ids: next.map((r) => r.id) }),
+      });
+      await loadAll();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to reorder rules");
+    }
   };
 
   const toggleRuleEnabled = async (r: AutomationRule, enabled: boolean) => {
-    await apiFetch(`/api/rules/${r.id}`, {
-      method: "PUT",
-      body: JSON.stringify({ ...r, enabled }),
-    });
-    await loadAll();
+    try {
+      setError("");
+      await apiFetch(`/api/rules/${r.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ ...r, enabled }),
+      });
+      await loadAll();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to update rule");
+    }
   };
 
   const deleteRule = async (id: string) => {
     if (!window.confirm("Delete automation rule?")) return;
-    await apiFetch(`/api/rules/${id}`, { method: "DELETE" });
-    await loadAll();
+    try {
+      setError("");
+      await apiFetch(`/api/rules/${id}`, { method: "DELETE" });
+      await loadAll();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to delete rule");
+    }
   };
 
   const runDryRun = async () => {
@@ -726,6 +812,9 @@ export function RulesPage({
     [inboundWebhooks],
   );
 
+  const currentRawKey = makeRawValidationKey(ruleKind, triggerSource, expression);
+  const rawInvalid = editorMode === "raw" && diagError !== null && validatedRawKey === currentRawKey;
+
   return (
     <div className="space-y-6">
       {editorOpen ? (
@@ -748,6 +837,7 @@ export function RulesPage({
           expression={expression}
           isDNF={isDNF}
           diagError={diagError}
+          rawInvalid={rawInvalid}
           saveError={saveError}
           actions={actions}
           saving={saving}
@@ -860,7 +950,13 @@ export function RulesPage({
                           <Badge variant="outline">
                             {r.actions.length} Action{r.actions.length === 1 ? "" : "s"}
                           </Badge>
-                          {!r.is_dnf && <Badge variant="secondary">Raw AST</Badge>}
+                          {r.expression_valid === false ? (
+                            <Badge variant="destructive" title={r.expression_error || "Invalid rule expression"}>
+                              Invalid expression
+                            </Badge>
+                          ) : (
+                            !r.is_dnf && <Badge variant="secondary">Raw AST</Badge>
+                          )}
                         </div>
                         <div className="rounded-md border border-slate-200/70 bg-white/80 px-2.5 py-1.5 text-xs dark:border-slate-800/90 dark:bg-slate-900/70">
                           <ExpressionCode expression={r.expression} />
@@ -1129,7 +1225,9 @@ export function RulesPage({
             <div className="space-y-3 rounded-md border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
               {!dryResult.valid ? (
                 <div className="text-red-700 dark:text-red-300">
-                  Invalid expression [{dryResult.diagnostic?.start}:{dryResult.diagnostic?.end}]:{" "}
+                  Invalid expression [
+                  {utf8ByteOffsetToUtf16Index(expression, dryResult.diagnostic?.start ?? 0)}:
+                  {utf8ByteOffsetToUtf16Index(expression, dryResult.diagnostic?.end ?? 0)}]:{" "}
                   {dryResult.diagnostic?.message}
                 </div>
               ) : (

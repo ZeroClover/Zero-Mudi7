@@ -1044,3 +1044,274 @@ func TestBooleanComparisonComputedOperandsDryRunCaptures(t *testing.T) {
 		}
 	}
 }
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestHTTPFieldConstraintsLegacyValidityWebhookRefsAndWarningDedup(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.InitVault(dir, "field-constraints-http-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.Open(dir, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
+	red := redact.NewRedactor()
+	var logBuf syncLogBuffer
+	logger := redact.NewLogger(&logBuf, "warn", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	whSvc := webhooks.NewService(sqlDB, vault, red)
+	ruleStore := NewStore(sqlDB)
+	whSvc.SetRefLookup(ruleStore)
+	smsStore := sms.NewStore(sqlDB)
+	runner := NewShellRunner(nil, credSvc)
+	engine := NewEngine(ruleStore, smsStore, credSvc, whSvc, nil, nil, nil, runner, broker, red, logger)
+	ruleHandler := NewHandler(ruleStore, engine, whSvc, nil)
+	whHandler := webhooks.NewHandler(whSvc, red)
+
+	sharedMu := &sync.Mutex{}
+	credSvc.SetMutationLock(sharedMu)
+	whSvc.SetMutationLock(sharedMu)
+	ruleHandler.SetMutationLock(sharedMu)
+
+	authMgr, err := auth.NewManager(sqlDB, vault, "", true, false, broker, red, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootHandler, err := server.New(server.Handlers{
+		Auth:   authMgr,
+		Broker: broker,
+		RegisterAPI: func(apiMux *http.ServeMux) {
+			whHandler.Register(apiMux)
+			ruleHandler.Register(apiMux)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(rootHandler)
+	defer ts.Close()
+
+	doJSON := func(method, path, body string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	whWan, err := whSvc.CreateOutbound(webhooks.OutboundSaveRequest{
+		Name:   "WAN Check",
+		RuleID: "wan_check",
+		Config: &webhooks.OutboundConfig{Method: http.MethodGet},
+		Secrets: &webhooks.OutboundSecretsInput{
+			URL: &webhooks.SecretInput{Mode: webhooks.ModeReplace, Value: "http://127.0.0.1:1/wan"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	whUnused, err := whSvc.CreateOutbound(webhooks.OutboundSaveRequest{
+		Name:   "Unreferenced Probe",
+		RuleID: "unreferenced_probe",
+		Config: &webhooks.OutboundConfig{Method: http.MethodGet},
+		Secrets: &webhooks.OutboundSecretsInput{
+			URL: &webhooks.SecretInput{Mode: webhooks.ModeReplace, Value: "http://127.0.0.1:1/unused"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. POST /api/rules/parse rejects invalid expressions and raw-JSON tampered DNF payloads (including 1.0000000000000001)
+	for _, body := range []string{
+		`{"kind":"trigger","trigger_source":"inbound_sms","expression":"cellular.active_slot ne 1"}`,
+		`{"kind":"trigger","trigger_source":"inbound_sms","expression":"(cellular.active_slot eq 1) eq false"}`,
+		`{"kind":"trigger","trigger_source":"inbound_sms","dnf":{"groups":[{"leaves":[{"field":"sms.slot","operator":"eq","value":1.0000000000000001}]}]}}`,
+		`{"kind":"trigger","trigger_source":"inbound_sms","dnf":{"groups":[{"leaves":[{"field":"sms.slot","operator":"eq","value":1.5}]}]}}`,
+		`{"kind":"trigger","trigger_source":"inbound_sms","dnf":{"groups":[{"leaves":[{"field":" cellular.active_slot ","operator":"eq","value":1}]}]}}`,
+		`{"kind":"trigger","trigger_source":"inbound_sms","dnf":{"groups":[{"leaves":[{"field":"sms.length","operator":"eq","value":9007199254740993}]}]}}`,
+		`{"kind":"trigger","trigger_source":"inbound_sms","dnf":{"match_all":true,"groups":[{"leaves":[{"field":"sms.slot","operator":"eq","value":1}]}]}}`,
+	} {
+		resp := doJSON(http.MethodPost, "/api/rules/parse", body)
+		var pr dsl.ParseResponse
+		_ = json.NewDecoder(resp.Body).Decode(&pr)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || pr.Valid || pr.Diagnostic == nil {
+			t.Fatalf("expected parse rejection for %s, got code=%d resp=%+v", body, resp.StatusCode, pr)
+		}
+	}
+
+	// Raw-mode parse of 64-bit integer outside JS safe range succeeds with IsDNF=false
+	{
+		resp := doJSON(http.MethodPost, "/api/rules/parse", `{"kind":"trigger","trigger_source":"inbound_sms","expression":"sms.length eq 9007199254740993"}`)
+		var pr dsl.ParseResponse
+		_ = json.NewDecoder(resp.Body).Decode(&pr)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !pr.Valid || pr.IsDNF {
+			t.Fatalf("expected valid raw-only response for JS-unsafe int64, got %+v", pr)
+		}
+	}
+
+	// 2. POST /api/rules and PUT /api/rules/{id} return HTTP 400 on field constraint violations
+	respCreateBad := doJSON(http.MethodPost, "/api/rules", `{
+		"name":"Bad Operator Rule",
+		"enabled":true,
+		"kind":"trigger",
+		"trigger_source":"inbound_sms",
+		"expression":"cellular.active_slot ne 1",
+		"actions":[{"type":"exec_shell","target":"container","container_shell":"sh","script":"echo ok"}]
+	}`)
+	var rvErr RuleValidationError
+	_ = json.NewDecoder(respCreateBad.Body).Decode(&rvErr)
+	_ = respCreateBad.Body.Close()
+	if respCreateBad.StatusCode != http.StatusBadRequest || rvErr.Diagnostic == nil {
+		t.Fatalf("expected 400 with diagnostic on POST /api/rules, got %d %+v", respCreateBad.StatusCode, rvErr)
+	}
+
+	respCreateGood := doJSON(http.MethodPost, "/api/rules", `{
+		"name":"Good SMS Rule",
+		"enabled":true,
+		"kind":"trigger",
+		"trigger_source":"inbound_sms",
+		"expression":"sms.body not contains \"spam\" and sms.body contains \"on_router_request_status.unreferenced_probe\"",
+		"actions":[{"type":"exec_shell","target":"container","container_shell":"sh","script":"echo ok"}]
+	}`)
+	var goodRule Rule
+	_ = json.NewDecoder(respCreateGood.Body).Decode(&goodRule)
+	_ = respCreateGood.Body.Close()
+	if respCreateGood.StatusCode != http.StatusCreated || !goodRule.ExpressionValid {
+		t.Fatalf("expected 201 with ExpressionValid=true, got %d %+v", respCreateGood.StatusCode, goodRule)
+	}
+
+	respUpdateBad := doJSON(http.MethodPut, "/api/rules/"+goodRule.ID, `{
+		"name":"Good SMS Rule",
+		"enabled":true,
+		"kind":"trigger",
+		"trigger_source":"inbound_sms",
+		"expression":"lower(cellular.rat) eq \"lte\"",
+		"actions":[{"type":"exec_shell","target":"container","container_shell":"sh","script":"echo ok"}]
+	}`)
+	_ = respUpdateBad.Body.Close()
+	if respUpdateBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on PUT /api/rules/{id} with forbidden transform, got %d", respUpdateBad.StatusCode)
+	}
+
+	// Quoted string containing probe-like text must NOT block deleting unreferenced_probe
+	respDelUnused := doJSON(http.MethodDelete, "/api/automation/webhooks/outbound/"+whUnused.ID, "")
+	_ = respDelUnused.Body.Close()
+	if respDelUnused.StatusCode != http.StatusOK {
+		t.Fatalf("expected quoted string literal not to block outbound delete, got %d", respDelUnused.StatusCode)
+	}
+
+	// 3. POST /api/rules/dry-run rejects disallowed expression and preserves infix-negated probe notice + result
+	respDryBad := doJSON(http.MethodPost, "/api/rules/dry-run", `{
+		"kind":"trigger",
+		"trigger_source":"inbound_sms",
+		"expression":"cellular.failover_enabled eq true"
+	}`)
+	var dryBad DryRunResponse
+	_ = json.NewDecoder(respDryBad.Body).Decode(&dryBad)
+	_ = respDryBad.Body.Close()
+	if dryBad.Valid || dryBad.Diagnostic == nil {
+		t.Fatalf("expected dry-run rejection for Bool eq true, got %+v", dryBad)
+	}
+
+	respDryInfix := doJSON(http.MethodPost, "/api/rules/dry-run", `{
+		"kind":"schedule",
+		"expression":"on_router_request_status.wan_check not in {200}"
+	}`)
+	var dryInfix DryRunResponse
+	_ = json.NewDecoder(respDryInfix.Body).Decode(&dryInfix)
+	_ = respDryInfix.Body.Close()
+	if !dryInfix.Valid || !dryInfix.Matched || len(dryInfix.Trace) != 1 || !dryInfix.Trace[0].Result || dryInfix.Trace[0].Notice == "" {
+		t.Fatalf("expected infix-negated probe dry-run matched=true with trace Result=true and notice, got %+v", dryInfix)
+	}
+
+	// 4. Seed a pre-existing invalid rule referencing wan_check and a synthetic secret marker
+	seeded, err := ruleStore.SaveRule("", Rule{
+		Name:          "Legacy Seeded Rule",
+		Enabled:       true,
+		Kind:          dsl.KindTrigger,
+		TriggerSource: dsl.TriggerSourceInboundSMS,
+		Expression:    "on_router_request_status.wan_check ne 200",
+		Actions:       []ActionConfig{{Type: "exec_shell", Target: TargetContainer, ContainerShell: "sh", Script: "echo should_not_run"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyExpr := `on_router_request_status.wan_check ne 200 and sms.body contains "SECRET_MARKER_XYZ" and cellular.active_slot ne 1`
+	if _, err := sqlDB.Exec(`UPDATE automation_rules SET expression = ? WHERE id = ?`, legacyExpr, seeded.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// GET /api/rules reports expression_valid=false and non-empty expression_error
+	respList := doJSON(http.MethodGet, "/api/rules", "")
+	var listRes struct {
+		Rules []Rule `json:"rules"`
+	}
+	_ = json.NewDecoder(respList.Body).Decode(&listRes)
+	_ = respList.Body.Close()
+	var foundSeeded *Rule
+	for i := range listRes.Rules {
+		if listRes.Rules[i].ID == seeded.ID {
+			foundSeeded = &listRes.Rules[i]
+		}
+	}
+	if foundSeeded == nil || foundSeeded.ExpressionValid || foundSeeded.ExpressionError == "" || foundSeeded.IsDNF {
+		t.Fatalf("expected GET /api/rules to expose expression_valid=false and expression_error, got %+v", foundSeeded)
+	}
+
+	// Outbound delete & rule_id rename MUST still return 409 Conflict via lexical fallback
+	respDelWan := doJSON(http.MethodDelete, "/api/automation/webhooks/outbound/"+whWan.ID, "")
+	_ = respDelWan.Body.Close()
+	if respDelWan.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict deleting wan_check referenced by invalid legacy rule, got %d", respDelWan.StatusCode)
+	}
+	respRenWan := doJSON(http.MethodPut, "/api/automation/webhooks/outbound/"+whWan.ID, `{"name":"WAN Check","rule_id":"wan_check_renamed","config":{"method":"GET"}}`)
+	_ = respRenWan.Body.Close()
+	if respRenWan.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict renaming wan_check referenced by invalid legacy rule, got %d", respRenWan.StatusCode)
+	}
+
+	// Engine fails closed, logs secret-free warning ONCE per (rule.ID, rule.UpdatedAt), and logs again if UpdatedAt changes
+	engine.EvaluateInbound(context.Background(), sms.Message{ID: "msg-1", Slot: 1, Body: "SECRET_MARKER_XYZ"})
+	engine.EvaluateInbound(context.Background(), sms.Message{ID: "msg-2", Slot: 1, Body: "SECRET_MARKER_XYZ"})
+	logs1 := logBuf.String()
+	if strings.Contains(logs1, "SECRET_MARKER_XYZ") || strings.Contains(logs1, foundSeeded.ExpressionError) {
+		t.Fatalf("warning log leaked secret marker or diagnostic message: %s", logs1)
+	}
+	if cnt := strings.Count(logs1, "invalid_expression"); cnt != 1 {
+		t.Fatalf("expected exactly 1 deduplicated invalid_expression warning for same UpdatedAt, got %d: %s", cnt, logs1)
+	}
+	if _, err := sqlDB.Exec(`UPDATE automation_rules SET updated_at = ? WHERE id = ?`, "2099-01-01T00:00:00Z", seeded.ID); err != nil {
+		t.Fatal(err)
+	}
+	engine.EvaluateInbound(context.Background(), sms.Message{ID: "msg-3", Slot: 1, Body: "SECRET_MARKER_XYZ"})
+	logs2 := logBuf.String()
+	if cnt := strings.Count(logs2, "invalid_expression"); cnt != 2 {
+		t.Fatalf("expected warning to re-emit once after UpdatedAt changed, got %d: %s", cnt, logs2)
+	}
+}

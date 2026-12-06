@@ -66,54 +66,33 @@ func (t ValueType) String() string {
 	}
 }
 
-// SMSFieldSchema maps inbound SMS fields to their static types.
-var SMSFieldSchema = map[string]ValueType{
-	"sms.body":       TypeString,
-	"sms.sender":     TypeString,
-	"sms.sender.toa": TypeString,
-	"sms.slot":       TypeInt,
-	"sms.sim_name":   TypeString,
-	"sms.length":     TypeInt,
-}
+// SMSFieldSchema maps inbound SMS fields to their static types (derived from staticFieldConstraints).
+var SMSFieldSchema = fieldSchemaByCategory("sms")
 
-// WebhookFieldSchema maps static inbound webhook fields to their static types.
-var WebhookFieldSchema = map[string]ValueType{
-	"webhook.rule_id":      TypeString,
-	"webhook.name":         TypeString,
-	"webhook.method":       TypeString,
-	"webhook.body":         TypeString,
-	"webhook.query":        TypeString,
-	"webhook.content_type": TypeString,
-}
+// WebhookFieldSchema maps static inbound webhook fields to their static types (derived from staticFieldConstraints).
+var WebhookFieldSchema = fieldSchemaByCategory("webhook")
 
-// CellularFieldSchema maps cellular fields available across all rule modes to their static types.
-var CellularFieldSchema = map[string]ValueType{
-	"cellular.active_slot":          TypeInt,
-	"cellular.failover_enabled":     TypeBool,
-	"cellular.rat":                  TypeString,
-	"cellular.slot1.sim_available":  TypeBool,
-	"cellular.slot2.sim_available":  TypeBool,
-	"cellular.esim.available":       TypeBool,
-	"cellular.slot1.registered":     TypeBool,
-	"cellular.slot2.registered":     TypeBool,
-	"cellular.slot1.data_available": TypeBool,
-	"cellular.slot2.data_available": TypeBool,
-}
+// CellularFieldSchema maps cellular fields available across all rule modes to their static types (derived from staticFieldConstraints).
+var CellularFieldSchema = fieldSchemaByCategory("cellular")
 
-// FieldSchema combines all static fields for legacy inspection helpers.
+// FieldSchema combines all static fields for inspection helpers (derived from staticFieldConstraints).
 var FieldSchema = func() map[string]ValueType {
-	m := make(map[string]ValueType, len(SMSFieldSchema)+len(WebhookFieldSchema)+len(CellularFieldSchema))
-	for k, v := range SMSFieldSchema {
-		m[k] = v
-	}
-	for k, v := range WebhookFieldSchema {
-		m[k] = v
-	}
-	for k, v := range CellularFieldSchema {
-		m[k] = v
+	m := make(map[string]ValueType, len(staticFieldConstraints))
+	for k, fc := range staticFieldConstraints {
+		m[k] = fc.Type
 	}
 	return m
 }()
+
+func fieldSchemaByCategory(cat string) map[string]ValueType {
+	m := make(map[string]ValueType)
+	for k, fc := range staticFieldConstraints {
+		if fc.Category == cat {
+			m[k] = fc.Type
+		}
+	}
+	return m
+}
 
 // ParseProbeField parses on_router_request_{status,body}.<rule_id> or on_device_request_{status,body}.<rule_id>.
 func ParseProbeField(name string) (executor string, kind string, ruleID string, ok bool) {
@@ -172,6 +151,7 @@ func (n *LogicalNode) NodeType() ValueType { return TypeBool }
 
 type NotNode struct {
 	Inner Node
+	Infix bool
 	Span  Span
 }
 
@@ -342,16 +322,6 @@ func nodeContainsProbe(n Node) bool {
 			if _, _, _, isProbe := ParseProbeField(fn.Name); isProbe {
 				found = true
 			}
-		}
-	})
-	return found
-}
-
-func nodeContainsProbeBody(n Node) bool {
-	found := false
-	Walk(n, func(cur Node) {
-		if fn, ok := cur.(*FieldNode); ok && IsProbeBodyField(fn.Name) {
-			found = true
 		}
 	})
 	return found

@@ -81,6 +81,7 @@ type evalOutcome struct {
 	val       triVal
 	trueCaps  []string
 	falseCaps []string
+	notice    string
 }
 
 func (o evalOutcome) activeCaps() []string {
@@ -146,15 +147,19 @@ func (s *evalState) evalPassive(n Node) evalOutcome {
 		out = s.evalPassive(node.Inner)
 
 	case *NotNode:
-		inner := s.evalPassive(node.Inner)
-		switch inner.val {
-		case triTrue:
-			out = evalOutcome{val: triFalse, falseCaps: inner.trueCaps}
-		case triFalse:
-			out = evalOutcome{val: triTrue, trueCaps: inner.falseCaps}
-		default:
-			out = evalOutcome{val: triUnknown}
+		if node.Infix {
+			if nodeContainsProbe(node.Inner) {
+				out = evalOutcome{val: triUnknown}
+			} else {
+				inner := s.evalLeafWithSuppress(node.Inner, false, true)
+				out = invertOutcome(inner)
+				s.tracedNodes[node.Inner] = true
+				s.recordTrace(node, node.Span, out.val == triTrue, false, inner.notice, nil)
+			}
+			break
 		}
+		inner := s.evalPassive(node.Inner)
+		out = invertOutcome(inner)
 
 	case *LogicalNode:
 		l := s.evalPassive(node.Left)
@@ -197,14 +202,14 @@ func (s *evalState) evalPassive(n Node) evalOutcome {
 		} else if nodeContainsProbe(node) {
 			out = evalOutcome{val: triUnknown}
 		} else {
-			out = s.evalCompareLeaf(node, false)
+			out = s.evalCompareLeaf(node, false, false)
 		}
 
 	case *InNode:
 		if nodeContainsProbe(node) {
 			out = evalOutcome{val: triUnknown}
 		} else {
-			out = s.evalInLeaf(node, false)
+			out = s.evalInLeaf(node, false, false)
 		}
 	}
 	s.passiveCache[n] = out
@@ -221,11 +226,15 @@ func (s *evalState) evalActive(n Node) evalOutcome {
 		return s.evalActive(node.Inner)
 
 	case *NotNode:
-		inner := s.evalActive(node.Inner)
-		if inner.val == triTrue {
-			return evalOutcome{val: triFalse, falseCaps: inner.trueCaps}
+		if node.Infix {
+			inner := s.evalLeafWithSuppress(node.Inner, true, true)
+			out := invertOutcome(inner)
+			s.tracedNodes[node.Inner] = true
+			s.recordTrace(node, node.Span, out.val == triTrue, false, inner.notice, nil)
+			return out
 		}
-		return evalOutcome{val: triTrue, trueCaps: inner.falseCaps}
+		inner := s.evalActive(node.Inner)
+		return invertOutcome(inner)
 
 	case *LogicalNode:
 		if node.Op == "and" {
@@ -264,12 +273,40 @@ func (s *evalState) evalActive(n Node) evalOutcome {
 		if isBoolCompareNode(node) {
 			return s.evalBoolCompare(node, true)
 		}
-		return s.evalCompareLeaf(node, true)
+		return s.evalCompareLeaf(node, true, false)
 
 	case *InNode:
-		return s.evalInLeaf(node, true)
+		return s.evalInLeaf(node, true, false)
 	}
 	return evalOutcome{val: triFalse}
+}
+
+func invertOutcome(inner evalOutcome) evalOutcome {
+	switch inner.val {
+	case triTrue:
+		return evalOutcome{val: triFalse, falseCaps: inner.trueCaps, notice: inner.notice}
+	case triFalse:
+		return evalOutcome{val: triTrue, trueCaps: inner.falseCaps, notice: inner.notice}
+	default:
+		return evalOutcome{val: triUnknown}
+	}
+}
+
+func (s *evalState) evalLeafWithSuppress(n Node, allowProbes bool, suppressTrace bool) evalOutcome {
+	switch inner := n.(type) {
+	case *CompareNode:
+		if isBoolCompareNode(inner) {
+			return s.evalBoolCompare(inner, allowProbes)
+		}
+		return s.evalCompareLeaf(inner, allowProbes, suppressTrace)
+	case *InNode:
+		return s.evalInLeaf(inner, allowProbes, suppressTrace)
+	default:
+		if allowProbes {
+			return s.evalActive(n)
+		}
+		return s.evalPassive(n)
+	}
 }
 
 func isBoolCompareNode(node *CompareNode) bool {
@@ -302,7 +339,7 @@ func (s *evalState) evalBoolCompare(node *CompareNode, active bool) evalOutcome 
 	return evalOutcome{val: triFalse, falseCaps: caps}
 }
 
-func (s *evalState) evalCompareLeaf(node *CompareNode, allowProbes bool) evalOutcome {
+func (s *evalState) evalCompareLeaf(node *CompareNode, allowProbes bool, suppressTrace bool) evalOutcome {
 	lv, noticeL := s.evalValueWithNotice(node.Left, allowProbes)
 	rv, noticeR := s.evalValueWithNotice(node.Right, allowProbes)
 	notice := firstNonEmpty(noticeL, noticeR)
@@ -338,15 +375,17 @@ func (s *evalState) evalCompareLeaf(node *CompareNode, allowProbes bool) evalOut
 			caps = matches
 		}
 	}
-	s.recordTrace(node, node.Span, res, false, notice, caps)
+	if !suppressTrace {
+		s.recordTrace(node, node.Span, res, false, notice, caps)
+	}
 
 	if res {
-		return evalOutcome{val: triTrue, trueCaps: caps}
+		return evalOutcome{val: triTrue, trueCaps: caps, notice: notice}
 	}
-	return evalOutcome{val: triFalse}
+	return evalOutcome{val: triFalse, notice: notice}
 }
 
-func (s *evalState) evalInLeaf(node *InNode, allowProbes bool) evalOutcome {
+func (s *evalState) evalInLeaf(node *InNode, allowProbes bool, suppressTrace bool) evalOutcome {
 	lv, notice := s.evalValueWithNotice(node.Left, allowProbes)
 	res := false
 	for _, it := range node.Items {
@@ -355,8 +394,10 @@ func (s *evalState) evalInLeaf(node *InNode, allowProbes bool) evalOutcome {
 			break
 		}
 	}
-	s.recordTrace(node, node.Span, res, false, notice, nil)
-	return evalOutcome{val: boolToTri(res)}
+	if !suppressTrace {
+		s.recordTrace(node, node.Span, res, false, notice, nil)
+	}
+	return evalOutcome{val: boolToTri(res), notice: notice}
 }
 
 func (s *evalState) evalValue(n Node, allowProbes bool) any {
@@ -512,6 +553,11 @@ func lookupWebhookHeader(headers map[string]string, normalizedName string) strin
 func (s *evalState) appendSkippedProbeTraces(root Node, reason string) {
 	Walk(root, func(n Node) {
 		switch node := n.(type) {
+		case *NotNode:
+			if node.Infix && nodeContainsProbe(node) && !s.tracedNodes[node] {
+				s.tracedNodes[node.Inner] = true
+				s.recordTrace(node, node.Span, false, true, reason, nil)
+			}
 		case *CompareNode:
 			if nodeContainsProbe(node) && !s.tracedNodes[node] {
 				s.recordTrace(node, node.Span, false, true, reason, nil)
