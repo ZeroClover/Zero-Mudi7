@@ -2,7 +2,7 @@ import type { SSEStatus } from "@/lib/sse";
 
 const ACRONYMS = new Set([
   "API", "DNS", "HTTP", "ICMP", "ID", "IP", "LTE", "MSISDN", "NR",
-  "OK", "RAT", "SIM", "SMS", "SSH", "TCP", "TLS", "TOFU", "URL",
+  "OK", "RAT", "SIM", "SMS", "SSH", "TCP", "TLS", "TOFU", "UDP", "URL", "WAN",
 ]);
 
 const localDateTimeFmt = new Intl.DateTimeFormat(undefined, {
@@ -54,8 +54,36 @@ export const formatCredentialType = makeFormatter({});
 export const formatAuthType = makeFormatter({}, "None");
 export const formatSmsStatus = makeFormatter({});
 export const formatAuditStatus = makeFormatter({ skipped_stale: "Skipped (Stale)" });
-export const formatMonitorStatus = makeFormatter({}, "Unknown");
-export const formatMonitorPausedReason = makeFormatter({ switching: "SIM Switch Pending" }, "");
+export const formatMonitorStatus = makeFormatter(
+  {
+    router_unreachable: "Router SSH Unreachable",
+    telemetry_unavailable: "Modem Telemetry Unavailable",
+    interface_down: "Cellular Interface Down",
+  },
+  "Unknown",
+);
+export const formatMonitorPausedReason = makeFormatter(
+  {
+    router_unreachable: "Router SSH Unreachable",
+    telemetry_unavailable: "Modem Telemetry Unavailable",
+    switching: "SIM Switch in Progress",
+    post_switch_grace: "Post-Switch Grace",
+  },
+  "",
+);
+export const formatMonitorExecutor = makeFormatter({
+  router_cellular: "Cellular Data",
+  router_default: "Default WAN Route",
+});
+export const formatMonitorPolicy = makeFormatter({
+  any_pass: "Any probe passes",
+  all_pass: "All probes must pass",
+});
+export const formatProbeState = makeFormatter({
+  pass: "Pass",
+  degraded: "Degraded",
+  fail: "Fail",
+});
 
 export function formatHookBaseline(baseline?: string | null): string {
   if (!baseline) return "—";
@@ -88,16 +116,26 @@ export const formatTriggerType = makeFormatter({ schedule: "Scheduled" });
 
 export const formatMonitorReason = makeFormatter({
   none: "Healthy",
+  ok: "OK",
+  interface_down: "Cellular Interface Down",
+  http_failed: "HTTP Check Failed",
+  dns_failed: "DNS Check Failed",
+  icmp_failed: "ICMP Ping Failed",
+  tcp_failed: "TCP Port Check Failed",
   multi_failed: "Multiple Probes Failed",
-  status_mismatch: "HTTP Status Mismatch",
+  high_latency: "High Latency",
+  packet_loss: "Packet Loss Exceeded",
+  status_mismatch: "Unexpected HTTP Status",
   dns: "DNS Lookup Failed",
   dns_server_unavailable: "Carrier DNS Unavailable",
-  icmp_loss: "ICMP 100% Packet Loss",
+  dns_truncated: "DNS Response Truncated",
+  address_family_unavailable: "IPv4/IPv6 Family Unavailable",
+  icmp_loss: "100% Packet Loss",
+  icmp_high_loss: "Packet Loss Threshold Exceeded",
   connect: "Connection Failed",
-  tls: "TLS Error",
-  dns_truncated: "DNS Truncated (TC=1)",
-  icmp_high_loss: "ICMP Packet Loss Exceeded",
+  tls: "TLS Handshake Failed",
   timeout: "Timed Out",
+  invalid_probe_output: "Invalid Probe Output",
 });
 
 export const formatSchedulePreset = makeFormatter(

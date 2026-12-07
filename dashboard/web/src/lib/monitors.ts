@@ -164,7 +164,7 @@ export function createEmptyProbe(type: ProbeType, executor: MonitorExecutor): Pr
       return {
         type: "http",
         name: "",
-        url: "https://cp.cloudflare.com/generate_204",
+        url: "",
         method: "HEAD",
         expected_statuses: [200, 204],
         timeout_sec: 5,
@@ -174,9 +174,9 @@ export function createEmptyProbe(type: ProbeType, executor: MonitorExecutor): Pr
       return {
         type: "dns",
         name: "",
-        query_name: "example.com",
+        query_name: "",
         record_type: "A",
-        server: executor === "router_cellular" ? "carrier" : "1.1.1.1",
+        server: executor === "router_cellular" ? "carrier" : "",
         transport: "udp",
         timeout_sec: 3,
         max_latency_ms: 0,
@@ -185,7 +185,7 @@ export function createEmptyProbe(type: ProbeType, executor: MonitorExecutor): Pr
       return {
         type: "icmp",
         name: "",
-        target: "1.1.1.1",
+        target: "",
         count: 3,
         max_loss_pct: 99,
         timeout_sec: 2,
@@ -195,10 +195,47 @@ export function createEmptyProbe(type: ProbeType, executor: MonitorExecutor): Pr
       return {
         type: "tcp",
         name: "",
-        host: "1.1.1.1",
+        host: "",
         port: 443,
         timeout_sec: 3,
         max_latency_ms: 0,
+      };
+  }
+}
+
+export function describeConfiguredProbe(probe: ProbeConfig): { target: string; meta: string } {
+  const latSuffix = probe.max_latency_ms > 0 ? ` · ≤${probe.max_latency_ms} ms` : "";
+  switch (probe.type) {
+    case "http": {
+      const method = probe.method || "HEAD";
+      const codes = probe.expected_statuses && probe.expected_statuses.length > 0 ? probe.expected_statuses : [200, 204];
+      return {
+        target: `${method} ${probe.url || ""}`.trim(),
+        meta: `Expect ${codes.join(", ")} · ${probe.timeout_sec}s timeout${latSuffix}`,
+      };
+    }
+    case "dns": {
+      const recordType = probe.record_type || "A";
+      const resolver = !probe.server || probe.server === "carrier" ? "Carrier DNS" : probe.server;
+      const transport = (probe.transport || "udp").toUpperCase();
+      return {
+        target: `${recordType} ${probe.query_name || ""}`.trim(),
+        meta: `${resolver} (${transport}) · ${probe.timeout_sec}s timeout${latSuffix}`,
+      };
+    }
+    case "icmp": {
+      const count = probe.count ?? 3;
+      const lossPart =
+        probe.max_loss_pct !== undefined && probe.max_loss_pct < 99 ? ` · ≤${probe.max_loss_pct}% loss` : "";
+      return {
+        target: probe.target || "",
+        meta: `${count} ${count === 1 ? "ping" : "pings"}${lossPart} · ${probe.timeout_sec}s timeout${latSuffix}`,
+      };
+    }
+    case "tcp":
+      return {
+        target: probe.host ? `${probe.host}:${probe.port ?? 443}` : "",
+        meta: `TCP handshake · ${probe.timeout_sec}s timeout${latSuffix}`,
       };
   }
 }

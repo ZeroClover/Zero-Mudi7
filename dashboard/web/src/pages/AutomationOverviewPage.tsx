@@ -62,7 +62,7 @@ export function AutomationOverviewPage() {
         <div>
           <h2 className="text-base font-semibold">Overview</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Live summary of active rules, webhook endpoints, and grouped 24-hour automation executions.
+            Live summary of active rules, network monitors, webhook endpoints, and 24-hour execution activity.
           </p>
         </div>
         <Button variant="secondary" size="sm" onClick={load}>

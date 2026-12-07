@@ -17,7 +17,7 @@ export function AutomationLayout() {
         <div>
           <h1 className="text-xl font-semibold">Automation Hub</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Triggered &amp; scheduled automation rules, dedicated outbound/inbound webhooks, and execution audit trails.
+            Event-triggered &amp; scheduled rules, network connectivity monitors, webhooks, and execution audit logs.
           </p>
         </div>
 
