@@ -28,6 +28,7 @@ export function useEventStream(
       "cellular.switch",
       "sms.updated",
       "automation.executed",
+      "monitor.updated",
     ];
 
     const connect = () => {

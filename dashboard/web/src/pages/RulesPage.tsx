@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Clock, Plus, Trash2, Webhook, Zap } from "lucide-react";
+import { Activity, ArrowDown, ArrowUp, Clock, Plus, Trash2, Webhook, Zap } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import {
   capitalizeSentence,
@@ -7,6 +7,7 @@ import {
   formatDryRunStatus,
   formatSchedulePreset,
 } from "@/lib/format";
+import type { NetworkMonitorView } from "@/lib/monitors";
 import {
   DEFAULT_DNF,
   SCHEDULE_PRESET_CRON,
@@ -53,14 +54,17 @@ function makeRawValidationKey(kind: RuleKind, triggerSource: TriggerSource, expr
 export function RulesPage({
   cellularSnapshot,
   refreshNonce,
+  monitorsRefreshNonce,
 }: {
   cellularSnapshot: CellularSnapshot | null;
   refreshNonce: number;
+  monitorsRefreshNonce?: number;
 }) {
   const [rules, setRules] = useState<AutomationRule[]>([]);
   const [creds, setCreds] = useState<CredentialView[]>([]);
   const [outboundWebhooks, setOutboundWebhooks] = useState<OutboundWebhookView[]>([]);
   const [inboundWebhooks, setInboundWebhooks] = useState<InboundWebhookView[]>([]);
+  const [monitors, setMonitors] = useState<NetworkMonitorView[]>([]);
   const [recentSMS, setRecentSMS] = useState<SMSMessage[]>([]);
   const [error, setError] = useState("");
 
@@ -73,6 +77,7 @@ export function RulesPage({
   const [ruleKind, setRuleKind] = useState<RuleKind>("trigger");
   const [triggerSource, setTriggerSource] = useState<TriggerSource>("inbound_sms");
   const [inboundWebhookId, setInboundWebhookId] = useState("");
+  const [networkMonitorId, setNetworkMonitorId] = useState("");
   const [schedulePreset, setSchedulePreset] = useState<SchedulePreset>("hourly");
   const [cronExpression, setCronExpression] = useState("0 * * * *");
   const [cronPreview, setCronPreview] = useState<CronValidateResult | null>(null);
@@ -119,6 +124,20 @@ export function RulesPage({
   const [dryWhQuery, setDryWhQuery] = useState("");
   const [dryWhHeadersText, setDryWhHeadersText] = useState("X-Event: alert");
   const [dryWhBody, setDryWhBody] = useState('{"event":"wan_down"}');
+
+  // Dry-run Network Monitor sample
+  const [dryMonRuleId, setDryMonRuleId] = useState("");
+  const [dryMonName, setDryMonName] = useState("");
+  const [dryMonStatus, setDryMonStatus] = useState("offline");
+  const [dryMonPrevStatus, setDryMonPrevStatus] = useState("online");
+  const [dryMonReason, setDryMonReason] = useState("http_failed");
+  const [dryMonSlot, setDryMonSlot] = useState("1");
+  const [dryMonInterface, setDryMonInterface] = useState("rmnet_data0");
+  const [dryMonConsecFail, setDryMonConsecFail] = useState("3");
+  const [dryMonFailedCount, setDryMonFailedCount] = useState("1");
+  const [dryMonPassedCount, setDryMonPassedCount] = useState("0");
+  const [dryMonLatencyMS, setDryMonLatencyMS] = useState("0");
+  const [dryMonLossPct, setDryMonLossPct] = useState("0");
 
   // Dry-run Simulated Probes keyed by "router:<rule_id>" or "device:<rule_id>"
   const [drySimProbes, setDrySimProbes] = useState<Record<string, { status_code: string; body: string }>>({});
@@ -205,17 +224,19 @@ export function RulesPage({
 
   const loadAll = useCallback(async () => {
     try {
-      const [rRes, cRes, outRes, inRes, sRes] = await Promise.all([
+      const [rRes, cRes, outRes, inRes, monRes, sRes] = await Promise.all([
         apiFetch<{ rules: AutomationRule[] }>("/api/rules"),
         apiFetch<{ credentials: CredentialView[] }>("/api/credentials"),
         apiFetch<{ webhooks: OutboundWebhookView[] }>("/api/automation/webhooks/outbound"),
         apiFetch<{ webhooks: InboundWebhookView[] }>("/api/automation/webhooks/inbound"),
+        apiFetch<{ monitors: NetworkMonitorView[] }>("/api/automation/monitors"),
         apiFetch<{ messages: SMSMessage[]; has_more?: boolean }>("/api/sms?direction=inbound&limit=200&offset=0"),
       ]);
       setRules(rRes.rules || []);
       setCreds((cRes.credentials || []).filter((c) => c.type === "ssh"));
       setOutboundWebhooks(outRes.webhooks || []);
       setInboundWebhooks(inRes.webhooks || []);
+      setMonitors(monRes.monitors || []);
       setRecentSMS(sRes.messages || []);
       setDrySmsHasMore(Boolean(sRes.has_more));
       setDrySmsOffset(0);
@@ -228,6 +249,23 @@ export function RulesPage({
   useEffect(() => {
     void loadAll();
   }, [loadAll, refreshNonce]);
+
+  useEffect(() => {
+    if (!monitorsRefreshNonce) return;
+    let cancelled = false;
+    apiFetch<{ monitors: NetworkMonitorView[] }>("/api/automation/monitors")
+      .then((res) => {
+        if (!cancelled) {
+          setMonitors(res.monitors || []);
+        }
+      })
+      .catch(() => {
+        // Keep current monitor selector state on transient background refresh failures
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [monitorsRefreshNonce]);
 
   const syncFromDNFNow = useCallback(
     async (
@@ -447,6 +485,9 @@ export function RulesPage({
     if (nextSource !== "inbound_webhook") {
       setInboundWebhookId("");
     }
+    if (nextSource !== "network_monitor") {
+      setNetworkMonitorId("");
+    }
     adaptActionsForContext("trigger", nextSource);
 
     const prevDefaultExpr = makeDefaultExpressionForContext({ kind: "trigger", triggerSource });
@@ -473,6 +514,7 @@ export function RulesPage({
     setRuleKind("trigger");
     setTriggerSource("inbound_sms");
     setInboundWebhookId("");
+    setNetworkMonitorId("");
     setSchedulePreset("hourly");
     setCronExpression("0 * * * *");
     setCronPreview(null);
@@ -496,7 +538,13 @@ export function RulesPage({
     const seq = ++parseSeqRef.current;
     const k: RuleKind = r.kind === "schedule" ? "schedule" : "trigger";
     const ts: TriggerSource =
-      k === "schedule" ? "" : r.trigger_source === "inbound_webhook" ? "inbound_webhook" : "inbound_sms";
+      k === "schedule"
+        ? ""
+        : r.trigger_source === "inbound_webhook"
+          ? "inbound_webhook"
+          : r.trigger_source === "network_monitor"
+            ? "network_monitor"
+            : "inbound_sms";
     const preset: SchedulePreset = r.schedule_preset
       ? r.schedule_preset
       : r.cron_expression
@@ -510,6 +558,7 @@ export function RulesPage({
     setRuleKind(k);
     setTriggerSource(ts);
     setInboundWebhookId(r.inbound_webhook_id || "");
+    setNetworkMonitorId(r.network_monitor_id || "");
     setSchedulePreset(preset);
     setCronExpression(r.cron_expression || (preset !== "custom" ? SCHEDULE_PRESET_CRON[preset] : ""));
     setCronPreview(null);
@@ -610,6 +659,8 @@ export function RulesPage({
         trigger_source: ruleKind === "trigger" ? triggerSource || "inbound_sms" : "",
         inbound_webhook_id:
           ruleKind === "trigger" && triggerSource === "inbound_webhook" ? inboundWebhookId : "",
+        network_monitor_id:
+          ruleKind === "trigger" && triggerSource === "network_monitor" ? networkMonitorId : "",
         schedule_preset: ruleKind === "schedule" ? schedulePreset : "",
         cron_expression: ruleKind === "schedule" ? effectiveCron : "",
         stop_on_match: ruleKind === "trigger" ? stopOnMatch : false,
@@ -748,6 +799,8 @@ export function RulesPage({
       trigger_source: ruleKind === "trigger" ? triggerSource || "inbound_sms" : "",
       inbound_webhook_id:
         ruleKind === "trigger" && triggerSource === "inbound_webhook" ? inboundWebhookId : "",
+      network_monitor_id:
+        ruleKind === "trigger" && triggerSource === "network_monitor" ? networkMonitorId : "",
       cron_expression: ruleKind === "schedule" ? effectiveCron : "",
       expression,
       actions,
@@ -780,6 +833,21 @@ export function RulesPage({
         headers,
         body: dryWhBody,
       };
+    } else if (ruleKind === "trigger" && triggerSource === "network_monitor") {
+      payload.monitor_sample = {
+        rule_id: networkMonitorId === "" ? dryMonRuleId.trim() : undefined,
+        name: networkMonitorId === "" ? dryMonName.trim() : undefined,
+        status: dryMonStatus,
+        prev_status: dryMonPrevStatus,
+        reason: dryMonReason,
+        slot: Number(dryMonSlot) || 0,
+        interface: dryMonInterface.trim(),
+        consecutive_failures: Number(dryMonConsecFail) || 0,
+        failed_count: Number(dryMonFailedCount) || 0,
+        passed_count: Number(dryMonPassedCount) || 0,
+        latency_ms: Number(dryMonLatencyMS) || 0,
+        packet_loss_pct: Number(dryMonLossPct) || 0,
+      };
     }
 
     try {
@@ -811,6 +879,10 @@ export function RulesPage({
     () => new Map(inboundWebhooks.map((w) => [w.id, w])),
     [inboundWebhooks],
   );
+  const monitorById = useMemo(
+    () => new Map(monitors.map((m) => [m.id, m])),
+    [monitors],
+  );
 
   const currentRawKey = makeRawValidationKey(ruleKind, triggerSource, expression);
   const rawInvalid = editorMode === "raw" && diagError !== null && validatedRawKey === currentRawKey;
@@ -825,6 +897,7 @@ export function RulesPage({
           ruleKind={ruleKind}
           triggerSource={triggerSource}
           inboundWebhookId={inboundWebhookId}
+          networkMonitorId={networkMonitorId}
           schedulePreset={schedulePreset}
           cronExpression={cronExpression}
           cronPreview={cronPreview}
@@ -845,12 +918,15 @@ export function RulesPage({
           sshCreds={creds}
           outboundWebhooks={outboundWebhooks}
           inboundWebhooks={inboundWebhooks}
+          monitors={monitors}
+          stockFailoverEnabled={Boolean(cellularSnapshot?.failover?.enable_switch)}
           simNames={simNames}
           onChangeRuleName={setRuleName}
           onChangeRuleEnabled={setRuleEnabled}
           onChangeRuleKind={handleRuleKindChange}
           onChangeTriggerSource={handleTriggerSourceChange}
           onChangeInboundWebhookId={setInboundWebhookId}
+          onChangeNetworkMonitorId={setNetworkMonitorId}
           onChangeSchedulePreset={setSchedulePreset}
           onChangeCronExpression={setCronExpression}
           onChangeStopOnMatch={setStopOnMatch}
@@ -877,7 +953,7 @@ export function RulesPage({
             <div>
               <h2 className="text-base font-semibold">Automation Rules</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Event-triggered (Inbound SMS / Inbound Webhook) and scheduled Cron automation rules.
+                Event-triggered (Inbound SMS, Inbound Webhook, Network Monitor) and scheduled Cron automation rules.
               </p>
             </div>
             <Button size="sm" onClick={openNewRule}>
@@ -908,7 +984,9 @@ export function RulesPage({
                 rules.map((r, idx) => {
                   const isSchedule = r.kind === "schedule";
                   const isWebhook = !isSchedule && r.trigger_source === "inbound_webhook";
+                  const isMonitor = !isSchedule && r.trigger_source === "network_monitor";
                   const boundInbound = r.inbound_webhook_id ? inboundById.get(r.inbound_webhook_id) : undefined;
+                  const boundMonitor = r.network_monitor_id ? monitorById.get(r.network_monitor_id) : undefined;
                   return (
                     <div
                       key={r.id}
@@ -930,6 +1008,11 @@ export function RulesPage({
                             <Badge variant="success" className="gap-1">
                               <Webhook className="h-3 w-3" />
                               Inbound Webhook{boundInbound ? `: ${boundInbound.name}` : " (Any)"}
+                            </Badge>
+                          ) : isMonitor ? (
+                            <Badge variant="default" className="gap-1">
+                              <Activity className="h-3 w-3" />
+                              Network Monitor{boundMonitor ? `: ${boundMonitor.name}` : " (Any)"}
                             </Badge>
                           ) : (
                             <Badge variant="secondary" className="gap-1">
@@ -1013,7 +1096,9 @@ export function RulesPage({
                   ? `Scheduled (${effectiveCron})`
                   : triggerSource === "inbound_webhook"
                     ? "Inbound Webhook"
-                    : "Inbound SMS"}
+                    : triggerSource === "network_monitor"
+                      ? "Network Monitor"
+                      : "Inbound SMS"}
               </Badge>
             </div>
             <ExpressionCode expression={expression} className="text-xs" />
@@ -1147,6 +1232,130 @@ export function RulesPage({
                   onChange={(e) => setDryWhBody(e.target.value)}
                   className="font-mono text-xs"
                 />
+              </div>
+            </div>
+          )}
+
+          {ruleKind === "trigger" && triggerSource === "network_monitor" && (
+            <div className="space-y-2">
+              {networkMonitorId === "" && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-500">
+                      Sample Monitor Rule ID
+                    </label>
+                    <Input
+                      value={dryMonRuleId}
+                      onChange={(e) => setDryMonRuleId(e.target.value)}
+                      placeholder="wan_health"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-500">
+                      Sample Monitor Name
+                    </label>
+                    <Input
+                      value={dryMonName}
+                      onChange={(e) => setDryMonName(e.target.value)}
+                      placeholder="WAN Health"
+                    />
+                  </div>
+                </div>
+              )}
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Status</label>
+                  <Select value={dryMonStatus} onChange={(e) => setDryMonStatus(e.target.value)}>
+                    <option value="offline">offline</option>
+                    <option value="degraded">degraded</option>
+                    <option value="online">online</option>
+                  </Select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Prev Status</label>
+                  <Select value={dryMonPrevStatus} onChange={(e) => setDryMonPrevStatus(e.target.value)}>
+                    <option value="online">online</option>
+                    <option value="degraded">degraded</option>
+                    <option value="offline">offline</option>
+                    <option value="unknown">unknown</option>
+                  </Select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Reason</label>
+                  <Select value={dryMonReason} onChange={(e) => setDryMonReason(e.target.value)}>
+                    <option value="http_failed">http_failed</option>
+                    <option value="dns_failed">dns_failed</option>
+                    <option value="icmp_failed">icmp_failed</option>
+                    <option value="tcp_failed">tcp_failed</option>
+                    <option value="interface_down">interface_down</option>
+                    <option value="high_latency">high_latency</option>
+                    <option value="packet_loss">packet_loss</option>
+                    <option value="multi_failed">multi_failed</option>
+                    <option value="none">none</option>
+                  </Select>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Slot</label>
+                  <Select value={dryMonSlot} onChange={(e) => setDryMonSlot(e.target.value)}>
+                    <option value="1">Slot 1</option>
+                    <option value="2">Slot 2</option>
+                    <option value="0">0 (Unavailable / Default)</option>
+                  </Select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Interface</label>
+                  <Input
+                    value={dryMonInterface}
+                    onChange={(e) => setDryMonInterface(e.target.value)}
+                    placeholder="rmnet_data0"
+                    className="font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Consecutive Failures</label>
+                  <Input
+                    type="number"
+                    value={dryMonConsecFail}
+                    onChange={(e) => setDryMonConsecFail(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-4 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Failed Count</label>
+                  <Input
+                    type="number"
+                    value={dryMonFailedCount}
+                    onChange={(e) => setDryMonFailedCount(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Passed Count</label>
+                  <Input
+                    type="number"
+                    value={dryMonPassedCount}
+                    onChange={(e) => setDryMonPassedCount(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Latency (ms)</label>
+                  <Input
+                    type="number"
+                    value={dryMonLatencyMS}
+                    onChange={(e) => setDryMonLatencyMS(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-500">Loss (%)</label>
+                  <Input
+                    type="number"
+                    value={dryMonLossPct}
+                    onChange={(e) => setDryMonLossPct(e.target.value)}
+                  />
+                </div>
               </div>
             </div>
           )}

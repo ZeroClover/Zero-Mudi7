@@ -6,6 +6,7 @@ import { AutomationLayout } from "@/components/AutomationLayout";
 import { Layout } from "@/components/Layout";
 import { LoginScreen } from "@/components/LoginScreen";
 import { AutomationAuditPage } from "@/pages/AutomationAuditPage";
+import { AutomationMonitorsPage } from "@/pages/AutomationMonitorsPage";
 import { AutomationOverviewPage } from "@/pages/AutomationOverviewPage";
 import { AutomationWebhooksPage } from "@/pages/AutomationWebhooksPage";
 import { CellularPage, type CellularSnapshot } from "@/pages/CellularPage";
@@ -25,6 +26,8 @@ export default function App() {
   const [cellularSnap, setCellularSnap] = useState<CellularSnapshot | null>(null);
   const [smsNonce, setSmsNonce] = useState(0);
   const [rulesNonce, setRulesNonce] = useState(0);
+  const [monitorsNonce, setMonitorsNonce] = useState(0);
+  const [monitorsCrudNonce, setMonitorsCrudNonce] = useState(0);
 
   const checkAuth = useCallback(async () => {
     try {
@@ -81,6 +84,19 @@ export default function App() {
       case "automation.executed":
         setRulesNonce((n) => n + 1);
         break;
+      case "monitor.updated": {
+        setMonitorsNonce((n) => n + 1);
+        const action = (data as { action?: string } | null)?.action;
+        if (
+          action === "created" ||
+          action === "updated" ||
+          action === "deleted" ||
+          action === "reloaded"
+        ) {
+          setMonitorsCrudNonce((n) => n + 1);
+        }
+        break;
+      }
     }
   });
 
@@ -128,10 +144,20 @@ export default function App() {
           element={<SmsPage cellularSnapshot={cellularSnap} refreshNonce={smsNonce} />}
         />
         <Route path="/automation" element={<AutomationLayout />}>
-          <Route index element={<AutomationOverviewPage refreshNonce={rulesNonce} />} />
+          <Route index element={<AutomationOverviewPage refreshNonce={rulesNonce + monitorsNonce} />} />
           <Route
             path="rules"
-            element={<RulesPage cellularSnapshot={cellularSnap} refreshNonce={rulesNonce} />}
+            element={
+              <RulesPage
+                cellularSnapshot={cellularSnap}
+                refreshNonce={rulesNonce}
+                monitorsRefreshNonce={monitorsCrudNonce}
+              />
+            }
+          />
+          <Route
+            path="monitors"
+            element={<AutomationMonitorsPage cellularSnapshot={cellularSnap} refreshNonce={monitorsNonce} />}
           />
           <Route path="webhooks" element={<AutomationWebhooksPage />} />
           <Route path="audit" element={<AutomationAuditPage refreshNonce={rulesNonce} />} />

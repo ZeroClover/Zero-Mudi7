@@ -17,6 +17,7 @@ import (
 	"zero-mudi7/dashboard/internal/cellular"
 	"zero-mudi7/dashboard/internal/credentials"
 	"zero-mudi7/dashboard/internal/events"
+	"zero-mudi7/dashboard/internal/monitors"
 	"zero-mudi7/dashboard/internal/redact"
 	"zero-mudi7/dashboard/internal/router"
 	"zero-mudi7/dashboard/internal/rules/dsl"
@@ -24,18 +25,26 @@ import (
 	"zero-mudi7/dashboard/internal/webhooks"
 )
 
-// DryRunRequest tests an expression + actions against SMS, Inbound Webhook, or Schedule contexts
+// MonitorLookup provides read-only Network Monitor metadata and overview counts without an import cycle.
+type MonitorLookup interface {
+	GetMonitorMeta(id string) (ruleID, name string, err error)
+	OverviewCounts() monitors.OverviewCounts
+}
+
+// DryRunRequest tests an expression + actions against SMS, Inbound Webhook, Network Monitor, or Schedule contexts
 // with optional simulated active HTTP probe responses (never executing live probes or external actions).
 type DryRunRequest struct {
 	Kind             string                          `json:"kind,omitempty"`
 	TriggerSource    string                          `json:"trigger_source,omitempty"`
 	InboundWebhookID string                          `json:"inbound_webhook_id,omitempty"`
+	NetworkMonitorID string                          `json:"network_monitor_id,omitempty"`
 	CronExpression   string                          `json:"cron_expression,omitempty"`
 	Expression       string                          `json:"expression"`
 	Actions          []ActionConfig                  `json:"actions"`
 	SMSID            string                          `json:"sms_id,omitempty"`
 	Sample           *DryRunSample                   `json:"sample,omitempty"`
 	WebhookSample    *DryRunWebhookSample            `json:"webhook_sample,omitempty"`
+	MonitorSample    *DryRunMonitorSample            `json:"monitor_sample,omitempty"`
 	SimulatedProbes  map[string]DryRunSimulatedProbe `json:"simulated_probes,omitempty"`
 }
 
@@ -56,6 +65,21 @@ type DryRunWebhookSample struct {
 	Headers     map[string]string `json:"headers"`
 	Body        string            `json:"body"`
 	ContentType string            `json:"content_type"`
+}
+
+type DryRunMonitorSample struct {
+	RuleID              string `json:"rule_id"`
+	Name                string `json:"name"`
+	Status              string `json:"status"`
+	PrevStatus          string `json:"prev_status"`
+	Reason              string `json:"reason"`
+	Slot                int    `json:"slot"`
+	Interface           string `json:"interface"`
+	ConsecutiveFailures int    `json:"consecutive_failures"`
+	FailedCount         int    `json:"failed_count"`
+	PassedCount         int    `json:"passed_count"`
+	LatencyMS           int    `json:"latency_ms"`
+	PacketLossPct       int    `json:"packet_loss_pct"`
 }
 
 type DryRunSimulatedProbe struct {
@@ -100,12 +124,13 @@ type DryRunResponse struct {
 	ActionPreviews []DryRunActionPreview `json:"action_previews"`
 }
 
-// Engine evaluates Triggered (inbound_sms / inbound_webhook) and Scheduled automation rules and executes actions.
+// Engine evaluates Triggered (inbound_sms / inbound_webhook / network_monitor) and Scheduled automation rules and executes actions.
 type Engine struct {
 	store     *Store
 	smsStore  *sms.Store
 	creds     *credentials.Service
 	webhooks  *webhooks.Service
+	monitors  MonitorLookup
 	connector *router.Connector
 	cellular  *cellular.Collector
 	sender    *sms.Sender
@@ -162,6 +187,11 @@ func NewEngine(
 	}
 }
 
+// SetMonitorLookup attaches a read-only Network Monitor metadata lookup.
+func (e *Engine) SetMonitorLookup(lookup MonitorLookup) {
+	e.monitors = lookup
+}
+
 // RecordStaleSkip logs an audit record when an inbound SMS exceeds AUTOMATION_MAX_SMS_AGE.
 func (e *Engine) RecordStaleSkip(_ context.Context, msg sms.Message) {
 	_ = e.store.InsertAudit(AuditEntry{
@@ -204,7 +234,7 @@ func (e *Engine) EvaluateInbound(ctx context.Context, msg sms.Message) {
 		if !rule.Enabled || rule.Kind != dsl.KindTrigger || rule.TriggerSource != dsl.TriggerSourceInboundSMS {
 			continue
 		}
-		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeInboundSMS, msg.ID, msg.ID, &msg, nil, "", time.Time{})
+		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeInboundSMS, msg.ID, msg.ID, &msg, nil, nil, "", time.Time{})
 		if matched && rule.StopOnMatch {
 			break
 		}
@@ -228,7 +258,34 @@ func (e *Engine) OnInboundWebhook(ctx context.Context, whEv webhooks.InboundWebh
 		if rule.InboundWebhookID != "" && rule.InboundWebhookID != whEv.WebhookID {
 			continue
 		}
-		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeInboundWebhook, triggerRef, "", nil, &whEv, "", time.Time{})
+		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeInboundWebhook, triggerRef, "", nil, &whEv, nil, "", time.Time{})
+		if matched && rule.StopOnMatch {
+			break
+		}
+	}
+}
+
+// OnNetworkMonitor evaluates enabled network_monitor trigger rules matching a delivered MonitorEvent in priority order.
+func (e *Engine) OnNetworkMonitor(ctx context.Context, monEv monitors.MonitorEvent) {
+	allRules, err := e.store.ListRules()
+	if err != nil {
+		if e.logger != nil {
+			e.logger.Warn("failed to load automation rules for network monitor", "monitor_rule_id", monEv.RuleID, "event_id", monEv.EventID, "error", err)
+		}
+		return
+	}
+	triggerRef := monEv.EventID
+	if monEv.RuleID != "" {
+		triggerRef = monEv.RuleID + ":" + monEv.EventID
+	}
+	for _, rule := range allRules {
+		if !rule.Enabled || rule.Kind != dsl.KindTrigger || rule.TriggerSource != dsl.TriggerSourceNetworkMonitor {
+			continue
+		}
+		if rule.NetworkMonitorID != "" && rule.NetworkMonitorID != monEv.MonitorID {
+			continue
+		}
+		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeNetworkMonitor, triggerRef, "", nil, nil, &monEv, "", time.Time{})
 		if matched && rule.StopOnMatch {
 			break
 		}
@@ -245,7 +302,7 @@ func (e *Engine) EvaluateScheduled(ctx context.Context, ruleID, cronExpr string,
 		cronExpr = rule.CronExpression
 	}
 	triggerRef := firedAt.Format(time.RFC3339)
-	e.evaluateAndExecuteRule(ctx, *rule, TriggerTypeSchedule, triggerRef, "", nil, nil, cronExpr, firedAt)
+	e.evaluateAndExecuteRule(ctx, *rule, TriggerTypeSchedule, triggerRef, "", nil, nil, nil, cronExpr, firedAt)
 }
 
 func (e *Engine) evaluateAndExecuteRule(
@@ -256,6 +313,7 @@ func (e *Engine) evaluateAndExecuteRule(
 	smsID string,
 	smsMsg *sms.Message,
 	whEv *webhooks.InboundWebhookEvent,
+	monEv *monitors.MonitorEvent,
 	cronExpr string,
 	firedAt time.Time,
 ) bool {
@@ -300,7 +358,7 @@ func (e *Engine) evaluateAndExecuteRule(
 		}
 	}
 
-	evalCtx, ev := buildContextForTrigger(triggerType, smsMsg, whEv, cronExpr, firedAt, snap, nil)
+	evalCtx, ev := buildContextForTrigger(triggerType, smsMsg, whEv, monEv, cronExpr, firedAt, snap, nil)
 	evalCtx.ProbeExec = e.buildLiveProbeExecutor(ctx, ev)
 
 	res := dsl.Eval(ast, evalCtx, rule.Expression)
@@ -361,7 +419,7 @@ func (e *Engine) evaluateAndExecuteRule(
 				ErrorCode:   "cellular_snapshot_unavailable",
 			}
 		} else {
-			entry = e.executeAction(ctx, execID, triggerType, triggerRef, smsID, incomingSlot, &snap, rule, idx, act, &ev, smsMsg, whEv, cronExpr, firedAt)
+			entry = e.executeAction(ctx, execID, triggerType, triggerRef, smsID, incomingSlot, &snap, rule, idx, act, &ev, smsMsg, whEv, monEv, cronExpr, firedAt)
 		}
 		_ = e.store.InsertAudit(entry)
 		if e.logger != nil {
@@ -546,6 +604,7 @@ func (e *Engine) executeAction(
 	ev *EventValues,
 	smsMsg *sms.Message,
 	whEv *webhooks.InboundWebhookEvent,
+	monEv *monitors.MonitorEvent,
 	cronExpr string,
 	firedAt time.Time,
 ) AuditEntry {
@@ -634,7 +693,7 @@ func (e *Engine) executeAction(
 
 		// Invalidate pre-switch snapshot & template context immediately after dispatch.
 		*snap = cellular.Snapshot{}
-		_, emptyEV := buildContextForTrigger(triggerType, smsMsg, whEv, cronExpr, firedAt, *snap, ev.Captures)
+		_, emptyEV := buildContextForTrigger(triggerType, smsMsg, whEv, monEv, cronExpr, firedAt, *snap, ev.Captures)
 		*ev = emptyEV
 
 		if err != nil {
@@ -656,7 +715,7 @@ func (e *Engine) executeAction(
 		}
 		if fresh, fErr := e.cellular.EnsureFresh(ctx, e.snapshotAge); fErr == nil && fresh != nil && fresh.Available && fresh.CurrentSimSlot == targetSlot {
 			*snap = *fresh
-			_, refreshedEV := buildContextForTrigger(triggerType, smsMsg, whEv, cronExpr, firedAt, *snap, ev.Captures)
+			_, refreshedEV := buildContextForTrigger(triggerType, smsMsg, whEv, monEv, cronExpr, firedAt, *snap, ev.Captures)
 			*ev = refreshedEV
 		}
 		base.Status = "success"
@@ -823,6 +882,7 @@ func (e *Engine) DryRun(_ context.Context, req DryRunRequest) DryRunResponse {
 		triggerType string
 		smsMsg      *sms.Message
 		whEv        *webhooks.InboundWebhookEvent
+		monEv       *monitors.MonitorEvent
 		cronExpr    string
 		firedAt     time.Time
 	)
@@ -881,6 +941,53 @@ func (e *Engine) DryRun(_ context.Context, req DryRunRequest) DryRunResponse {
 			ReceivedAt:  time.Now().UTC(),
 		}
 
+	case triggerSource == dsl.TriggerSourceNetworkMonitor:
+		triggerType = TriggerTypeNetworkMonitor
+		ms := req.MonitorSample
+		if ms == nil {
+			ms = &DryRunMonitorSample{}
+		}
+		ruleID := strings.TrimSpace(ms.RuleID)
+		name := strings.TrimSpace(ms.Name)
+		if req.NetworkMonitorID != "" && e.monitors != nil {
+			if mRuleID, mName, err := e.monitors.GetMonitorMeta(req.NetworkMonitorID); err == nil {
+				if ruleID == "" {
+					ruleID = mRuleID
+				}
+				if name == "" {
+					name = mName
+				}
+			}
+		}
+		status := strings.TrimSpace(ms.Status)
+		if status == "" {
+			status = monitors.StatusOffline
+		}
+		prevStatus := strings.TrimSpace(ms.PrevStatus)
+		if prevStatus == "" {
+			prevStatus = monitors.StatusOnline
+		}
+		reason := strings.TrimSpace(ms.Reason)
+		if reason == "" {
+			reason = monitors.ReasonHTTPFailed
+		}
+		monEv = &monitors.MonitorEvent{
+			EventID:             "dry-run-event",
+			MonitorID:           req.NetworkMonitorID,
+			RuleID:              ruleID,
+			Name:                name,
+			Status:              status,
+			PrevStatus:          prevStatus,
+			Reason:              reason,
+			Slot:                ms.Slot,
+			Interface:           strings.TrimSpace(ms.Interface),
+			ConsecutiveFailures: ms.ConsecutiveFailures,
+			FailedCount:         ms.FailedCount,
+			PassedCount:         ms.PassedCount,
+			LatencyMS:           ms.LatencyMS,
+			PacketLossPct:       ms.PacketLossPct,
+		}
+
 	default:
 		triggerType = TriggerTypeInboundSMS
 		var msg sms.Message
@@ -927,7 +1034,7 @@ func (e *Engine) DryRun(_ context.Context, req DryRunRequest) DryRunResponse {
 		snap = e.cellular.CurrentSnapshot(24)
 	}
 
-	evalCtx, ev := buildContextForTrigger(triggerType, smsMsg, whEv, cronExpr, firedAt, snap, nil)
+	evalCtx, ev := buildContextForTrigger(triggerType, smsMsg, whEv, monEv, cronExpr, firedAt, snap, nil)
 	// Dry-Run NEVER executes live probes; consult SimulatedProbes or default to {0, ""} with notice.
 	evalCtx.ProbeExec = func(executor string, ruleID string) dsl.ProbeResponse {
 		key := executor + ":" + ruleID
@@ -975,6 +1082,11 @@ func (e *Engine) previewAction(idx int, act ActionConfig, incomingSlot int, snap
 	}
 	switch act.Type {
 	case "send_sms":
+		if act.SlotMode == "same_as_incoming" && ev.effectiveTriggerType() != TriggerTypeInboundSMS {
+			p.Status = "error"
+			p.Detail = "slot_mode 'same_as_incoming' is only valid for Inbound SMS trigger rules"
+			return p
+		}
 		dest := strings.TrimSpace(RenderPlainTemplate(act.Recipient, ev))
 		norm, _, err := sms.ValidateRecipient(dest)
 		p.Recipient = dest
@@ -1171,6 +1283,7 @@ func buildContextForTrigger(
 	triggerType string,
 	smsMsg *sms.Message,
 	whEv *webhooks.InboundWebhookEvent,
+	monEv *monitors.MonitorEvent,
 	cronExpr string,
 	firedAt time.Time,
 	snap cellular.Snapshot,
@@ -1264,6 +1377,35 @@ func buildContextForTrigger(
 		ev.ScheduleCron = cronExpr
 		if !firedAt.IsZero() {
 			ev.ScheduleFiredAt = firedAt.Format(time.RFC3339)
+		}
+
+	case TriggerTypeNetworkMonitor:
+		if monEv != nil {
+			ctx.MonitorRuleID = monEv.RuleID
+			ctx.MonitorName = monEv.Name
+			ctx.MonitorStatus = monEv.Status
+			ctx.MonitorPrevStatus = monEv.PrevStatus
+			ctx.MonitorReason = monEv.Reason
+			ctx.MonitorSlot = monEv.Slot
+			ctx.MonitorInterface = monEv.Interface
+			ctx.MonitorConsecutiveFailures = monEv.ConsecutiveFailures
+			ctx.MonitorFailedCount = monEv.FailedCount
+			ctx.MonitorPassedCount = monEv.PassedCount
+			ctx.MonitorLatencyMS = monEv.LatencyMS
+			ctx.MonitorPacketLossPct = monEv.PacketLossPct
+
+			ev.MonitorRuleID = monEv.RuleID
+			ev.MonitorName = monEv.Name
+			ev.MonitorStatus = monEv.Status
+			ev.MonitorPrevStatus = monEv.PrevStatus
+			ev.MonitorReason = monEv.Reason
+			ev.MonitorSlot = monEv.Slot
+			ev.MonitorInterface = monEv.Interface
+			ev.MonitorConsecutiveFailures = monEv.ConsecutiveFailures
+			ev.MonitorFailedCount = monEv.FailedCount
+			ev.MonitorPassedCount = monEv.PassedCount
+			ev.MonitorLatencyMS = monEv.LatencyMS
+			ev.MonitorPacketLossPct = monEv.PacketLossPct
 		}
 	}
 

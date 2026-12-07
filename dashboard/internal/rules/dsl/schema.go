@@ -8,7 +8,7 @@ import (
 
 // FieldConstraint defines static type, operator allowlist, transform permission, and closed-enum domain for a field.
 type FieldConstraint struct {
-	Category         string // "sms" | "webhook" | "cellular" | ""
+	Category         string // "sms" | "webhook" | "network_monitor" | "cellular" | ""
 	Type             ValueType
 	AllowedOps       []string
 	AllowTransforms  bool
@@ -192,6 +192,84 @@ var (
 			Category:        "webhook",
 			Type:            TypeString,
 			AllowedOps:      []string{"eq", "ne", "starts_with", "!starts_with", "in", "!in"},
+			AllowTransforms: false,
+		},
+
+		// Network Monitor fields
+		"monitor.rule_id": {
+			Category:        "network_monitor",
+			Type:            TypeString,
+			AllowedOps:      []string{"eq", "ne", "in", "!in"},
+			AllowTransforms: false,
+		},
+		"monitor.name": {
+			Category:        "network_monitor",
+			Type:            TypeString,
+			AllowedOps:      []string{"eq", "ne", "contains", "!contains", "in", "!in"},
+			AllowTransforms: false,
+		},
+		"monitor.status": {
+			Category:         "network_monitor",
+			Type:             TypeString,
+			AllowedOps:       []string{"eq", "ne", "in", "!in"},
+			AllowTransforms:  false,
+			AllowedStrValues: []string{"online", "degraded", "offline"},
+		},
+		"monitor.prev_status": {
+			Category:         "network_monitor",
+			Type:             TypeString,
+			AllowedOps:       []string{"eq", "ne", "in", "!in"},
+			AllowTransforms:  false,
+			AllowedStrValues: []string{"unknown", "online", "degraded", "offline"},
+		},
+		"monitor.reason": {
+			Category:         "network_monitor",
+			Type:             TypeString,
+			AllowedOps:       []string{"eq", "ne", "in", "!in"},
+			AllowTransforms:  false,
+			AllowedStrValues: []string{"none", "interface_down", "http_failed", "dns_failed", "icmp_failed", "tcp_failed", "high_latency", "packet_loss", "multi_failed"},
+		},
+		"monitor.slot": {
+			Category:         "network_monitor",
+			Type:             TypeInt,
+			AllowedOps:       []string{"eq"},
+			AllowTransforms:  false,
+			AllowedIntValues: []int64{1, 2},
+		},
+		"monitor.interface": {
+			Category:        "network_monitor",
+			Type:            TypeString,
+			AllowedOps:      []string{"eq", "ne", "in", "!in"},
+			AllowTransforms: false,
+		},
+		"monitor.consecutive_failures": {
+			Category:        "network_monitor",
+			Type:            TypeInt,
+			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
+			AllowTransforms: false,
+		},
+		"monitor.failed_count": {
+			Category:        "network_monitor",
+			Type:            TypeInt,
+			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
+			AllowTransforms: false,
+		},
+		"monitor.passed_count": {
+			Category:        "network_monitor",
+			Type:            TypeInt,
+			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
+			AllowTransforms: false,
+		},
+		"monitor.latency_ms": {
+			Category:        "network_monitor",
+			Type:            TypeInt,
+			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
+			AllowTransforms: false,
+		},
+		"monitor.packet_loss_pct": {
+			Category:        "network_monitor",
+			Type:            TypeInt,
+			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
 			AllowTransforms: false,
 		},
 
@@ -413,6 +491,121 @@ func ExtractOutboundRuleIDsLexical(expr string) []string {
 			seen[rid] = struct{}{}
 		}
 	}
+	out := make([]string, 0, len(seen))
+	for rid := range seen {
+		out = append(out, rid)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ExtractMonitorRuleIDLiteralsLexical lexes expr and extracts sorted unique monitor rule_ids
+// from monitor.rule_id comparisons (forward/reversed eq/ne with optional parens, and in/not in sets),
+// tolerating trailing invalid tokens in broken persisted rules.
+func ExtractMonitorRuleIDLiteralsLexical(expr string) []string {
+	tokens, diag := Lex(expr)
+	if diag != nil {
+		// Fall back to prefix-resilient scan up to offending offset so broken suffixes don't drop earlier refs.
+		if diag.Start > 0 && diag.Start <= len(expr) {
+			tokens, _ = Lex(expr[:diag.Start])
+		}
+		if len(tokens) == 0 {
+			return nil
+		}
+	}
+	seen := make(map[string]struct{})
+	n := len(tokens)
+
+	isMonitorRuleIDAt := func(idx int) (startIdx, endIdx int, ok bool) {
+		if idx < 0 || idx >= n {
+			return 0, 0, false
+		}
+		s := idx
+		for s < n && tokens[s].Kind == TokLParen {
+			s++
+		}
+		if s >= n || tokens[s].Kind != TokIdent || tokens[s].Lexeme != "monitor.rule_id" {
+			return 0, 0, false
+		}
+		e := s
+		openCnt := s - idx
+		for openCnt > 0 && e+1 < n && tokens[e+1].Kind == TokRParen {
+			e++
+			openCnt--
+		}
+		if openCnt != 0 {
+			return 0, 0, false
+		}
+		return idx, e, true
+	}
+
+	readStringLitAt := func(idx int) (val string, endIdx int, ok bool) {
+		if idx < 0 || idx >= n {
+			return "", 0, false
+		}
+		s := idx
+		for s < n && tokens[s].Kind == TokLParen {
+			s++
+		}
+		if s >= n || tokens[s].Kind != TokString {
+			return "", 0, false
+		}
+		strVal, _ := tokens[s].Value.(string)
+		e := s
+		openCnt := s - idx
+		for openCnt > 0 && e+1 < n && tokens[e+1].Kind == TokRParen {
+			e++
+			openCnt--
+		}
+		if openCnt != 0 {
+			return "", 0, false
+		}
+		return strVal, e, true
+	}
+
+	for i := 0; i < n; i++ {
+		if _, endMonitor, ok := isMonitorRuleIDAt(i); ok {
+			opIdx := endMonitor + 1
+			if opIdx >= n {
+				continue
+			}
+			// Forward eq / ne
+			if tokens[opIdx].Kind == TokEq || tokens[opIdx].Kind == TokNe {
+				if val, _, ok := readStringLitAt(opIdx + 1); ok && val != "" {
+					seen[val] = struct{}{}
+				}
+				continue
+			}
+			// Forward in / not in { ... }
+			inIdx := opIdx
+			if tokens[opIdx].Kind == TokNot && opIdx+1 < n && tokens[opIdx+1].Kind == TokIn {
+				inIdx = opIdx + 1
+			}
+			if tokens[inIdx].Kind == TokIn && inIdx+1 < n && tokens[inIdx+1].Kind == TokLBrace {
+				j := inIdx + 2
+				for j < n && tokens[j].Kind != TokRBrace && tokens[j].Kind != TokEOF {
+					if tokens[j].Kind == TokString {
+						if val, ok := tokens[j].Value.(string); ok && val != "" {
+							seen[val] = struct{}{}
+						}
+					}
+					j++
+				}
+			}
+			continue
+		}
+
+		// Reversed: ("id") eq/ne (monitor.rule_id)
+		if val, endStr, ok := readStringLitAt(i); ok && val != "" {
+			opIdx := endStr + 1
+			if opIdx < n && (tokens[opIdx].Kind == TokEq || tokens[opIdx].Kind == TokNe) {
+				if _, _, ok := isMonitorRuleIDAt(opIdx + 1); ok {
+					seen[val] = struct{}{}
+				}
+			}
+		}
+	}
+
 	out := make([]string, 0, len(seen))
 	for rid := range seen {
 		out = append(out, rid)

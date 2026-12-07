@@ -323,6 +323,22 @@ func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest
 		logger.Info("dispatched data SIM switch", "target_slot", req.TargetSlot, "pin_priority", req.PinPriority)
 	}
 
+	c.mu.Lock()
+	c.switchInFlight++
+	c.switchReconnecting++
+	c.switchEpoch++
+	prevSlot := c.lastSlot
+	if prevSlot == 0 && c.snapshot != nil {
+		prevSlot = c.snapshot.CurrentSimSlot
+	}
+	c.mu.Unlock()
+	c.notifySwitchLifecycle(SwitchLifecycleEvent{
+		Phase:    "started",
+		Kind:     router.SwitchKindManual,
+		Slot:     req.TargetSlot,
+		PrevSlot: prevSlot,
+	})
+
 	doneCh := make(chan SwitchOutcome, 1)
 	c.connector.EnterSwitchWindow(
 		context.Background(),
@@ -357,9 +373,77 @@ func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest
 		func(ok bool, errMsg string) {
 			superseded := errMsg == "switch_superseded"
 			c.Invalidate()
-			if ok {
-				_, _ = c.PollFast(context.Background())
+			var (
+				snap    *Snapshot
+				pollErr error
+			)
+			c.mu.Lock()
+			c.switchEpoch++
+			prePollSeq := c.snapSeq
+			c.mu.Unlock()
+			if ok && !superseded {
+				snap, pollErr = c.pollFast(context.Background(), false)
 			}
+			observedSlot := 0
+			if ok && !superseded {
+				if pollErr == nil && snap != nil && (snap.CurrentSimSlot == 1 || snap.CurrentSimSlot == 2) {
+					observedSlot = snap.CurrentSimSlot
+				} else {
+					observedSlot = req.TargetSlot
+				}
+			}
+			bearerReady := ok && !superseded && pollErr == nil && isBearerReady(snap)
+
+			c.mu.Lock()
+			if c.switchReconnecting > 0 {
+				c.switchReconnecting--
+			}
+			if ok && !superseded && !bearerReady && c.snapSeq > prePollSeq && c.snapshot != nil &&
+				(observedSlot == 0 || c.snapshot.CurrentSimSlot == observedSlot) && isBearerReady(c.snapshot) {
+				bearerReady = true
+			}
+			if ok && !superseded && observedSlot > 0 {
+				c.lastSlot = observedSlot
+			}
+			if !superseded {
+				c.lastBearerReady = bearerReady
+			}
+			c.mu.Unlock()
+
+			c.notifySwitchLifecycle(SwitchLifecycleEvent{
+				Phase:       "completed",
+				Kind:        router.SwitchKindManual,
+				Slot:        observedSlot,
+				PrevSlot:    prevSlot,
+				BearerReady: bearerReady,
+				OK:          ok,
+				Superseded:  superseded,
+			})
+
+			c.mu.Lock()
+			if c.switchInFlight > 0 {
+				c.switchInFlight--
+			}
+			emitCatchupBearer := false
+			catchupSlot := 0
+			if ok && !superseded && c.switchInFlight == 0 && !c.lastBearerReady && c.snapSeq > prePollSeq &&
+				c.lastSlot != 0 && c.snapshot != nil && c.snapshot.CurrentSimSlot == c.lastSlot && isBearerReady(c.snapshot) {
+				c.lastBearerReady = true
+				emitCatchupBearer = true
+				catchupSlot = c.lastSlot
+			}
+			c.mu.Unlock()
+			if emitCatchupBearer {
+				c.notifySwitchLifecycle(SwitchLifecycleEvent{
+					Phase:       "bearer_ready",
+					Kind:        "poll_fast",
+					Slot:        catchupSlot,
+					PrevSlot:    prevSlot,
+					BearerReady: true,
+					OK:          true,
+				})
+			}
+
 			outcome := SwitchOutcome{
 				OK:         ok,
 				Superseded: superseded,
@@ -435,6 +519,22 @@ func (c *Collector) SetSlotType(ctx context.Context, req SlotTypeRequest) error 
 		logger.Info("dispatched slot type switch", "slot", 2, "target_type", req.Type, "slot2_was_active", slot2WasActive)
 	}
 
+	c.mu.Lock()
+	c.switchInFlight++
+	c.switchReconnecting++
+	c.switchEpoch++
+	prevSlot := c.lastSlot
+	if prevSlot == 0 && c.snapshot != nil {
+		prevSlot = c.snapshot.CurrentSimSlot
+	}
+	c.mu.Unlock()
+	c.notifySwitchLifecycle(SwitchLifecycleEvent{
+		Phase:    "started",
+		Kind:     router.SwitchKindSlotType,
+		Slot:     prevSlot,
+		PrevSlot: prevSlot,
+	})
+
 	c.connector.EnterSwitchWindow(
 		context.Background(),
 		router.SwitchKindSlotType,
@@ -488,8 +588,16 @@ func (c *Collector) SetSlotType(ctx context.Context, req SlotTypeRequest) error 
 		func(ok bool, errMsg string) {
 			superseded := errMsg == "switch_superseded"
 			c.Invalidate()
-			if ok {
-				_, _ = c.PollFast(context.Background())
+			var (
+				snap    *Snapshot
+				pollErr error
+			)
+			c.mu.Lock()
+			c.switchEpoch++
+			prePollSeq := c.snapSeq
+			c.mu.Unlock()
+			if ok && !superseded {
+				snap, pollErr = c.pollFast(context.Background(), false)
 				if req.Type == 1 {
 					_, _ = c.RefreshESIM(context.Background())
 				} else {
@@ -503,6 +611,62 @@ func (c *Collector) SetSlotType(ctx context.Context, req SlotTypeRequest) error 
 					c.mu.Unlock()
 				}
 			}
+			observedSlot := 0
+			if ok && !superseded && pollErr == nil && snap != nil && (snap.CurrentSimSlot == 1 || snap.CurrentSimSlot == 2) {
+				observedSlot = snap.CurrentSimSlot
+			}
+			bearerReady := ok && !superseded && pollErr == nil && isBearerReady(snap)
+
+			c.mu.Lock()
+			if c.switchReconnecting > 0 {
+				c.switchReconnecting--
+			}
+			if ok && !superseded && !bearerReady && c.snapSeq > prePollSeq && c.snapshot != nil &&
+				(observedSlot == 0 || c.snapshot.CurrentSimSlot == observedSlot) && isBearerReady(c.snapshot) {
+				bearerReady = true
+			}
+			if ok && !superseded && observedSlot > 0 {
+				c.lastSlot = observedSlot
+			}
+			if !superseded {
+				c.lastBearerReady = bearerReady
+			}
+			c.mu.Unlock()
+
+			c.notifySwitchLifecycle(SwitchLifecycleEvent{
+				Phase:       "completed",
+				Kind:        router.SwitchKindSlotType,
+				Slot:        observedSlot,
+				PrevSlot:    prevSlot,
+				BearerReady: bearerReady,
+				OK:          ok,
+				Superseded:  superseded,
+			})
+
+			c.mu.Lock()
+			if c.switchInFlight > 0 {
+				c.switchInFlight--
+			}
+			emitCatchupBearer := false
+			catchupSlot := 0
+			if ok && !superseded && c.switchInFlight == 0 && !c.lastBearerReady && c.snapSeq > prePollSeq &&
+				c.lastSlot != 0 && c.snapshot != nil && c.snapshot.CurrentSimSlot == c.lastSlot && isBearerReady(c.snapshot) {
+				c.lastBearerReady = true
+				emitCatchupBearer = true
+				catchupSlot = c.lastSlot
+			}
+			c.mu.Unlock()
+			if emitCatchupBearer {
+				c.notifySwitchLifecycle(SwitchLifecycleEvent{
+					Phase:       "bearer_ready",
+					Kind:        "poll_fast",
+					Slot:        catchupSlot,
+					PrevSlot:    prevSlot,
+					BearerReady: true,
+					OK:          true,
+				})
+			}
+
 			if !superseded && auditHook != nil {
 				outcome := SwitchOutcome{
 					OK:         ok,

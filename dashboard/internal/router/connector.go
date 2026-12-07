@@ -1284,6 +1284,14 @@ func (c *Connector) EnterSwitchWindow(
 	}()
 }
 
+// SwitchGraceWindow returns the configured reconnect grace window duration for SIM/slot-type switches.
+func (c *Connector) SwitchGraceWindow() time.Duration {
+	if c == nil {
+		return 60 * time.Second
+	}
+	return c.cfg.SwitchGraceWindow
+}
+
 // Status returns the current multi-path pool status snapshot.
 func (c *Connector) Status() PoolStatus {
 	c.stateMu.RLock()

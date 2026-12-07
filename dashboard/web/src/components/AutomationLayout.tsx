@@ -1,10 +1,11 @@
 import { NavLink, Outlet } from "react-router-dom";
-import { LayoutDashboard, ScrollText, Webhook, Workflow } from "lucide-react";
+import { Activity, LayoutDashboard, ScrollText, Webhook, Workflow } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const subNavItems = [
   { to: "/automation", label: "Overview", icon: LayoutDashboard, end: true },
   { to: "/automation/rules", label: "Rules", icon: Workflow, end: false },
+  { to: "/automation/monitors", label: "Monitors", icon: Activity, end: false },
   { to: "/automation/webhooks", label: "Webhooks", icon: Webhook, end: false },
   { to: "/automation/audit", label: "Audit Log", icon: ScrollText, end: false },
 ];

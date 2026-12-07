@@ -4,6 +4,7 @@ const ACRONYMS = new Set([
   "API",
   "DNS",
   "HTTP",
+  "ICMP",
   "ID",
   "IP",
   "LTE",
@@ -14,6 +15,8 @@ const ACRONYMS = new Set([
   "SIM",
   "SMS",
   "SSH",
+  "TCP",
+  "TLS",
   "TOFU",
   "URL",
 ]);
@@ -208,6 +211,7 @@ export function formatActionType(actionType?: string | null): string {
 const TRIGGER_TYPE_LABELS: Record<string, string> = {
   inbound_sms: "Inbound SMS",
   inbound_webhook: "Inbound Webhook",
+  network_monitor: "Network Monitor",
   schedule: "Scheduled",
   manual_control: "Manual Control",
 };
@@ -215,6 +219,71 @@ const TRIGGER_TYPE_LABELS: Record<string, string> = {
 export function formatTriggerType(triggerType?: string | null): string {
   if (!triggerType) return "—";
   return TRIGGER_TYPE_LABELS[triggerType] || humanizeToken(triggerType);
+}
+
+const MONITOR_STATUS_LABELS: Record<string, string> = {
+  online: "Online",
+  degraded: "Degraded",
+  offline: "Offline",
+  unknown: "Unknown",
+  healthy: "Healthy",
+  failed: "Failed",
+  interface_down: "Interface Down",
+  router_unreachable: "Router Unreachable",
+  telemetry_unavailable: "Telemetry Unavailable",
+};
+
+export function formatMonitorStatus(status?: string | null): string {
+  if (!status) return "Unknown";
+  return MONITOR_STATUS_LABELS[status] || humanizeToken(status);
+}
+
+const MONITOR_PAUSED_REASON_LABELS: Record<string, string> = {
+  router_unreachable: "Router Unreachable",
+  telemetry_unavailable: "Telemetry Unavailable",
+  switching: "SIM Switch Pending",
+  post_switch_grace: "Post-Switch Grace",
+};
+
+export function formatMonitorPausedReason(reason?: string | null): string {
+  if (!reason) return "";
+  return MONITOR_PAUSED_REASON_LABELS[reason] || humanizeToken(reason);
+}
+
+const MONITOR_REASON_LABELS: Record<string, string> = {
+  none: "Healthy",
+  ok: "OK",
+  interface_down: "Interface Down",
+  http_failed: "HTTP Failed",
+  dns_failed: "DNS Failed",
+  icmp_failed: "ICMP Failed",
+  tcp_failed: "TCP Failed",
+  high_latency: "High Latency",
+  packet_loss: "Packet Loss",
+  multi_failed: "Multiple Probes Failed",
+  address_family_unavailable: "Address Family Unavailable",
+  status_mismatch: "HTTP Status Mismatch",
+  dns: "DNS Lookup Failed",
+  dns_server_unavailable: "Carrier DNS Unavailable",
+  icmp_loss: "ICMP 100% Packet Loss",
+  connect: "Connection Failed",
+  tls: "TLS Error",
+  http_timeout: "HTTP Timeout",
+  http_status_mismatch: "HTTP Status Mismatch",
+  http_error: "HTTP Error",
+  dns_timeout: "DNS Timeout",
+  dns_truncated: "DNS Truncated (TC=1)",
+  icmp_timeout: "ICMP Timeout",
+  icmp_high_loss: "ICMP Packet Loss Exceeded",
+  tcp_timeout: "TCP Timeout",
+  tcp_connect_failed: "TCP Connect Failed",
+  latency_exceeded: "Latency Exceeded",
+  timeout: "Timed Out",
+};
+
+export function formatMonitorReason(reason?: string | null): string {
+  if (!reason) return "—";
+  return MONITOR_REASON_LABELS[reason] || humanizeToken(reason);
 }
 
 const SCHEDULE_PRESET_LABELS: Record<string, string> = {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"zero-mudi7/dashboard/internal/credentials"
+	"zero-mudi7/dashboard/internal/monitors"
 	"zero-mudi7/dashboard/internal/rules/dsl"
 	"zero-mudi7/dashboard/internal/webhooks"
 )
@@ -21,6 +22,7 @@ type Handler struct {
 	store     *Store
 	engine    *Engine
 	webhooks  *webhooks.Service
+	monitors  MonitorLookup
 	cronSched *CronScheduler
 	refMu     *sync.Mutex
 }
@@ -34,6 +36,11 @@ func NewHandler(store *Store, engine *Engine, whSvc *webhooks.Service, cronSched
 		cronSched: cronSched,
 		refMu:     &sync.Mutex{},
 	}
+}
+
+// SetMonitorLookup attaches a read-only Network Monitor lookup for rule validation and Overview counts.
+func (h *Handler) SetMonitorLookup(lookup MonitorLookup) {
+	h.monitors = lookup
 }
 
 // SetMutationLock injects a shared mutex used to serialize rule validation/saves with
@@ -66,6 +73,7 @@ type ruleSavePayload struct {
 	Kind                   string         `json:"kind"`
 	TriggerSource          string         `json:"trigger_source"`
 	InboundWebhookID       string         `json:"inbound_webhook_id"`
+	NetworkMonitorID       string         `json:"network_monitor_id"`
 	SchedulePreset         string         `json:"schedule_preset"`
 	CronExpression         string         `json:"cron_expression"`
 	Expression             string         `json:"expression"`
@@ -83,6 +91,7 @@ func (p ruleSavePayload) toRule() Rule {
 		Kind:                   p.Kind,
 		TriggerSource:          p.TriggerSource,
 		InboundWebhookID:       p.InboundWebhookID,
+		NetworkMonitorID:       p.NetworkMonitorID,
 		SchedulePreset:         p.SchedulePreset,
 		CronExpression:         p.CronExpression,
 		Expression:             p.Expression,
@@ -141,6 +150,11 @@ func (h *Handler) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
+	monCounts := monitors.OverviewCounts{}
+	if h.monitors != nil {
+		monCounts = h.monitors.OverviewCounts()
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rules": map[string]int{
 			"total":     len(allRules),
@@ -148,6 +162,7 @@ func (h *Handler) handleOverview(w http.ResponseWriter, _ *http.Request) {
 			"triggered": triggeredCount,
 			"scheduled": scheduledCount,
 		},
+		"monitors": monCounts,
 		"webhooks": map[string]int{
 			"outbound":        outboundCount,
 			"inbound":         inboundCount,
@@ -175,6 +190,13 @@ func (h *Handler) validateRuleCredentials(req Rule) error {
 			if h.webhooks != nil {
 				if _, err := h.webhooks.GetInbound(strings.TrimSpace(req.InboundWebhookID)); err != nil {
 					return &RuleValidationError{Message: fmt.Sprintf("inbound_webhook_id %q not found", req.InboundWebhookID)}
+				}
+			}
+		}
+		if triggerSource == dsl.TriggerSourceNetworkMonitor && strings.TrimSpace(req.NetworkMonitorID) != "" {
+			if h.monitors != nil {
+				if _, _, err := h.monitors.GetMonitorMeta(strings.TrimSpace(req.NetworkMonitorID)); err != nil {
+					return &RuleValidationError{Message: "selected Network Monitor does not exist"}
 				}
 			}
 		}

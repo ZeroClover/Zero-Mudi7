@@ -205,6 +205,22 @@ func buildEnvMap(ev EventValues) [][2]string {
 			[2]string{"SCHEDULE_CRON", stripNUL(ev.ScheduleCron)},
 			[2]string{"SCHEDULE_FIRED_AT", stripNUL(ev.ScheduleFiredAt)},
 		)
+
+	case TriggerTypeNetworkMonitor:
+		pairs = append(pairs,
+			[2]string{"MONITOR_RULE_ID", stripNUL(ev.MonitorRuleID)},
+			[2]string{"MONITOR_NAME", stripNUL(ev.MonitorName)},
+			[2]string{"MONITOR_STATUS", stripNUL(ev.MonitorStatus)},
+			[2]string{"MONITOR_PREV_STATUS", stripNUL(ev.MonitorPrevStatus)},
+			[2]string{"MONITOR_REASON", stripNUL(ev.MonitorReason)},
+			[2]string{"MONITOR_SLOT", strconv.Itoa(ev.MonitorSlot)},
+			[2]string{"MONITOR_INTERFACE", stripNUL(ev.MonitorInterface)},
+			[2]string{"MONITOR_CONSECUTIVE_FAILURES", strconv.Itoa(ev.MonitorConsecutiveFailures)},
+			[2]string{"MONITOR_FAILED_COUNT", strconv.Itoa(ev.MonitorFailedCount)},
+			[2]string{"MONITOR_PASSED_COUNT", strconv.Itoa(ev.MonitorPassedCount)},
+			[2]string{"MONITOR_LATENCY_MS", strconv.Itoa(ev.MonitorLatencyMS)},
+			[2]string{"MONITOR_PACKET_LOSS_PCT", strconv.Itoa(ev.MonitorPacketLossPct)},
+		)
 	}
 
 	return pairs
@@ -247,6 +263,36 @@ func buildBoundedAutomationEventJSON(tt string, ev EventValues, matches []string
 				"schedule": map[string]any{
 					"cron":     stripNUL(ev.ScheduleCron),
 					"fired_at": stripNUL(ev.ScheduleFiredAt),
+				},
+				"cellular": map[string]any{
+					"active_slot": ev.CellularActiveSlot,
+					"rat":         stripNUL(ev.CellularRAT),
+				},
+				"matches": curMatches,
+			}
+			if eTrunc {
+				m["event_truncated"] = true
+			}
+			return m
+		})
+
+	case TriggerTypeNetworkMonitor:
+		return marshalBoundedEventJSON(maxBytes, "", false, "", matches, func(_ string, _ bool, _ string, curMatches []string, eTrunc bool) any {
+			m := map[string]any{
+				"trigger_type": TriggerTypeNetworkMonitor,
+				"monitor": map[string]any{
+					"rule_id":              stripNUL(ev.MonitorRuleID),
+					"name":                 stripNUL(ev.MonitorName),
+					"status":               stripNUL(ev.MonitorStatus),
+					"prev_status":          stripNUL(ev.MonitorPrevStatus),
+					"reason":               stripNUL(ev.MonitorReason),
+					"slot":                 ev.MonitorSlot,
+					"interface":            stripNUL(ev.MonitorInterface),
+					"consecutive_failures": ev.MonitorConsecutiveFailures,
+					"failed_count":         ev.MonitorFailedCount,
+					"passed_count":         ev.MonitorPassedCount,
+					"latency_ms":           ev.MonitorLatencyMS,
+					"packet_loss_pct":      ev.MonitorPacketLossPct,
 				},
 				"cellular": map[string]any{
 					"active_slot": ev.CellularActiveSlot,

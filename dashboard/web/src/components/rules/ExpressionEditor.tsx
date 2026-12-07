@@ -41,6 +41,7 @@ import {
   type TransformName,
   type TriggerSource,
 } from "@/lib/rules";
+import type { NetworkMonitorView } from "@/lib/monitors";
 import type { InboundWebhookView, OutboundWebhookView } from "@/lib/webhooks";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -167,6 +168,7 @@ interface ExpressionEditorProps {
   triggerSource: TriggerSource;
   outboundWebhooks: OutboundWebhookView[];
   inboundWebhooks?: InboundWebhookView[];
+  monitors?: NetworkMonitorView[];
   simNames?: string[];
   editorMode: "visual" | "raw";
   dnf: DNFModel;
@@ -285,6 +287,7 @@ export function ExpressionEditor({
   triggerSource,
   outboundWebhooks,
   inboundWebhooks,
+  monitors,
   simNames,
   editorMode,
   dnf,
@@ -313,8 +316,8 @@ export function ExpressionEditor({
   );
 
   const dynamicSources: FieldDynamicSources = useMemo(
-    () => ({ outboundWebhooks, inboundWebhooks, simNames }),
-    [outboundWebhooks, inboundWebhooks, simNames],
+    () => ({ outboundWebhooks, inboundWebhooks, monitors, simNames }),
+    [outboundWebhooks, inboundWebhooks, monitors, simNames],
   );
 
   const availableFields = useMemo(
@@ -471,7 +474,7 @@ export function ExpressionEditor({
             <div className="flex items-center gap-1.5">
               <CardTitle>{headingTitle}</CardTitle>
               <HelpPopover
-                text="Passive SMS, webhook, and cellular conditions run first. Active HTTP probes are only executed if earlier conditions do not already determine the result."
+                text="Passive SMS, webhook, network monitor, and cellular conditions run first. Active HTTP probes are only executed if earlier conditions do not already determine the result."
                 label="Evaluation order info"
               />
             </div>

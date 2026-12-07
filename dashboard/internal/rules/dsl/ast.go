@@ -12,6 +12,7 @@ const (
 
 	TriggerSourceInboundSMS     = "inbound_sms"
 	TriggerSourceInboundWebhook = "inbound_webhook"
+	TriggerSourceNetworkMonitor = "network_monitor"
 
 	ProbeExecutorRouter = "router"
 	ProbeExecutorDevice = "device"
@@ -71,6 +72,9 @@ var SMSFieldSchema = fieldSchemaByCategory("sms")
 
 // WebhookFieldSchema maps static inbound webhook fields to their static types (derived from staticFieldConstraints).
 var WebhookFieldSchema = fieldSchemaByCategory("webhook")
+
+// MonitorFieldSchema maps network monitor fields to their static types (derived from staticFieldConstraints).
+var MonitorFieldSchema = fieldSchemaByCategory("network_monitor")
 
 // CellularFieldSchema maps cellular fields available across all rule modes to their static types (derived from staticFieldConstraints).
 var CellularFieldSchema = fieldSchemaByCategory("cellular")
@@ -257,6 +261,74 @@ func ReferencedOutboundRuleIDs(root Node) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// ReferencedMonitorRuleIDs extracts sorted unique monitor rule_ids compared against monitor.rule_id
+// in forward or reversed CompareNode / InNode predicates.
+func ReferencedMonitorRuleIDs(root Node) []string {
+	seen := make(map[string]struct{})
+	Walk(root, func(n Node) {
+		switch node := n.(type) {
+		case *CompareNode:
+			if node.Op != "eq" && node.Op != "ne" {
+				return
+			}
+			if fn, ok := unwrapFieldNode(node.Left); ok && fn.Name == "monitor.rule_id" {
+				if lit, ok := unwrapLiteralNode(node.Right); ok && lit.Type == TypeString {
+					if s, ok := lit.Value.(string); ok && s != "" {
+						seen[s] = struct{}{}
+					}
+				}
+			}
+			if fn, ok := unwrapFieldNode(node.Right); ok && fn.Name == "monitor.rule_id" {
+				if lit, ok := unwrapLiteralNode(node.Left); ok && lit.Type == TypeString {
+					if s, ok := lit.Value.(string); ok && s != "" {
+						seen[s] = struct{}{}
+					}
+				}
+			}
+		case *InNode:
+			if fn, ok := unwrapFieldNode(node.Left); ok && fn.Name == "monitor.rule_id" {
+				for _, it := range node.Items {
+					if it.Type == TypeString {
+						if s, ok := it.Value.(string); ok && s != "" {
+							seen[s] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	})
+	out := make([]string, 0, len(seen))
+	for rid := range seen {
+		out = append(out, rid)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func unwrapFieldNode(n Node) (*FieldNode, bool) {
+	for {
+		pn, ok := n.(*ParenNode)
+		if !ok {
+			break
+		}
+		n = pn.Inner
+	}
+	fn, ok := n.(*FieldNode)
+	return fn, ok
+}
+
+func unwrapLiteralNode(n Node) (*LiteralNode, bool) {
+	for {
+		pn, ok := n.(*ParenNode)
+		if !ok {
+			break
+		}
+		n = pn.Inner
+	}
+	lit, ok := n.(*LiteralNode)
+	return lit, ok
 }
 
 // ReferencedProbes returns a sorted, deduplicated list of (executor, rule_id) active HTTP probes in the AST.

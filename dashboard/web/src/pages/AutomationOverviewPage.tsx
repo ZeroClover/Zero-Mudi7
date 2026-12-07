@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Activity, ArrowRight, Clock, RefreshCw, ShieldAlert, Webhook, Workflow } from "lucide-react";
+import { Activity, ArrowRight, Clock, HeartPulse, RefreshCw, ShieldAlert, Webhook, Workflow } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import {
   formatActionType,
@@ -9,6 +9,7 @@ import {
   formatErrorCode,
   formatTriggerType,
 } from "@/lib/format";
+import type { MonitorOverviewCounts } from "@/lib/monitors";
 import type { AuditEntry } from "@/lib/rules";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,6 +23,7 @@ interface AutomationOverviewResponse {
     triggered: number;
     scheduled: number;
   };
+  monitors?: MonitorOverviewCounts;
   webhooks: {
     outbound: number;
     inbound: number;
@@ -84,7 +86,7 @@ export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number 
         <p className="text-sm text-slate-500 dark:text-slate-400">Loading automation overview...</p>
       ) : (
         <>
-          <div className="grid gap-4 md:grid-cols-3">
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
             {/* Rules Card */}
             <Card className="flex flex-col justify-between">
               <CardHeader className="pb-2">
@@ -111,6 +113,34 @@ export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number 
                   className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300"
                 >
                   Manage Rules
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              </CardContent>
+            </Card>
+
+            {/* Network Monitors Card */}
+            <Card className="flex flex-col justify-between">
+              <CardHeader className="pb-2">
+                <div className="flex items-center justify-between">
+                  <CardDescription>Network Monitors</CardDescription>
+                  <HeartPulse className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                </div>
+                <CardTitle className="text-2xl font-bold">{data?.monitors?.total ?? 0}</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="flex flex-wrap gap-1.5">
+                  <Badge variant="outline">{data?.monitors?.enabled ?? 0} Enabled</Badge>
+                  <Badge variant="success">{data?.monitors?.online ?? 0} Online</Badge>
+                  <Badge variant="warning">{data?.monitors?.degraded ?? 0} Degraded</Badge>
+                  <Badge variant="destructive">{data?.monitors?.offline ?? 0} Offline</Badge>
+                  <Badge variant="secondary">{data?.monitors?.paused ?? 0} Paused</Badge>
+                  <Badge variant="outline">{data?.monitors?.unknown ?? 0} Unknown</Badge>
+                </div>
+                <Link
+                  to="/automation/monitors"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300"
+                >
+                  Manage Monitors
                   <ArrowRight className="h-3.5 w-3.5" />
                 </Link>
               </CardContent>
@@ -182,8 +212,8 @@ export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number 
                 <div>
                   <CardTitle>Recent Execution Activity</CardTitle>
                   <CardDescription>
-                    Latest 10 metadata-only audit rows across SMS triggers, inbound webhooks, schedules, and manual
-                    controls.
+                    Latest 10 metadata-only audit rows across SMS triggers, inbound webhooks, network monitors,
+                    schedules, and manual controls.
                   </CardDescription>
                 </div>
                 <Link

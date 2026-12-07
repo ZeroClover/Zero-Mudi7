@@ -1526,3 +1526,586 @@ func TestLocationIDValidationAndRPCErrorExtraction(t *testing.T) {
 		}
 	}
 }
+
+func TestSwitchLifecycleListenerEventsAndGuards(t *testing.T) {
+	var mu sync.Mutex
+	activeSlot := 1
+	bearerHasIP := true
+	slotType2 := 0
+	failNextModemPoll := false
+
+	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer func() { _ = nc.Close() }()
+				_, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for nch := range chans {
+					ch, reqs2, _ := nch.Accept()
+					go func() {
+						defer func() { _ = ch.Close() }()
+						for r := range reqs2 {
+							if r.Type != "exec" {
+								if r.WantReply {
+									_ = r.Reply(false, nil)
+								}
+								continue
+							}
+							var p struct{ Cmd string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if r.WantReply {
+								_ = r.Reply(true, nil)
+							}
+							mu.Lock()
+							if strings.Contains(p.Cmd, "set_feature_config") && strings.Contains(p.Cmd, `"current_sim":2`) {
+								activeSlot = 2
+							}
+							if strings.Contains(p.Cmd, "set_feature_config") && strings.Contains(p.Cmd, `"current_sim":1`) {
+								activeSlot = 1
+							}
+							if strings.Contains(p.Cmd, "set_slot_type") && strings.Contains(p.Cmd, `"type":1`) {
+								slotType2 = 1
+							}
+							if strings.Contains(p.Cmd, "set_slot_type") && strings.Contains(p.Cmd, `"type":0`) {
+								slotType2 = 0
+								failNextModemPoll = true
+							}
+							cur := activeSlot
+							hasIP := bearerHasIP
+							st2 := slotType2
+							failPoll := false
+							if failNextModemPoll && strings.Contains(p.Cmd, "===MODEM_INFO===") {
+								failPoll = true
+								failNextModemPoll = false
+							}
+							mu.Unlock()
+
+							if failPoll {
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 1}))
+								return
+							}
+
+							var resp string
+							switch {
+							case strings.Contains(p.Cmd, "===MS==="):
+								resp = "===MS===\n{\"modems\":[{\"current_sim_slot\":" + strconv.Itoa(cur) + "}]}\n===CM===\n{\"cms\":[{\"slot\":" + strconv.Itoa(cur) + ",\"status\":7}]}\n"
+							case strings.Contains(p.Cmd, "===MODEM_INFO==="):
+								iface := `{"up":false,"l3_device":"","ipv4-address":[],"ipv6-address":[]}`
+								if hasIP {
+									iface = `{"up":true,"l3_device":"rmnet_data0","ipv4-address":[{"address":"10.0.0.2","mask":29}],"ipv6-address":[]}`
+								}
+								resp = "===MODEM_INFO===\n{\"modems\":[{\"name\":\"RG650V\"}]}\n" +
+									"===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":false,\"current_sim_slot\":" + strconv.Itoa(cur) + "}]}\n" +
+									"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7},{\"slot\":2,\"iccid\":\"89010000000000000002\",\"status\":7}]}\n" +
+									"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"\"},{\"slot\":2,\"phone_number\":\"\"}]}\n" +
+									"===IFACE_MODEM===\n" + iface + "\n" +
+									"===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":" + strconv.Itoa(cur) + ",\"slot_type\":[{\"slot\":1,\"type\":0},{\"slot\":2,\"type\":" + strconv.Itoa(st2) + "}]}}\n"
+							case strings.Contains(p.Cmd, "===PROFILE_INFO==="):
+								resp = "===PROFILE_INFO===\n{\"result\":{\"eid\":\"8904\",\"profile_list\":[]}}\n===LPA_INFO2===\n"
+							case strings.Contains(p.Cmd, "===FAILOVER==="):
+								resp = "===FAILOVER===\n{\"result\":{\"slot_type\":[{\"slot\":1,\"type\":0},{\"slot\":2,\"type\":" + strconv.Itoa(st2) + "}]}}\n===CM2===\n{\"cms\":[{\"slot\":2,\"status\":8}]}\n"
+							case strings.Contains(p.Cmd, "get_all_config"):
+								resp = `{"slot_feature":{"bcpu_p0133_v2c7c":{"failover":{"enable_switch":false,"current_sim":1}}}}`
+							case strings.Contains(p.Cmd, "set_feature_config"):
+								resp = `{"ok":true,"changed":true}`
+							}
+							if resp != "" {
+								_, _ = ch.Write([]byte(resp))
+							}
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	vault, _ := crypto.InitVault(dir, "lifecycle-test")
+	sqlDB, _ := db.Open(dir, vault)
+	defer func() { _ = sqlDB.Close() }()
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.ConnectorConfig{
+		KeepaliveInterval:    time.Second,
+		KeepaliveTimeout:     time.Second,
+		StandbyProbeInterval: time.Second,
+		DialTimeout:          time.Second,
+		SwitchGraceWindow:    2 * time.Second,
+		SwitchPollInterval:   20 * time.Millisecond,
+		FailbackThreshold:    2,
+	})
+	_, _ = conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
+	col := NewCollector(conn, sched, broker, red)
+
+	var evMu sync.Mutex
+	var gotEvents []SwitchLifecycleEvent
+	col.AddSwitchLifecycleListener(func(ev SwitchLifecycleEvent) {
+		evMu.Lock()
+		gotEvents = append(gotEvents, ev)
+		evMu.Unlock()
+	})
+
+	// Seed initial PollFast on slot 1 (must not emit slot_changed because lastSlot was 0)
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	evMu.Lock()
+	if len(gotEvents) != 0 {
+		evMu.Unlock()
+		t.Fatalf("expected 0 lifecycle events on initial PollFast, got %+v", gotEvents)
+	}
+	evMu.Unlock()
+
+	// 1. SwitchDataSIM to slot 2 without IP yet -> BearerReady=false, and NO duplicate external slot_changed!
+	mu.Lock()
+	bearerHasIP = false
+	mu.Unlock()
+	out, err := col.SwitchDataSIMAndWait(context.Background(), SwitchSIMRequest{TargetSlot: 2, Confirmed: true})
+	if err != nil || !out.OK {
+		t.Fatalf("SwitchDataSIMAndWait failed: out=%+v err=%v", out, err)
+	}
+	evMu.Lock()
+	if len(gotEvents) != 2 ||
+		gotEvents[0].Phase != "started" || gotEvents[0].Slot != 2 ||
+		gotEvents[1].Phase != "completed" || !gotEvents[1].OK || gotEvents[1].Slot != 2 || gotEvents[1].BearerReady {
+		evMu.Unlock()
+		t.Fatalf("unexpected events after SwitchDataSIM without IP: %+v", gotEvents)
+	}
+	gotEvents = nil
+	evMu.Unlock()
+
+	// 2. Dormant Slot 2 SetSlotType while Slot 1 holds active data -> must report observed active slot 1 (never 2!)
+	mu.Lock()
+	activeSlot = 1
+	bearerHasIP = true
+	mu.Unlock()
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	evMu.Lock()
+	gotEvents = nil
+	evMu.Unlock()
+
+	if err := col.SetSlotType(context.Background(), SlotTypeRequest{Slot: 2, Type: 1, Confirmed: true}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		evMu.Lock()
+		n := len(gotEvents)
+		evMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	evMu.Lock()
+	if len(gotEvents) != 2 ||
+		gotEvents[0].Phase != "started" || gotEvents[0].Kind != router.SwitchKindSlotType ||
+		gotEvents[1].Phase != "completed" || gotEvents[1].Slot != 1 || !gotEvents[1].BearerReady {
+		evMu.Unlock()
+		t.Fatalf("expected SetSlotType completed with observed Slot=1 & BearerReady=true, got %+v", gotEvents)
+	}
+	gotEvents = nil
+	evMu.Unlock()
+
+	// 3. External slot change detected by PollFast -> emits slot_changed
+	mu.Lock()
+	activeSlot = 2
+	bearerHasIP = true
+	mu.Unlock()
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	evMu.Lock()
+	if len(gotEvents) != 1 ||
+		gotEvents[0].Phase != "slot_changed" || gotEvents[0].Kind != "external" ||
+		gotEvents[0].PrevSlot != 1 || gotEvents[0].Slot != 2 || !gotEvents[0].BearerReady {
+		evMu.Unlock()
+		t.Fatalf("expected external slot_changed 1->2 with BearerReady=true, got %+v", gotEvents)
+	}
+	evMu.Unlock()
+
+	// 4. Delayed bearer IP on same slot emits bearer_ready once (not duplicated on subsequent PollFast)
+	mu.Lock()
+	activeSlot = 2
+	bearerHasIP = false
+	mu.Unlock()
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	evMu.Lock()
+	gotEvents = nil
+	evMu.Unlock()
+
+	mu.Lock()
+	bearerHasIP = true
+	mu.Unlock()
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	evMu.Lock()
+	if len(gotEvents) != 1 ||
+		gotEvents[0].Phase != "bearer_ready" || gotEvents[0].Kind != "poll_fast" ||
+		gotEvents[0].Slot != 2 || !gotEvents[0].BearerReady {
+		evMu.Unlock()
+		t.Fatalf("expected single bearer_ready event on slot 2 IP arrival, got %+v", gotEvents)
+	}
+	gotEvents = nil
+	evMu.Unlock()
+
+	// 5. IsSwitchInFlight remains true during "completed" listener invocation while IsSwitchReconnecting clears before "completed"
+	var inFlightAtStarted, inFlightAtCompleted bool
+	var reconnectingAtStarted, reconnectingAtCompleted bool
+	var probeDone atomic.Bool
+	col.AddSwitchLifecycleListener(func(ev SwitchLifecycleEvent) {
+		if probeDone.Load() {
+			return
+		}
+		switch ev.Phase {
+		case "started":
+			inFlightAtStarted = col.IsSwitchInFlight()
+			reconnectingAtStarted = col.IsSwitchReconnecting()
+		case "completed":
+			inFlightAtCompleted = col.IsSwitchInFlight()
+			reconnectingAtCompleted = col.IsSwitchReconnecting()
+			probeDone.Store(true)
+		}
+	})
+	if col.IsSwitchInFlight() || col.IsSwitchReconnecting() {
+		t.Fatalf("expected IsSwitchInFlight()/IsSwitchReconnecting()=false before switch")
+	}
+	if out, err := col.SwitchDataSIMAndWait(context.Background(), SwitchSIMRequest{TargetSlot: 1, Confirmed: true}); err != nil || !out.OK {
+		t.Fatalf("SwitchDataSIMAndWait 1 failed: out=%+v err=%v", out, err)
+	}
+	if !inFlightAtStarted || !inFlightAtCompleted || col.IsSwitchInFlight() {
+		t.Fatalf("unexpected IsSwitchInFlight timeline: started=%v completed=%v after=%v", inFlightAtStarted, inFlightAtCompleted, col.IsSwitchInFlight())
+	}
+	if !reconnectingAtStarted || reconnectingAtCompleted || col.IsSwitchReconnecting() {
+		t.Fatalf("unexpected IsSwitchReconnecting timeline: started=%v completed=%v after=%v", reconnectingAtStarted, reconnectingAtCompleted, col.IsSwitchReconnecting())
+	}
+
+	// 6. Post-switch PollFast failure on SetSlotType reports unconfirmed Slot=0, BearerReady=false
+	evMu.Lock()
+	gotEvents = nil
+	evMu.Unlock()
+	mu.Lock()
+	bearerHasIP = false
+	mu.Unlock()
+	if err := col.SetSlotType(context.Background(), SlotTypeRequest{Slot: 2, Type: 0, Confirmed: true}); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		evMu.Lock()
+		n := len(gotEvents)
+		evMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	evMu.Lock()
+	if len(gotEvents) != 2 || gotEvents[1].Phase != "completed" || gotEvents[1].Slot != 0 || gotEvents[1].BearerReady {
+		evMu.Unlock()
+		t.Fatalf("expected Slot=0 BearerReady=false when post-SetSlotType PollFast fails, got %+v", gotEvents)
+	}
+	evMu.Unlock()
+
+	// 7. Concurrent PollFast observing bearer IP while "completed" listener is still in flight must emit catch-up bearer_ready
+	evMu.Lock()
+	gotEvents = nil
+	evMu.Unlock()
+	mu.Lock()
+	activeSlot = 2
+	bearerHasIP = false
+	mu.Unlock()
+	var catchupTriggered atomic.Bool
+	col.AddSwitchLifecycleListener(func(ev SwitchLifecycleEvent) {
+		if ev.Phase != "completed" || !catchupTriggered.CompareAndSwap(false, true) {
+			return
+		}
+		mu.Lock()
+		bearerHasIP = true
+		mu.Unlock()
+		if _, err := col.PollFast(context.Background()); err != nil {
+			t.Errorf("concurrent PollFast in completed listener failed: %v", err)
+		}
+	})
+	if out, err := col.SwitchDataSIMAndWait(context.Background(), SwitchSIMRequest{TargetSlot: 2, Confirmed: true}); err != nil || !out.OK {
+		t.Fatalf("SwitchDataSIMAndWait 2 failed: out=%+v err=%v", out, err)
+	}
+	evMu.Lock()
+	if len(gotEvents) != 3 ||
+		gotEvents[0].Phase != "started" ||
+		gotEvents[1].Phase != "completed" || gotEvents[1].BearerReady ||
+		gotEvents[2].Phase != "bearer_ready" || gotEvents[2].Slot != 2 || !gotEvents[2].BearerReady {
+		evMu.Unlock()
+		t.Fatalf("expected started + completed(false) + catch-up bearer_ready(slot 2), got %+v", gotEvents)
+	}
+	evMu.Unlock()
+}
+
+// TestDelayedPreSwitchPollDoesNotMarkNewBearerReady verifies that a PollFast whose SSH read
+// captured an active bearer IP BEFORE SetSlotType(eSIM) began (astra-R3-B1) cannot overwrite
+// post-switch telemetry or emit a false bearer_ready event upon returning during/after switch completion.
+func TestDelayedPreSwitchPollDoesNotMarkNewBearerReady(t *testing.T) {
+	var mu sync.Mutex
+	activeSlot := 2
+	bearerHasIP := true
+	slotType2 := 0
+	var holdNext atomic.Bool
+	var failHeldNext atomic.Bool
+	var hookMu sync.Mutex
+	sampled := make(chan struct{})
+	release := make(chan struct{})
+	sampledRef := sampled
+	releaseRef := release
+
+	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer func() { _ = nc.Close() }()
+				_, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for nch := range chans {
+					ch, reqs2, _ := nch.Accept()
+					go func() {
+						defer func() { _ = ch.Close() }()
+						for r := range reqs2 {
+							if r.Type != "exec" {
+								if r.WantReply {
+									_ = r.Reply(false, nil)
+								}
+								continue
+							}
+							var p struct{ Cmd string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if r.WantReply {
+								_ = r.Reply(true, nil)
+							}
+							mu.Lock()
+							if strings.Contains(p.Cmd, "set_slot_type") && strings.Contains(p.Cmd, `"type":1`) {
+								slotType2 = 1
+								bearerHasIP = false
+							}
+							cur := activeSlot
+							hasIP := bearerHasIP
+							st2 := slotType2
+							mu.Unlock()
+
+							if strings.Contains(p.Cmd, "===MODEM_INFO===") && holdNext.CompareAndSwap(true, false) {
+								hookMu.Lock()
+								sCh, rCh := sampledRef, releaseRef
+								hookMu.Unlock()
+								close(sCh)
+								<-rCh
+								if failHeldNext.CompareAndSwap(true, false) {
+									_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 1}))
+									return
+								}
+							}
+
+							var resp string
+							switch {
+							case strings.Contains(p.Cmd, "===MODEM_INFO==="):
+								iface := `{"up":false,"l3_device":"","ipv4-address":[],"ipv6-address":[]}`
+								if hasIP {
+									iface = `{"up":true,"l3_device":"rmnet_data0","ipv4-address":[{"address":"10.0.0.2","mask":29}],"ipv6-address":[]}`
+								}
+								resp = "===MODEM_INFO===\n{\"modems\":[{\"name\":\"RG650V\"}]}\n" +
+									"===MODEM_STATUS===\n{\"modems\":[{\"slot_switch_enable\":false,\"current_sim_slot\":" + strconv.Itoa(cur) + "}]}\n" +
+									"===SIM_STATUS===\n{\"sims\":[{\"slot\":1,\"iccid\":\"89010000000000000001\",\"status\":7},{\"slot\":2,\"iccid\":\"89010000000000000002\",\"status\":7}]}\n" +
+									"===SIM_INFO===\n{\"sims\":[{\"slot\":1,\"phone_number\":\"\"},{\"slot\":2,\"phone_number\":\"\"}]}\n" +
+									"===IFACE_MODEM===\n" + iface + "\n" +
+									"===FAILOVER===\n{\"result\":{\"enable_switch\":false,\"current_sim\":" + strconv.Itoa(cur) + ",\"slot_type\":[{\"slot\":1,\"type\":0},{\"slot\":2,\"type\":" + strconv.Itoa(st2) + "}]}}\n"
+							case strings.Contains(p.Cmd, "===PROFILE_INFO==="):
+								resp = "===PROFILE_INFO===\n{\"result\":{\"eid\":\"8904\",\"profile_list\":[]}}\n===LPA_INFO2===\n"
+							case strings.Contains(p.Cmd, "===FAILOVER==="):
+								resp = "===FAILOVER===\n{\"result\":{\"slot_type\":[{\"slot\":1,\"type\":0},{\"slot\":2,\"type\":" + strconv.Itoa(st2) + "}]}}\n===CM2===\n{\"cms\":[{\"slot\":2,\"status\":7}]}\n"
+							case strings.Contains(p.Cmd, "get_all_config"):
+								resp = `{"slot_feature":{"bcpu_p0133_v2c7c":{"failover":{"enable_switch":false,"current_sim":2}}}}`
+							}
+							if resp != "" {
+								_, _ = ch.Write([]byte(resp))
+							}
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	vault, _ := crypto.InitVault(dir, "stale-poll-test")
+	sqlDB, _ := db.Open(dir, vault)
+	defer func() { _ = sqlDB.Close() }()
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.ConnectorConfig{
+		KeepaliveInterval:    time.Second,
+		KeepaliveTimeout:     time.Second,
+		StandbyProbeInterval: time.Second,
+		DialTimeout:          time.Second,
+		SwitchGraceWindow:    2 * time.Second,
+		SwitchPollInterval:   20 * time.Millisecond,
+		FailbackThreshold:    2,
+	})
+	_, _ = conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
+	col := NewCollector(conn, sched, broker, red)
+
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	holdNext.Store(true)
+	oldDone := make(chan error, 1)
+	go func() {
+		snap, err := col.EnsureFresh(context.Background(), time.Nanosecond)
+		if err == nil && isBearerReady(snap) {
+			t.Error("EnsureFresh returned the previous SIM's ready IP after switch invalidation")
+		}
+		oldDone <- err
+	}()
+	select {
+	case <-sampled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fixture did not capture pre-switch ready bearer")
+	}
+
+	completedCh := make(chan struct{})
+	falseReadyCh := make(chan struct{}, 1)
+	col.AddSwitchLifecycleListener(func(ev SwitchLifecycleEvent) {
+		switch ev.Phase {
+		case "completed":
+			if ev.BearerReady {
+				falseReadyCh <- struct{}{}
+			}
+			close(release)
+			<-oldDone
+			close(completedCh)
+		case "bearer_ready":
+			falseReadyCh <- struct{}{}
+		}
+	})
+
+	if err := col.SetSlotType(context.Background(), SlotTypeRequest{Slot: 2, Type: 1, Confirmed: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-completedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetSlotType switch did not complete")
+	}
+	select {
+	case <-falseReadyCh:
+		t.Fatal("delayed pre-switch PollFast falsely marked new down bearer ready")
+	case <-time.After(100 * time.Millisecond):
+	}
+	snap, ok := col.LiveSnapshot(time.Minute)
+	if !ok || snap.Network == nil || snap.Network.Up || len(snap.Network.IPv4) != 0 {
+		t.Fatalf("expected post-switch down snapshot to remain intact, got ok=%v net=%+v", ok, snap.Network)
+	}
+
+	// Verify a delayed failed PollFast started before Invalidate() does not mark lastPollFailed on the fresh cache (astra-R4-N1).
+	sampled2 := make(chan struct{})
+	release2 := make(chan struct{})
+	hookMu.Lock()
+	sampledRef = sampled2
+	releaseRef = release2
+	hookMu.Unlock()
+	failHeldNext.Store(true)
+	holdNext.Store(true)
+	staleErrDone := make(chan error, 1)
+	go func() {
+		_, err := col.PollFast(context.Background())
+		staleErrDone <- err
+	}()
+	select {
+	case <-sampled2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fixture did not capture second PollFast")
+	}
+	col.Invalidate()
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatalf("fresh post-invalidation PollFast failed: %v", err)
+	}
+	close(release2)
+	if err := <-staleErrDone; err == nil {
+		t.Fatalf("expected held SSH error poll to fail")
+	}
+	if _, ok := col.LiveSnapshot(time.Minute); !ok {
+		t.Fatalf("delayed stale PollFast error poisoned fresh cache via lastPollFailed")
+	}
+}

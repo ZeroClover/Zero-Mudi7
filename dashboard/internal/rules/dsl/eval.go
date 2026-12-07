@@ -36,6 +36,20 @@ type EvalContext struct {
 	WebhookQueryParams map[string][]string
 	WebhookHeaders     map[string]string
 
+	// Network Monitor fields
+	MonitorRuleID              string
+	MonitorName                string
+	MonitorStatus              string
+	MonitorPrevStatus          string
+	MonitorReason              string
+	MonitorSlot                int
+	MonitorInterface           string
+	MonitorConsecutiveFailures int
+	MonitorFailedCount         int
+	MonitorPassedCount         int
+	MonitorLatencyMS           int
+	MonitorPacketLossPct       int
+
 	// Cellular fields
 	CellularActiveSlot         int
 	CellularFailoverEnabled    bool
@@ -468,6 +482,32 @@ func (s *evalState) evalField(name string, allowProbes bool) (any, string) {
 		return s.ctx.WebhookQuery, ""
 	case "webhook.content_type":
 		return s.ctx.WebhookContentType, ""
+
+	// Network Monitor fields
+	case "monitor.rule_id":
+		return s.ctx.MonitorRuleID, ""
+	case "monitor.name":
+		return s.ctx.MonitorName, ""
+	case "monitor.status":
+		return s.ctx.MonitorStatus, ""
+	case "monitor.prev_status":
+		return s.ctx.MonitorPrevStatus, ""
+	case "monitor.reason":
+		return s.ctx.MonitorReason, ""
+	case "monitor.slot":
+		return int64(s.ctx.MonitorSlot), ""
+	case "monitor.interface":
+		return s.ctx.MonitorInterface, ""
+	case "monitor.consecutive_failures":
+		return int64(s.ctx.MonitorConsecutiveFailures), ""
+	case "monitor.failed_count":
+		return int64(s.ctx.MonitorFailedCount), ""
+	case "monitor.passed_count":
+		return int64(s.ctx.MonitorPassedCount), ""
+	case "monitor.latency_ms":
+		return int64(s.ctx.MonitorLatencyMS), ""
+	case "monitor.packet_loss_pct":
+		return int64(s.ctx.MonitorPacketLossPct), ""
 
 	// Cellular fields
 	case "cellular.active_slot":

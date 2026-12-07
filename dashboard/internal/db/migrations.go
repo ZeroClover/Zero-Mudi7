@@ -134,6 +134,18 @@ CREATE TABLE IF NOT EXISTS inbound_webhooks (
 );
 `
 
+const schemaV3Tables = `
+CREATE TABLE IF NOT EXISTS network_monitors (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	rule_id TEXT NOT NULL UNIQUE,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	config_json TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+`
+
 var (
 	reNonAlnumRun = regexp.MustCompile(`[^a-z0-9]+`)
 	reValidRuleID = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9_]*[a-z0-9])?$`)
@@ -149,82 +161,105 @@ func migrate(sqlDB *sql.DB) error {
 	if err := sqlDB.QueryRow(`PRAGMA user_version;`).Scan(&userVersion); err != nil {
 		return fmt.Errorf("read user_version: %w", err)
 	}
-	if userVersion >= 2 {
+	if userVersion >= 3 {
 		return nil
 	}
 
-	tx, err := sqlDB.Begin()
-	if err != nil {
-		return fmt.Errorf("begin migration tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
+	if userVersion < 2 {
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			return fmt.Errorf("begin v2 migration tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(schemaV1); err != nil {
-		return fmt.Errorf("apply v1 schema: %w", err)
-	}
-	if _, err := tx.Exec(schemaV2Tables); err != nil {
-		return fmt.Errorf("apply v2 tables: %w", err)
+		if _, err := tx.Exec(schemaV1); err != nil {
+			return fmt.Errorf("apply v1 schema: %w", err)
+		}
+		if _, err := tx.Exec(schemaV2Tables); err != nil {
+			return fmt.Errorf("apply v2 tables: %w", err)
+		}
+
+		if err := migrateLegacyWebhooksTx(tx); err != nil {
+			return fmt.Errorf("migrate legacy webhooks: %w", err)
+		}
+
+		if err := addColumnIfMissing(tx, "automation_rules", "kind", `TEXT NOT NULL DEFAULT 'trigger'`); err != nil {
+			return err
+		}
+		if err := addColumnIfMissing(tx, "automation_rules", "trigger_source", `TEXT NOT NULL DEFAULT 'inbound_sms'`); err != nil {
+			return err
+		}
+		if err := addColumnIfMissing(tx, "automation_rules", "inbound_webhook_id", `TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+		if err := addColumnIfMissing(tx, "automation_rules", "schedule_preset", `TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+		if err := addColumnIfMissing(tx, "automation_rules", "cron_expression", `TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+
+		if err := addColumnIfMissing(tx, "automation_audit_logs", "execution_id", `TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+		if err := addColumnIfMissing(tx, "automation_audit_logs", "trigger_type", `TEXT NOT NULL DEFAULT 'inbound_sms'`); err != nil {
+			return err
+		}
+		if err := addColumnIfMissing(tx, "automation_audit_logs", "trigger_ref", `TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+
+		if _, err := tx.Exec(`
+			UPDATE automation_audit_logs
+			SET execution_id = CASE
+					WHEN sms_id != '' AND rule_id != '' AND action_index >= 0 THEN 'legacy:' || rule_id || ':' || sms_id
+					ELSE id
+				END,
+				trigger_type = CASE
+					WHEN rule_name = 'manual_control' AND rule_id = '' AND sms_id = '' THEN 'manual_control'
+					ELSE 'inbound_sms'
+				END,
+				trigger_ref = sms_id
+			WHERE execution_id = '';
+		`); err != nil {
+			return fmt.Errorf("backfill automation_audit_logs: %w", err)
+		}
+
+		if _, err := tx.Exec(`
+			CREATE INDEX IF NOT EXISTS idx_audit_trigger_type_created
+				ON automation_audit_logs(trigger_type, created_at DESC);
+		`); err != nil {
+			return fmt.Errorf("create audit trigger_type index: %w", err)
+		}
+
+		if _, err := tx.Exec(`PRAGMA user_version = 2;`); err != nil {
+			return fmt.Errorf("set user_version=2: %w", err)
+		}
+
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit v2 migration: %w", err)
+		}
 	}
 
-	if err := migrateLegacyWebhooksTx(tx); err != nil {
-		return fmt.Errorf("migrate legacy webhooks: %w", err)
-	}
+	if userVersion < 3 {
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			return fmt.Errorf("begin v3 migration tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
 
-	if err := addColumnIfMissing(tx, "automation_rules", "kind", `TEXT NOT NULL DEFAULT 'trigger'`); err != nil {
-		return err
-	}
-	if err := addColumnIfMissing(tx, "automation_rules", "trigger_source", `TEXT NOT NULL DEFAULT 'inbound_sms'`); err != nil {
-		return err
-	}
-	if err := addColumnIfMissing(tx, "automation_rules", "inbound_webhook_id", `TEXT NOT NULL DEFAULT ''`); err != nil {
-		return err
-	}
-	if err := addColumnIfMissing(tx, "automation_rules", "schedule_preset", `TEXT NOT NULL DEFAULT ''`); err != nil {
-		return err
-	}
-	if err := addColumnIfMissing(tx, "automation_rules", "cron_expression", `TEXT NOT NULL DEFAULT ''`); err != nil {
-		return err
-	}
-
-	if err := addColumnIfMissing(tx, "automation_audit_logs", "execution_id", `TEXT NOT NULL DEFAULT ''`); err != nil {
-		return err
-	}
-	if err := addColumnIfMissing(tx, "automation_audit_logs", "trigger_type", `TEXT NOT NULL DEFAULT 'inbound_sms'`); err != nil {
-		return err
-	}
-	if err := addColumnIfMissing(tx, "automation_audit_logs", "trigger_ref", `TEXT NOT NULL DEFAULT ''`); err != nil {
-		return err
-	}
-
-	if _, err := tx.Exec(`
-		UPDATE automation_audit_logs
-		SET execution_id = CASE
-				WHEN sms_id != '' AND rule_id != '' AND action_index >= 0 THEN 'legacy:' || rule_id || ':' || sms_id
-				ELSE id
-			END,
-			trigger_type = CASE
-				WHEN rule_name = 'manual_control' AND rule_id = '' AND sms_id = '' THEN 'manual_control'
-				ELSE 'inbound_sms'
-			END,
-			trigger_ref = sms_id
-		WHERE execution_id = '';
-	`); err != nil {
-		return fmt.Errorf("backfill automation_audit_logs: %w", err)
-	}
-
-	if _, err := tx.Exec(`
-		CREATE INDEX IF NOT EXISTS idx_audit_trigger_type_created
-			ON automation_audit_logs(trigger_type, created_at DESC);
-	`); err != nil {
-		return fmt.Errorf("create audit trigger_type index: %w", err)
-	}
-
-	if _, err := tx.Exec(`PRAGMA user_version = 2;`); err != nil {
-		return fmt.Errorf("set user_version=2: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit v2 migration: %w", err)
+		if _, err := tx.Exec(schemaV3Tables); err != nil {
+			return fmt.Errorf("apply v3 tables: %w", err)
+		}
+		if err := addColumnIfMissing(tx, "automation_rules", "network_monitor_id", `TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`PRAGMA user_version = 3;`); err != nil {
+			return fmt.Errorf("set user_version=3: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit v3 migration: %w", err)
+		}
 	}
 	return nil
 }

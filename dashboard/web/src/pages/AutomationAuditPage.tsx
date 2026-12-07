@@ -101,6 +101,7 @@ export function AutomationAuditPage({ refreshNonce }: { refreshNonce: number }) 
                 <option value="">All Triggers</option>
                 <option value="inbound_sms">Inbound SMS</option>
                 <option value="inbound_webhook">Inbound Webhook</option>
+                <option value="network_monitor">Network Monitor</option>
                 <option value="schedule">Scheduled</option>
                 <option value="manual_control">Manual Control</option>
               </Select>

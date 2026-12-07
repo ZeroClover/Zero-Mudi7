@@ -604,6 +604,32 @@ func (p *Parser) resolveField(tok Token) (ValueType, *Diagnostic) {
 		}
 	}
 
+	// 3b. Network Monitor fields (only in trigger + network_monitor)
+	if strings.HasPrefix(name, "monitor.") {
+		if p.pctx.Kind == KindSchedule {
+			return TypeUnknown, &Diagnostic{
+				Start:   tok.Span.Start,
+				End:     tok.Span.End,
+				Message: fmt.Sprintf("field %q is unavailable in scheduled rules (trigger-source fields are forbidden)", name),
+			}
+		}
+		if p.pctx.TriggerSource != TriggerSourceNetworkMonitor {
+			return TypeUnknown, &Diagnostic{
+				Start:   tok.Span.Start,
+				End:     tok.Span.End,
+				Message: fmt.Sprintf("field %q is only available in network_monitor trigger rules", name),
+			}
+		}
+		if ft, ok := MonitorFieldSchema[name]; ok {
+			return ft, nil
+		}
+		return TypeUnknown, &Diagnostic{
+			Start:   tok.Span.Start,
+			End:     tok.Span.End,
+			Message: fmt.Sprintf("unknown monitor field %q", name),
+		}
+	}
+
 	// 4. Active HTTP probe fields (allowed in all rule modes)
 	if _, _, ruleID, isProbe := ParseProbeField(name); isProbe {
 		if len(ruleID) < 1 || len(ruleID) > 64 || !reRuleID.MatchString(ruleID) {

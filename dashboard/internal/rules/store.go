@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"zero-mudi7/dashboard/internal/monitors"
 	"zero-mudi7/dashboard/internal/rules/dsl"
 	"zero-mudi7/dashboard/internal/webhooks"
 )
@@ -17,6 +18,7 @@ import (
 const (
 	TriggerTypeInboundSMS     = "inbound_sms"
 	TriggerTypeInboundWebhook = "inbound_webhook"
+	TriggerTypeNetworkMonitor = "network_monitor"
 	TriggerTypeSchedule       = "schedule"
 	TriggerTypeManualControl  = "manual_control"
 )
@@ -68,8 +70,9 @@ type Rule struct {
 	Enabled                bool           `json:"enabled"`
 	Priority               int            `json:"priority"`
 	Kind                   string         `json:"kind"`               // trigger | schedule
-	TriggerSource          string         `json:"trigger_source"`     // inbound_sms | inbound_webhook | ""
+	TriggerSource          string         `json:"trigger_source"`     // inbound_sms | inbound_webhook | network_monitor | ""
 	InboundWebhookID       string         `json:"inbound_webhook_id"` // "" (any) or inbound webhook UUID
+	NetworkMonitorID       string         `json:"network_monitor_id"` // "" (any) or network monitor UUID
 	SchedulePreset         string         `json:"schedule_preset"`    // daily | hourly | every_10m | every_minute | custom | ""
 	CronExpression         string         `json:"cron_expression"`    // 5-field cron or descriptor
 	Expression             string         `json:"expression"`
@@ -139,7 +142,7 @@ func NewStore(db *sql.DB) *Store {
 // ListRules returns all rules ordered by priority ASC, created_at ASC.
 func (s *Store) ListRules() ([]Rule, error) {
 	rows, err := s.db.Query(`
-		SELECT id, name, enabled, priority, kind, trigger_source, inbound_webhook_id,
+		SELECT id, name, enabled, priority, kind, trigger_source, inbound_webhook_id, network_monitor_id,
 		       schedule_preset, cron_expression, expression, stop_on_match,
 		       rate_limit_count, rate_limit_window_seconds, actions_json,
 		       created_at, updated_at
@@ -165,7 +168,7 @@ func (s *Store) ListRules() ([]Rule, error) {
 // GetRule fetches a single rule by ID.
 func (s *Store) GetRule(id string) (*Rule, error) {
 	row := s.db.QueryRow(`
-		SELECT id, name, enabled, priority, kind, trigger_source, inbound_webhook_id,
+		SELECT id, name, enabled, priority, kind, trigger_source, inbound_webhook_id, network_monitor_id,
 		       schedule_preset, cron_expression, expression, stop_on_match,
 		       rate_limit_count, rate_limit_window_seconds, actions_json,
 		       created_at, updated_at
@@ -205,8 +208,8 @@ func (s *Store) SaveRuleWithOutboundIDs(id string, in Rule, outboundRuleIDs map[
 		if src == "" {
 			src = dsl.TriggerSourceInboundSMS
 		}
-		if src != dsl.TriggerSourceInboundSMS && src != dsl.TriggerSourceInboundWebhook {
-			return nil, &RuleValidationError{Message: fmt.Sprintf("unsupported trigger_source %q (expected inbound_sms or inbound_webhook)", in.TriggerSource)}
+		if src != dsl.TriggerSourceInboundSMS && src != dsl.TriggerSourceInboundWebhook && src != dsl.TriggerSourceNetworkMonitor {
+			return nil, &RuleValidationError{Message: fmt.Sprintf("unsupported trigger_source %q (expected inbound_sms, inbound_webhook, or network_monitor)", in.TriggerSource)}
 		}
 		in.Kind = kind
 		in.TriggerSource = src
@@ -215,6 +218,11 @@ func (s *Store) SaveRuleWithOutboundIDs(id string, in Rule, outboundRuleIDs map[
 		} else {
 			in.InboundWebhookID = strings.TrimSpace(in.InboundWebhookID)
 		}
+		if src != dsl.TriggerSourceNetworkMonitor {
+			in.NetworkMonitorID = ""
+		} else {
+			in.NetworkMonitorID = strings.TrimSpace(in.NetworkMonitorID)
+		}
 		in.SchedulePreset = ""
 		in.CronExpression = ""
 
@@ -222,6 +230,7 @@ func (s *Store) SaveRuleWithOutboundIDs(id string, in Rule, outboundRuleIDs map[
 		in.Kind = kind
 		in.TriggerSource = ""
 		in.InboundWebhookID = ""
+		in.NetworkMonitorID = ""
 		in.StopOnMatch = false
 		preset, resolvedExpr, err := ResolveScheduleExpression(in.SchedulePreset, in.CronExpression)
 		if err != nil {
@@ -375,22 +384,22 @@ func (s *Store) SaveRuleWithOutboundIDs(id string, in Rule, outboundRuleIDs map[
 		id = uuid.NewString()
 		_, err = s.db.Exec(`
 			INSERT INTO automation_rules (
-				id, name, enabled, priority, kind, trigger_source, inbound_webhook_id,
+				id, name, enabled, priority, kind, trigger_source, inbound_webhook_id, network_monitor_id,
 				schedule_preset, cron_expression, expression, stop_on_match,
 				rate_limit_count, rate_limit_window_seconds, actions_json,
 				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, id, name, en, in.Priority, in.Kind, in.TriggerSource, in.InboundWebhookID,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, id, name, en, in.Priority, in.Kind, in.TriggerSource, in.InboundWebhookID, in.NetworkMonitorID,
 			in.SchedulePreset, in.CronExpression, in.Expression, stop,
 			in.RateLimitCount, in.RateLimitWindowSeconds, string(actionsBytes), now, now)
 	} else {
 		_, err = s.db.Exec(`
 			UPDATE automation_rules
-			SET name = ?, enabled = ?, priority = ?, kind = ?, trigger_source = ?, inbound_webhook_id = ?,
+			SET name = ?, enabled = ?, priority = ?, kind = ?, trigger_source = ?, inbound_webhook_id = ?, network_monitor_id = ?,
 			    schedule_preset = ?, cron_expression = ?, expression = ?, stop_on_match = ?,
 			    rate_limit_count = ?, rate_limit_window_seconds = ?, actions_json = ?, updated_at = ?
 			WHERE id = ?
-		`, name, en, in.Priority, in.Kind, in.TriggerSource, in.InboundWebhookID,
+		`, name, en, in.Priority, in.Kind, in.TriggerSource, in.InboundWebhookID, in.NetworkMonitorID,
 			in.SchedulePreset, in.CronExpression, in.Expression, stop,
 			in.RateLimitCount, in.RateLimitWindowSeconds, string(actionsBytes), now, id)
 	}
@@ -503,6 +512,47 @@ func (s *Store) InboundReferences() (map[string][]webhooks.Reference, error) {
 		}
 	}
 	return refs, nil
+}
+
+// MonitorReferences implements monitors.RefLookup returning trigger binding refs keyed by monitor UUID
+// and expression literal refs keyed by monitor rule_id.
+func (s *Store) MonitorReferences() (map[string][]monitors.Reference, map[string][]monitors.Reference, error) {
+	allRules, err := s.ListRules()
+	if err != nil {
+		return nil, nil, err
+	}
+	bindingRefs := make(map[string][]monitors.Reference)
+	exprRefs := make(map[string][]monitors.Reference)
+	for _, r := range allRules {
+		if r.Kind == dsl.KindTrigger && r.TriggerSource == dsl.TriggerSourceNetworkMonitor && r.NetworkMonitorID != "" {
+			bindingRefs[r.NetworkMonitorID] = append(bindingRefs[r.NetworkMonitorID], monitors.Reference{
+				Kind:  "automation_rule",
+				Usage: "trigger",
+				ID:    r.ID,
+				Name:  r.Name,
+			})
+		}
+		ast, diag := dsl.ParseForContext(r.Expression, dsl.ParseContext{
+			Kind:                 r.Kind,
+			TriggerSource:        r.TriggerSource,
+			SkipOutboundIDLookup: true,
+		})
+		var rids []string
+		if diag == nil && ast != nil {
+			rids = dsl.ReferencedMonitorRuleIDs(ast)
+		} else {
+			rids = dsl.ExtractMonitorRuleIDLiteralsLexical(r.Expression)
+		}
+		for _, rid := range rids {
+			exprRefs[rid] = append(exprRefs[rid], monitors.Reference{
+				Kind:  "automation_rule",
+				Usage: "expression",
+				ID:    r.ID,
+				Name:  r.Name,
+			})
+		}
+	}
+	return bindingRefs, exprRefs, nil
 }
 
 // InsertAudit inserts a structured non-content audit log entry.
@@ -654,7 +704,7 @@ func scanRule(r rowScanner) (Rule, error) {
 	var enInt, stopInt int
 	var actionsJSON string
 	err := r.Scan(
-		&rule.ID, &rule.Name, &enInt, &rule.Priority, &rule.Kind, &rule.TriggerSource, &rule.InboundWebhookID,
+		&rule.ID, &rule.Name, &enInt, &rule.Priority, &rule.Kind, &rule.TriggerSource, &rule.InboundWebhookID, &rule.NetworkMonitorID,
 		&rule.SchedulePreset, &rule.CronExpression, &rule.Expression, &stopInt,
 		&rule.RateLimitCount, &rule.RateLimitWindowSeconds, &actionsJSON,
 		&rule.CreatedAt, &rule.UpdatedAt,

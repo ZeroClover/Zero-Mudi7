@@ -34,15 +34,15 @@ func TestOpenWALAndCanaryVerification(t *testing.T) {
 	if err := sqlDB.QueryRow(`PRAGMA user_version;`).Scan(&userVersion); err != nil {
 		t.Fatalf("pragma user_version: %v", err)
 	}
-	if userVersion != 2 {
-		t.Fatalf("expected fresh DB user_version=2, got %d", userVersion)
+	if userVersion != 3 {
+		t.Fatalf("expected fresh DB user_version=3, got %d", userVersion)
 	}
 
-	// Verify v2 tables and index exist on fresh creation
-	for _, tbl := range []string{"outbound_webhooks", "inbound_webhooks"} {
+	// Verify v2 and v3 tables and index exist on fresh creation
+	for _, tbl := range []string{"outbound_webhooks", "inbound_webhooks", "network_monitors"} {
 		var name string
 		if err := sqlDB.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
-			t.Fatalf("expected table %s on fresh v2 DB: %v", tbl, err)
+			t.Fatalf("expected table %s on fresh v3 DB: %v", tbl, err)
 		}
 	}
 	var idxName string
@@ -221,8 +221,8 @@ func TestLegacyV1ToV2Migration(t *testing.T) {
 	if err := sqlDB.QueryRow(`PRAGMA user_version;`).Scan(&uv); err != nil {
 		t.Fatal(err)
 	}
-	if uv != 2 {
-		t.Fatalf("expected user_version=2, got %d", uv)
+	if uv != 3 {
+		t.Fatalf("expected user_version=3, got %d", uv)
 	}
 
 	// credentials must contain only ssh-1 now
@@ -309,4 +309,80 @@ func TestLegacyV1ToV2Migration(t *testing.T) {
 	checkAudit("aud-2", "legacy:rule-1:sms-100", "inbound_sms", "sms-100")
 	checkAudit("aud-manual", "aud-manual", "manual_control", "")
 	checkAudit("aud-rl", "aud-rl", "inbound_sms", "sms-101")
+}
+
+func TestV2ToV3Migration(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.InitVault(dir, "v2-v3-test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(dir, "mudi7.db")
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatalf("open raw v2 sqlite: %v", err)
+	}
+
+	if _, err := rawDB.Exec(schemaV1); err != nil {
+		t.Fatalf("apply v1 schema: %v", err)
+	}
+	if _, err := rawDB.Exec(schemaV2Tables); err != nil {
+		t.Fatalf("apply v2 tables: %v", err)
+	}
+	for _, col := range []struct{ name, def string }{
+		{"kind", `TEXT NOT NULL DEFAULT 'trigger'`},
+		{"trigger_source", `TEXT NOT NULL DEFAULT 'inbound_sms'`},
+		{"inbound_webhook_id", `TEXT NOT NULL DEFAULT ''`},
+		{"schedule_preset", `TEXT NOT NULL DEFAULT ''`},
+		{"cron_expression", `TEXT NOT NULL DEFAULT ''`},
+	} {
+		if _, err := rawDB.Exec(`ALTER TABLE automation_rules ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+			t.Fatalf("add v2 column %s: %v", col.name, err)
+		}
+	}
+	ct, err := vault.Encrypt([]byte(canaryValue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO app_meta (key, value) VALUES (?, ?)`, canaryKey, base64.StdEncoding.EncodeToString(ct)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+		INSERT INTO automation_rules (id, name, enabled, priority, kind, trigger_source, inbound_webhook_id, schedule_preset, cron_expression, expression, stop_on_match, rate_limit_count, rate_limit_window_seconds, actions_json, created_at, updated_at)
+		VALUES ('r-v2', 'Existing SMS Rule', 1, 1, 'trigger', 'inbound_sms', '', '', '', 'sms.slot eq 1', 1, 5, 300, '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`PRAGMA user_version = 2;`); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	sqlDB, err := Open(dir, vault)
+	if err != nil {
+		t.Fatalf("Open v2->v3 upgrade: %v", err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
+	var uv int
+	if err := sqlDB.QueryRow(`PRAGMA user_version;`).Scan(&uv); err != nil {
+		t.Fatal(err)
+	}
+	if uv != 3 {
+		t.Fatalf("expected user_version=3, got %d", uv)
+	}
+
+	var tbl string
+	if err := sqlDB.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='network_monitors'`).Scan(&tbl); err != nil {
+		t.Fatalf("expected network_monitors table after v2->v3 upgrade: %v", err)
+	}
+
+	var name, netMonID string
+	if err := sqlDB.QueryRow(`SELECT name, network_monitor_id FROM automation_rules WHERE id = 'r-v2'`).Scan(&name, &netMonID); err != nil {
+		t.Fatalf("query migrated rule: %v", err)
+	}
+	if name != "Existing SMS Rule" || netMonID != "" {
+		t.Fatalf("unexpected migrated rule values: name=%q network_monitor_id=%q", name, netMonID)
+	}
 }

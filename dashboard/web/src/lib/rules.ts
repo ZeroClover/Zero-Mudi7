@@ -1,3 +1,4 @@
+import type { NetworkMonitorView } from "@/lib/monitors";
 import type { InboundWebhookView, OutboundWebhookView } from "@/lib/webhooks";
 import ruleFieldConstraints from "./rule-field-constraints.json";
 
@@ -6,7 +7,7 @@ export type FieldValueType = "String" | "Int" | "Bool";
 export type TransformName = "" | "lower" | "upper" | "len";
 
 export type RuleKind = "trigger" | "schedule";
-export type TriggerSource = "inbound_sms" | "inbound_webhook" | "";
+export type TriggerSource = "inbound_sms" | "inbound_webhook" | "network_monitor" | "";
 export type SchedulePreset = "daily" | "hourly" | "every_10m" | "every_minute" | "custom";
 
 export interface RuleContext {
@@ -60,6 +61,7 @@ export interface AutomationRule {
   kind: RuleKind;
   trigger_source: TriggerSource;
   inbound_webhook_id: string;
+  network_monitor_id: string;
   schedule_preset: SchedulePreset | "";
   cron_expression: string;
   expression: string;
@@ -143,6 +145,7 @@ export interface FieldPreset {
 export type FieldCategory =
   | "SMS"
   | "Inbound Webhook"
+  | "Network Monitor"
   | "Cellular"
   | "Router HTTP Probe"
   | "Device HTTP Probe";
@@ -168,6 +171,7 @@ export interface RuleFieldDef {
 export interface FieldDynamicSources {
   outboundWebhooks?: OutboundWebhookView[];
   inboundWebhooks?: InboundWebhookView[];
+  monitors?: NetworkMonitorView[];
   simNames?: string[];
 }
 
@@ -263,6 +267,18 @@ const STATIC_FIELD_ORDER: readonly StaticFieldName[] = [
   "webhook.body",
   "webhook.query",
   "webhook.content_type",
+  "monitor.rule_id",
+  "monitor.name",
+  "monitor.status",
+  "monitor.prev_status",
+  "monitor.reason",
+  "monitor.slot",
+  "monitor.interface",
+  "monitor.consecutive_failures",
+  "monitor.failed_count",
+  "monitor.passed_count",
+  "monitor.latency_ms",
+  "monitor.packet_loss_pct",
   "cellular.active_slot",
   "cellular.failover_enabled",
   "cellular.rat",
@@ -419,6 +435,106 @@ const STATIC_FIELD_UI_META: Record<StaticFieldName, StaticFieldUIMeta> = {
     placeholder: "",
     tooltip: "Slot 2 is the active data slot with an IP address. Pair with an HTTP probe to test internet access.",
   },
+  "monitor.rule_id": {
+    label: "Monitor Rule ID",
+    category: "Network Monitor",
+    placeholder: "wan_health",
+    defaultOperator: "eq",
+  },
+  "monitor.name": {
+    label: "Monitor Name",
+    category: "Network Monitor",
+    placeholder: "WAN Health",
+    defaultOperator: "eq",
+  },
+  "monitor.status": {
+    label: "Monitor Status",
+    category: "Network Monitor",
+    placeholder: "offline",
+    defaultOperator: "eq",
+    enumLabels: {
+      online: "Online",
+      degraded: "Degraded",
+      offline: "Offline",
+    },
+  },
+  "monitor.prev_status": {
+    label: "Previous Monitor Status",
+    category: "Network Monitor",
+    placeholder: "online",
+    defaultOperator: "eq",
+    enumLabels: {
+      unknown: "Unknown",
+      online: "Online",
+      degraded: "Degraded",
+      offline: "Offline",
+    },
+  },
+  "monitor.reason": {
+    label: "Failure / Status Reason",
+    category: "Network Monitor",
+    placeholder: "http_failed",
+    defaultOperator: "eq",
+    enumLabels: {
+      none: "None",
+      interface_down: "Interface Down",
+      http_failed: "HTTP Failed",
+      dns_failed: "DNS Failed",
+      icmp_failed: "ICMP Failed",
+      tcp_failed: "TCP Failed",
+      high_latency: "High Latency",
+      packet_loss: "Packet Loss",
+      multi_failed: "Multiple Failed",
+    },
+  },
+  "monitor.slot": {
+    label: "Monitor SIM Slot",
+    category: "Network Monitor",
+    placeholder: "1",
+    defaultOperator: "eq",
+    tooltip: "Runtime value 0 when slot is unavailable never matches 1 or 2.",
+    enumLabels: {
+      "1": "Slot 1",
+      "2": "Slot 2",
+    },
+  },
+  "monitor.interface": {
+    label: "Monitor Network Interface",
+    category: "Network Monitor",
+    placeholder: "rmnet_data0",
+    defaultOperator: "eq",
+    tooltip: "Dynamic rmnet_data* cellular interface, or empty string for router_default.",
+  },
+  "monitor.consecutive_failures": {
+    label: "Consecutive Failures",
+    category: "Network Monitor",
+    placeholder: "3",
+    defaultOperator: "ge",
+  },
+  "monitor.failed_count": {
+    label: "Failed Probe Count",
+    category: "Network Monitor",
+    placeholder: "1",
+    defaultOperator: "ge",
+  },
+  "monitor.passed_count": {
+    label: "Passed Probe Count",
+    category: "Network Monitor",
+    placeholder: "1",
+    defaultOperator: "eq",
+  },
+  "monitor.latency_ms": {
+    label: "Probe Latency (ms)",
+    category: "Network Monitor",
+    placeholder: "800",
+    defaultOperator: "gt",
+  },
+  "monitor.packet_loss_pct": {
+    label: "Packet Loss (%)",
+    category: "Network Monitor",
+    placeholder: "50",
+    defaultOperator: "ge",
+  },
 };
 
 function buildStaticFieldDef(name: StaticFieldName): RuleFieldDef {
@@ -480,6 +596,11 @@ export function makeDefaultDNFForContext(ctx: RuleContext): DNFModel {
       groups: [{ leaves: [{ negated: false, field: "webhook.method", operator: "eq", value: "POST" }] }],
     };
   }
+  if (ctx.triggerSource === "network_monitor") {
+    return {
+      groups: [{ leaves: [{ negated: false, field: "monitor.status", operator: "eq", value: "offline" }] }],
+    };
+  }
   return structuredClone(DEFAULT_DNF);
 }
 
@@ -489,6 +610,9 @@ export function makeDefaultExpressionForContext(ctx: RuleContext): string {
   }
   if (ctx.triggerSource === "inbound_webhook") {
     return 'webhook.method eq "POST"';
+  }
+  if (ctx.triggerSource === "network_monitor") {
+    return 'monitor.status eq "offline"';
   }
   return "sms.slot eq 1";
 }
@@ -571,7 +695,25 @@ export function getShellVariableGroups(ctx: RuleContext): ActionVariableGroup[] 
             { token: "$SCHEDULE_FIRED_AT", description: "Trigger timestamp (RFC 3339)" },
           ],
         }
-      : {
+      : ctx.kind === "trigger" && ctx.triggerSource === "network_monitor"
+        ? {
+            group: "Network Monitor",
+            items: [
+              { token: "$MONITOR_RULE_ID", description: "Monitor rule ID" },
+              { token: "$MONITOR_NAME", description: "Monitor display name" },
+              { token: "$MONITOR_STATUS", description: "Current status (online/degraded/offline)" },
+              { token: "$MONITOR_PREV_STATUS", description: "Previous status" },
+              { token: "$MONITOR_REASON", description: "Aggregated failure/degraded reason" },
+              { token: "$MONITOR_SLOT", description: "Monitored SIM slot (1/2/0)" },
+              { token: "$MONITOR_INTERFACE", description: "Bound rmnet_data* interface" },
+              { token: "$MONITOR_CONSECUTIVE_FAILURES", description: "Consecutive failed rounds (resets on pass/degraded)" },
+              { token: "$MONITOR_FAILED_COUNT", description: "Failed probes in round" },
+              { token: "$MONITOR_PASSED_COUNT", description: "Passed probes in round" },
+              { token: "$MONITOR_LATENCY_MS", description: "Max observed latency (ms)" },
+              { token: "$MONITOR_PACKET_LOSS_PCT", description: "Max observed packet loss (%)" },
+            ],
+          }
+        : {
           group: "Inbound Webhook",
           items: [
             { token: "$WEBHOOK_RULE_ID", description: "Inbound webhook rule ID" },
@@ -626,7 +768,25 @@ export function getTemplateVariableGroups(ctx: RuleContext): ActionVariableGroup
             { token: "{{schedule.fired_at}}", description: "Trigger timestamp (RFC 3339)" },
           ],
         }
-      : {
+      : ctx.kind === "trigger" && ctx.triggerSource === "network_monitor"
+        ? {
+            group: "Network Monitor",
+            items: [
+              { token: "{{monitor.rule_id}}", description: "Monitor rule ID" },
+              { token: "{{monitor.name}}", description: "Monitor display name" },
+              { token: "{{monitor.status}}", description: "Current status (online/degraded/offline)" },
+              { token: "{{monitor.prev_status}}", description: "Previous status" },
+              { token: "{{monitor.reason}}", description: "Aggregated failure/degraded reason" },
+              { token: "{{monitor.slot}}", description: "Monitored SIM slot (1/2/0)" },
+              { token: "{{monitor.interface}}", description: "Bound rmnet_data* interface" },
+              { token: "{{monitor.consecutive_failures}}", description: "Consecutive failed rounds" },
+              { token: "{{monitor.failed_count}}", description: "Failed probes in round" },
+              { token: "{{monitor.passed_count}}", description: "Passed probes in round" },
+              { token: "{{monitor.latency_ms}}", description: "Max latency (ms)" },
+              { token: "{{monitor.packet_loss_pct}}", description: "Max packet loss (%)" },
+            ],
+          }
+        : {
           group: "Inbound Webhook",
           items: [
             { token: "{{webhook.name}}", description: "Inbound webhook name" },
@@ -750,6 +910,18 @@ function enrichStaticField(field: RuleFieldDef, sources?: FieldDynamicSources): 
       presets: sources.inboundWebhooks.map((iw) => ({ label: iw.name, value: iw.name })),
     };
   }
+  if (field.name === "monitor.rule_id" && sources.monitors && sources.monitors.length > 0) {
+    return {
+      ...field,
+      presets: sources.monitors.map((m) => ({ label: m.rule_id, value: m.rule_id })),
+    };
+  }
+  if (field.name === "monitor.name" && sources.monitors && sources.monitors.length > 0) {
+    return {
+      ...field,
+      presets: sources.monitors.map((m) => ({ label: m.name, value: m.name })),
+    };
+  }
   return field;
 }
 
@@ -766,6 +938,9 @@ export function getAvailableFieldsForContext(
     }
     if (f.category === "Inbound Webhook") {
       return ctx.kind === "trigger" && ctx.triggerSource === "inbound_webhook";
+    }
+    if (f.category === "Network Monitor") {
+      return ctx.kind === "trigger" && ctx.triggerSource === "network_monitor";
     }
     return true;
   }).map((f) => enrichStaticField(f, normSources));
@@ -1225,6 +1400,12 @@ export function makeDefaultLeafForInsert(ctx: RuleContext, referenceLeaf?: DNFLe
     }
     return { negated: false, field: "webhook.body", operator: "contains", value: "" };
   }
+  if (ctx.triggerSource === "network_monitor") {
+    if (referenceLeaf && referenceLeaf.field === "monitor.status") {
+      return { negated: false, field: "monitor.slot", operator: "eq", value: 1 };
+    }
+    return { negated: false, field: "monitor.status", operator: "eq", value: "offline" };
+  }
   if (referenceLeaf && referenceLeaf.field === "sms.slot") {
     return { negated: false, field: "sms.body", operator: "contains", value: "" };
   }
@@ -1279,7 +1460,7 @@ const OPERATORS = new Set([
 const FUNCS = new Set(["lower", "upper", "len"]);
 
 const FIELD_PREFIX_RE =
-  /^(?:sms|cellular|webhook|on_router_request_status|on_router_request_body|on_device_request_status|on_device_request_body)\./;
+  /^(?:sms|cellular|webhook|monitor|on_router_request_status|on_router_request_body|on_device_request_status|on_device_request_body)\./;
 
 /**
  * Lightweight tokenizer for visual syntax highlighting of wirefilter expressions.
@@ -1288,7 +1469,7 @@ const FIELD_PREFIX_RE =
 export function tokenizeExpression(expr: string): HighlightToken[] {
   const tokens: HighlightToken[] = [];
   const pattern =
-    /r#"[\s\S]*?"#|"(?:\\.|[^"\\])*"|\b(?:sms|cellular|webhook|on_router_request_status|on_router_request_body|on_device_request_status|on_device_request_body)\.[A-Za-z0-9_.]+\b|\b[a-z_]+\b(?=\s*\()|\b\d+\b|&&|\|\||==|!=|<=|>=|[<>!(){},]|\b[A-Za-z_][A-Za-z0-9_]*\b|\s+|./g;
+    /r#"[\s\S]*?"#|"(?:\\.|[^"\\])*"|\b(?:sms|cellular|webhook|monitor|on_router_request_status|on_router_request_body|on_device_request_status|on_device_request_body)\.[A-Za-z0-9_.]+\b|\b[a-z_]+\b(?=\s*\()|\b\d+\b|&&|\|\||==|!=|<=|>=|[<>!(){},]|\b[A-Za-z_][A-Za-z0-9_]*\b|\s+|./g;
 
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(expr)) !== null) {
@@ -1534,6 +1715,17 @@ function resolveFieldInContext(
           ctx.kind === "schedule"
             ? `${fieldName} is unavailable in scheduled rules`
             : `${fieldName} is only available in Inbound Webhook rules`,
+      };
+    }
+    if (
+      staticDef.category === "Network Monitor" &&
+      !(ctx.kind === "trigger" && ctx.triggerSource === "network_monitor")
+    ) {
+      return {
+        reason:
+          ctx.kind === "schedule"
+            ? `${fieldName} is unavailable in scheduled rules`
+            : `${fieldName} is only available in Network Monitor rules`,
       };
     }
     return { def: enrichStaticField(staticDef, normSources) };

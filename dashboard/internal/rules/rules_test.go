@@ -430,6 +430,7 @@ func TestEngineDryRunWebhooksSelfMSISDNRateLimitAndAuditRedaction(t *testing.T) 
 		&selfEV,
 		&selfMsg,
 		nil,
+		nil,
 		"",
 		time.Time{},
 	)
@@ -851,6 +852,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 		&evSelf,
 		&msgSelf,
 		nil,
+		nil,
 		"",
 		time.Time{},
 	)
@@ -990,6 +992,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 		&evTimeout,
 		&msgTimeout,
 		nil,
+		nil,
 		"",
 		time.Time{},
 	)
@@ -1013,6 +1016,7 @@ func TestPostSwitchRefreshFailureCachedSelfMSISDNStalledExternalSSHAndFullDebugL
 		ActionConfig{Type: "send_sms", Recipient: "+15550109999", SlotMode: "active_data_slot", Template: "should-not-send"},
 		&evTimeout,
 		&msgFollow,
+		nil,
 		nil,
 		"",
 		time.Time{},

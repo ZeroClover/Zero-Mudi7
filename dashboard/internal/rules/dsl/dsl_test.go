@@ -1023,3 +1023,108 @@ func TestFieldConstraintsParityWithFrontend(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkMonitorDSLContextConstraintsEvalDNFAndLexicalFallback(t *testing.T) {
+	monCtx := ParseContext{
+		Kind:            KindTrigger,
+		TriggerSource:   TriggerSourceNetworkMonitor,
+		OutboundRuleIDs: map[string]struct{}{"secondary_check": {}},
+	}
+
+	// 1. Valid compound DNF expression + deferred active probe short-circuiting
+	expr := `(monitor.rule_id eq "wan_health" and monitor.status eq "offline" and monitor.slot eq 1 and cellular.active_slot eq 1 and cellular.slot2.registered and on_router_request_status.secondary_check ne 204) or (monitor.status eq "degraded" and monitor.latency_ms gt 800)`
+	ast, diag := ParseForContext(expr, monCtx)
+	if diag != nil {
+		t.Fatalf("unexpected diagnostic: %v", diag)
+	}
+	dnf, ok := ToDNF(ast)
+	if !ok || len(dnf.Groups) != 2 {
+		t.Fatalf("expected 2 DNF groups, got ok=%v dnf=%+v", ok, dnf)
+	}
+	canonical, diag := FromDNFForContext(*dnf, monCtx)
+	if diag != nil {
+		t.Fatalf("FromDNFForContext failed: %v", diag)
+	}
+	if _, diag := ParseForContext(canonical, monCtx); diag != nil {
+		t.Fatalf("re-parse canonical failed: %v", diag)
+	}
+
+	probeCalls := 0
+	// Case A: online event short-circuits passively with zero active probes
+	resOnline := Eval(ast, EvalContext{
+		MonitorRuleID:           "wan_health",
+		MonitorStatus:           "online",
+		MonitorSlot:             1,
+		CellularActiveSlot:      1,
+		CellularSlot2Registered: true,
+		ProbeExec: func(string, string) ProbeResponse {
+			probeCalls++
+			return ProbeResponse{StatusCode: 503}
+		},
+	}, expr)
+	if resOnline.Matched || probeCalls != 0 {
+		t.Fatalf("expected online event not to match and invoke 0 probes, matched=%v calls=%d", resOnline.Matched, probeCalls)
+	}
+
+	// Case B: offline Slot 1 event evaluates secondary_check once
+	resOffline := Eval(ast, EvalContext{
+		MonitorRuleID:           "wan_health",
+		MonitorStatus:           "offline",
+		MonitorSlot:             1,
+		CellularActiveSlot:      1,
+		CellularSlot2Registered: true,
+		ProbeExec: func(exec, rid string) ProbeResponse {
+			probeCalls++
+			return ProbeResponse{StatusCode: 503}
+		},
+	}, expr)
+	if !resOffline.Matched || probeCalls != 1 {
+		t.Fatalf("expected offline event to match and invoke 1 probe, matched=%v calls=%d", resOffline.Matched, probeCalls)
+	}
+
+	// Case C: monitor.slot == 0 (unavailable) never matches eq 1 or eq 2
+	slotAST, _ := ParseForContext(`monitor.slot eq 1`, monCtx)
+	if Eval(slotAST, EvalContext{MonitorSlot: 0}, `monitor.slot eq 1`).Matched {
+		t.Fatal("monitor.slot=0 must never match eq 1")
+	}
+
+	// 2. Context scoping & negative constraints
+	for _, tc := range []struct {
+		expr string
+		ctx  ParseContext
+	}{
+		{`monitor.status eq "down"`, monCtx},
+		{`monitor.prev_status eq "bogus"`, monCtx},
+		{`monitor.reason eq "bogus"`, monCtx},
+		{`monitor.slot ne 1`, monCtx},
+		{`monitor.slot eq 3`, monCtx},
+		{`lower(monitor.status) eq "offline"`, monCtx},
+		{`lower(monitor.rule_id) eq "wan_health"`, monCtx},
+		{`sms.body contains "x"`, monCtx},
+		{`webhook.method eq "POST"`, monCtx},
+		{`monitor.status eq "offline"`, ParseContext{Kind: KindTrigger, TriggerSource: TriggerSourceInboundSMS, SkipOutboundIDLookup: true}},
+		{`monitor.status eq "offline"`, ParseContext{Kind: KindTrigger, TriggerSource: TriggerSourceInboundWebhook, SkipOutboundIDLookup: true}},
+		{`monitor.status eq "offline"`, ParseContext{Kind: KindSchedule, SkipOutboundIDLookup: true}},
+	} {
+		if _, d := ParseForContext(tc.expr, tc.ctx); d == nil {
+			t.Fatalf("expected rejection for %q in ctx %+v", tc.expr, tc.ctx)
+		}
+	}
+
+	// 3. AST + Lexical MonitorRuleID extraction (forward, reversed, parens, in/not in, broken suffix)
+	complexExpr := `((monitor.rule_id) eq ("wan_a")) or ("wan_b" != (monitor.rule_id)) or (monitor.rule_id not in {"wan_c", "wan_d"})`
+	astRef, d := ParseForContext(complexExpr, monCtx)
+	if d != nil {
+		t.Fatal(d)
+	}
+	gotAST := ReferencedMonitorRuleIDs(astRef)
+	wantRefs := []string{"wan_a", "wan_b", "wan_c", "wan_d"}
+	if !reflect.DeepEqual(gotAST, wantRefs) {
+		t.Fatalf("ReferencedMonitorRuleIDs = %v, want %v", gotAST, wantRefs)
+	}
+	brokenExpr := complexExpr + ` and monitor.status eq "invalid_enum" @@@`
+	gotLex := ExtractMonitorRuleIDLiteralsLexical(brokenExpr)
+	if !reflect.DeepEqual(gotLex, wantRefs) {
+		t.Fatalf("ExtractMonitorRuleIDLiteralsLexical = %v, want %v", gotLex, wantRefs)
+	}
+}

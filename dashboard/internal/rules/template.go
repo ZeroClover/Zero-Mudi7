@@ -35,6 +35,20 @@ type EventValues struct {
 	ScheduleCron    string `json:"schedule_cron,omitempty"`
 	ScheduleFiredAt string `json:"schedule_fired_at,omitempty"`
 
+	// Network Monitor
+	MonitorRuleID              string `json:"monitor_rule_id,omitempty"`
+	MonitorName                string `json:"monitor_name,omitempty"`
+	MonitorStatus              string `json:"monitor_status,omitempty"`
+	MonitorPrevStatus          string `json:"monitor_prev_status,omitempty"`
+	MonitorReason              string `json:"monitor_reason,omitempty"`
+	MonitorSlot                int    `json:"monitor_slot,omitempty"`
+	MonitorInterface           string `json:"monitor_interface,omitempty"`
+	MonitorConsecutiveFailures int    `json:"monitor_consecutive_failures,omitempty"`
+	MonitorFailedCount         int    `json:"monitor_failed_count,omitempty"`
+	MonitorPassedCount         int    `json:"monitor_passed_count,omitempty"`
+	MonitorLatencyMS           int    `json:"monitor_latency_ms,omitempty"`
+	MonitorPacketLossPct       int    `json:"monitor_packet_loss_pct,omitempty"`
+
 	// Cellular
 	CellularActiveSlot int    `json:"cellular_active_slot"`
 	CellularRAT        string `json:"cellular_rat"`
@@ -102,6 +116,35 @@ func (ev EventValues) lookup(key string) (string, bool) {
 			return ev.ScheduleCron, true
 		case "schedule.fired_at":
 			return ev.ScheduleFiredAt, true
+		}
+	}
+
+	if tt == TriggerTypeNetworkMonitor {
+		switch key {
+		case "monitor.rule_id":
+			return ev.MonitorRuleID, true
+		case "monitor.name":
+			return ev.MonitorName, true
+		case "monitor.status":
+			return ev.MonitorStatus, true
+		case "monitor.prev_status":
+			return ev.MonitorPrevStatus, true
+		case "monitor.reason":
+			return ev.MonitorReason, true
+		case "monitor.slot":
+			return strconv.Itoa(ev.MonitorSlot), true
+		case "monitor.interface":
+			return ev.MonitorInterface, true
+		case "monitor.consecutive_failures":
+			return strconv.Itoa(ev.MonitorConsecutiveFailures), true
+		case "monitor.failed_count":
+			return strconv.Itoa(ev.MonitorFailedCount), true
+		case "monitor.passed_count":
+			return strconv.Itoa(ev.MonitorPassedCount), true
+		case "monitor.latency_ms":
+			return strconv.Itoa(ev.MonitorLatencyMS), true
+		case "monitor.packet_loss_pct":
+			return strconv.Itoa(ev.MonitorPacketLossPct), true
 		}
 	}
 
@@ -209,6 +252,26 @@ func RenderWebhookBody(bodyTemplate string, ev EventValues) string {
 				"schedule": map[string]any{
 					"cron":     ev.ScheduleCron,
 					"fired_at": ev.ScheduleFiredAt,
+				},
+				"cellular": cellularObj,
+				"matches":  matches,
+			}
+		case TriggerTypeNetworkMonitor:
+			payload = map[string]any{
+				"event": "network_monitor_event",
+				"monitor": map[string]any{
+					"rule_id":              ev.MonitorRuleID,
+					"name":                 ev.MonitorName,
+					"status":               ev.MonitorStatus,
+					"prev_status":          ev.MonitorPrevStatus,
+					"reason":               ev.MonitorReason,
+					"slot":                 ev.MonitorSlot,
+					"interface":            ev.MonitorInterface,
+					"consecutive_failures": ev.MonitorConsecutiveFailures,
+					"failed_count":         ev.MonitorFailedCount,
+					"passed_count":         ev.MonitorPassedCount,
+					"latency_ms":           ev.MonitorLatencyMS,
+					"packet_loss_pct":      ev.MonitorPacketLossPct,
 				},
 				"cellular": cellularObj,
 				"matches":  matches,

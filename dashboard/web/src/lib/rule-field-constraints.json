@@ -113,6 +113,80 @@
       "allowed_operators": ["eq", "ne", "starts_with", "!starts_with", "in", "!in"],
       "allow_transforms": false
     },
+    "monitor.rule_id": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "in", "!in"],
+      "allow_transforms": false
+    },
+    "monitor.name": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "contains", "!contains", "in", "!in"],
+      "allow_transforms": false
+    },
+    "monitor.status": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "in", "!in"],
+      "allow_transforms": false,
+      "allowed_string_values": ["online", "degraded", "offline"]
+    },
+    "monitor.prev_status": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "in", "!in"],
+      "allow_transforms": false,
+      "allowed_string_values": ["unknown", "online", "degraded", "offline"]
+    },
+    "monitor.reason": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "in", "!in"],
+      "allow_transforms": false,
+      "allowed_string_values": [
+        "none",
+        "interface_down",
+        "http_failed",
+        "dns_failed",
+        "icmp_failed",
+        "tcp_failed",
+        "high_latency",
+        "packet_loss",
+        "multi_failed"
+      ]
+    },
+    "monitor.slot": {
+      "type": "Int",
+      "allowed_operators": ["eq"],
+      "allow_transforms": false,
+      "allowed_int_values": [1, 2]
+    },
+    "monitor.interface": {
+      "type": "String",
+      "allowed_operators": ["eq", "ne", "in", "!in"],
+      "allow_transforms": false
+    },
+    "monitor.consecutive_failures": {
+      "type": "Int",
+      "allowed_operators": ["gt", "ge", "lt", "le", "eq", "ne"],
+      "allow_transforms": false
+    },
+    "monitor.failed_count": {
+      "type": "Int",
+      "allowed_operators": ["gt", "ge", "lt", "le", "eq", "ne"],
+      "allow_transforms": false
+    },
+    "monitor.passed_count": {
+      "type": "Int",
+      "allowed_operators": ["gt", "ge", "lt", "le", "eq", "ne"],
+      "allow_transforms": false
+    },
+    "monitor.latency_ms": {
+      "type": "Int",
+      "allowed_operators": ["gt", "ge", "lt", "le", "eq", "ne"],
+      "allow_transforms": false
+    },
+    "monitor.packet_loss_pct": {
+      "type": "Int",
+      "allowed_operators": ["gt", "ge", "lt", "le", "eq", "ne"],
+      "allow_transforms": false
+    },
     "cellular.active_slot": {
       "type": "Int",
       "allowed_operators": ["eq"],

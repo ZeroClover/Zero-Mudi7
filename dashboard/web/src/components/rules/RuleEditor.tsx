@@ -32,6 +32,7 @@ import {
   type SchedulePreset,
   type TriggerSource,
 } from "@/lib/rules";
+import type { NetworkMonitorView } from "@/lib/monitors";
 import type { InboundWebhookView, OutboundWebhookView } from "@/lib/webhooks";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -155,6 +156,7 @@ interface RuleEditorProps {
   ruleKind: RuleKind;
   triggerSource: TriggerSource;
   inboundWebhookId: string;
+  networkMonitorId: string;
   schedulePreset: SchedulePreset;
   cronExpression: string;
   cronPreview: CronValidateResult | null;
@@ -175,12 +177,15 @@ interface RuleEditorProps {
   sshCreds: CredentialView[];
   outboundWebhooks: OutboundWebhookView[];
   inboundWebhooks: InboundWebhookView[];
+  monitors: NetworkMonitorView[];
+  stockFailoverEnabled?: boolean;
   simNames?: string[];
   onChangeRuleName: (v: string) => void;
   onChangeRuleEnabled: (v: boolean) => void;
   onChangeRuleKind: (v: RuleKind) => void;
   onChangeTriggerSource: (v: TriggerSource) => void;
   onChangeInboundWebhookId: (v: string) => void;
+  onChangeNetworkMonitorId: (v: string) => void;
   onChangeSchedulePreset: (v: SchedulePreset) => void;
   onChangeCronExpression: (v: string) => void;
   onChangeStopOnMatch: (v: boolean) => void;
@@ -216,6 +221,7 @@ export function RuleEditor({
   ruleKind,
   triggerSource,
   inboundWebhookId,
+  networkMonitorId,
   schedulePreset,
   cronExpression,
   cronPreview,
@@ -236,12 +242,15 @@ export function RuleEditor({
   sshCreds,
   outboundWebhooks,
   inboundWebhooks,
+  monitors,
+  stockFailoverEnabled,
   simNames,
   onChangeRuleName,
   onChangeRuleEnabled,
   onChangeRuleKind,
   onChangeTriggerSource,
   onChangeInboundWebhookId,
+  onChangeNetworkMonitorId,
   onChangeSchedulePreset,
   onChangeCronExpression,
   onChangeStopOnMatch,
@@ -443,7 +452,7 @@ export function RuleEditor({
                   <div>
                     <div className="text-xs font-semibold">Triggered</div>
                     <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      Runs on incoming SMS or inbound webhook calls.
+                      Runs on incoming SMS, inbound webhook calls, or network monitor transitions.
                     </div>
                   </div>
                 </button>
@@ -488,6 +497,11 @@ export function RuleEditor({
                         label: "Inbound Webhook",
                         sublabel: "Triggered by authenticated HTTP calls",
                       },
+                      {
+                        value: "network_monitor",
+                        label: "Network Monitor",
+                        sublabel: "Triggered by monitor health transitions & repeats",
+                      },
                     ]}
                     onChange={(v) => onChangeTriggerSource(v as TriggerSource)}
                   />
@@ -515,6 +529,32 @@ export function RuleEditor({
                         })),
                       ]}
                       onChange={onChangeInboundWebhookId}
+                    />
+                  </div>
+                )}
+
+                {triggerSource === "network_monitor" && (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Network Monitor Binding
+                    </label>
+                    <RuleSelect
+                      value={networkMonitorId}
+                      ariaLabel="Network monitor binding"
+                      options={[
+                        {
+                          value: "",
+                          label: "Any Network Monitor",
+                          sublabel: "Matches events from any enabled Network Monitor",
+                        },
+                        ...monitors.map((m) => ({
+                          value: m.id,
+                          label: m.name,
+                          sublabel: m.rule_id,
+                          badge: m.enabled ? "Enabled" : "Disabled",
+                        })),
+                      ]}
+                      onChange={onChangeNetworkMonitorId}
                     />
                   </div>
                 )}
@@ -643,6 +683,7 @@ export function RuleEditor({
         triggerSource={triggerSource}
         outboundWebhooks={outboundWebhooks}
         inboundWebhooks={inboundWebhooks}
+        monitors={monitors}
         simNames={simNames}
         editorMode={editorMode}
         dnf={dnf}
@@ -767,6 +808,12 @@ export function RuleEditor({
                         <Badge variant="warning" className="gap-1">
                           <AlertTriangle className="h-3 w-3" />
                           Router SIM MSISDN empty — self-loop guard cannot verify empty numbers
+                        </Badge>
+                      )}
+                      {act.type === "switch_sim" && stockFailoverEnabled && (
+                        <Badge variant="warning" className="gap-1">
+                          <AlertTriangle className="h-3 w-3" />
+                          Stock GL.iNet failover enabled — coordinate rules to avoid competing switches
                         </Badge>
                       )}
                     </div>

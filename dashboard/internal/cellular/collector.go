@@ -3,6 +3,7 @@ package cellular
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -15,6 +16,8 @@ import (
 )
 
 const signalHistoryLimit = 120
+
+var errStaleSwitchPoll = errors.New("cellular telemetry invalidated during SIM switch")
 
 const ubusBatchCommand = `
 echo "===MODEM_INFO==="; ubus call cellular.modem info "{}"
@@ -41,23 +44,40 @@ type Collector struct {
 	redactor  *redact.Redactor
 	logger    *slog.Logger
 
-	mu                    sync.RWMutex
-	snapshot              *Snapshot
-	lastFastAt            time.Time
-	lastPollFailed        bool
-	invalidated           bool
-	lastSlot              int
-	lastRAT               string
-	bearerEpoch           uint64
-	failoverLocationID    string
-	switchDispatchTimeout time.Duration
-	history               map[int][]SignalSample
-	qos                   *QoSInfo
-	qosSlot               int
-	esim                  *ESIMStatus
-	esimRefreshing        bool
-	lastESIMAttempt       time.Time
-	switchAuditHook       func(kind string, targetSlot int, targetType int, outcome SwitchOutcome)
+	mu                       sync.RWMutex
+	snapshot                 *Snapshot
+	lastFastAt               time.Time
+	lastPollFailed           bool
+	invalidated              bool
+	lastSlot                 int
+	lastBearerReady          bool
+	snapSeq                  uint64
+	switchEpoch              uint64
+	lastRAT                  string
+	bearerEpoch              uint64
+	failoverLocationID       string
+	switchDispatchTimeout    time.Duration
+	history                  map[int][]SignalSample
+	qos                      *QoSInfo
+	qosSlot                  int
+	esim                     *ESIMStatus
+	esimRefreshing           bool
+	lastESIMAttempt          time.Time
+	switchAuditHook          func(kind string, targetSlot int, targetType int, outcome SwitchOutcome)
+	switchInFlight           int
+	switchReconnecting       int
+	switchLifecycleListeners []func(SwitchLifecycleEvent)
+}
+
+// SwitchLifecycleEvent reports SIM switch start, completion, bearer readiness, or externally observed slot changes.
+type SwitchLifecycleEvent struct {
+	Phase       string // "started" | "completed" | "slot_changed" | "bearer_ready"
+	Kind        string // router.SwitchKindManual | router.SwitchKindSlotType | "external"
+	Slot        int    // observed active data slot (1 or 2; 0 if unconfirmed)
+	PrevSlot    int    // previous active slot if known
+	BearerReady bool   // true iff modem_cpu is up with an assigned IPv4 or IPv6 address
+	OK          bool   // true when Dashboard switch completed successfully
+	Superseded  bool   // true when superseded by a newer switch
 }
 
 // SetSwitchDispatchTimeout overrides the bounded dispatch timeout applied inside WithModemMutex (default 10s).
@@ -103,6 +123,46 @@ func (c *Collector) SetSwitchAuditHook(fn func(kind string, targetSlot int, targ
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.switchAuditHook = fn
+}
+
+// AddSwitchLifecycleListener registers a subscriber for switch start, completion, and external slot changes.
+func (c *Collector) AddSwitchLifecycleListener(fn func(SwitchLifecycleEvent)) {
+	if fn == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.switchLifecycleListeners = append(c.switchLifecycleListeners, fn)
+}
+
+// IsSwitchInFlight reports whether a Dashboard-initiated SIM switch is still running (including completion listeners).
+func (c *Collector) IsSwitchInFlight() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.switchInFlight > 0
+}
+
+// IsSwitchReconnecting reports whether a Dashboard-initiated SIM switch is actively reconnecting
+// prior to its completion snapshot/state handoff.
+func (c *Collector) IsSwitchReconnecting() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.switchReconnecting > 0
+}
+
+func (c *Collector) notifySwitchLifecycle(ev SwitchLifecycleEvent) {
+	c.mu.RLock()
+	listeners := make([]func(SwitchLifecycleEvent), len(c.switchLifecycleListeners))
+	copy(listeners, c.switchLifecycleListeners)
+	c.mu.RUnlock()
+	for _, fn := range listeners {
+		fn(ev)
+	}
+}
+
+func isBearerReady(snap *Snapshot) bool {
+	return snap != nil && snap.Available && snap.Network != nil && snap.Network.Up &&
+		(len(snap.Network.IPv4) > 0 || len(snap.Network.IPv6) > 0)
 }
 
 // Invalidate marks the cellular snapshot stale so the next consumer (e.g. rule evaluator) fetches fresh ubus state.
@@ -249,16 +309,32 @@ func cloneSnapshotLocked(src *Snapshot, gnbBits int) Snapshot {
 
 // PollFast runs the batched ubus probe over SSH, updates cached telemetry & signal history, and emits SSE.
 func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
+	snap, err := c.pollFast(ctx, true)
+	if errors.Is(err, errStaleSwitchPoll) && ctx.Err() == nil {
+		return c.pollFast(ctx, true)
+	}
+	return snap, err
+}
+
+func (c *Collector) pollFast(ctx context.Context, emitExternal bool) (*Snapshot, error) {
 	if c.connector == nil {
 		return nil, router.ErrNoRouterEndpoint
 	}
+	c.mu.RLock()
+	startSwitchEpoch := c.switchEpoch
+	startBearerEpoch := c.bearerEpoch
+	startSnapSeq := c.snapSeq
+	c.mu.RUnlock()
+
 	execCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
 	out, _, err := c.connector.RunCommand(execCtx, ubusBatchCommand, nil)
 	if err != nil {
 		c.mu.Lock()
-		c.lastPollFailed = true
+		if c.switchEpoch == startSwitchEpoch && c.bearerEpoch == startBearerEpoch && c.snapSeq == startSnapSeq {
+			c.lastPollFailed = true
+		}
 		c.mu.Unlock()
 		return nil, err
 	}
@@ -267,7 +343,9 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 	snap, err := ParseFastBatch(rawOut, 24, time.Now().UTC())
 	if err != nil {
 		c.mu.Lock()
-		c.lastPollFailed = true
+		if c.switchEpoch == startSwitchEpoch && c.bearerEpoch == startBearerEpoch && c.snapSeq == startSnapSeq {
+			c.lastPollFailed = true
+		}
 		c.mu.Unlock()
 		return nil, err
 	}
@@ -279,6 +357,12 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 	var needESIM bool
 
 	c.mu.Lock()
+	// Discard any poll whose SSH read began before a SIM switch started or reconnected
+	// so a delayed pre-switch IP reading can never overwrite post-switch telemetry, satisfy EnsureFresh, or emit bearer_ready.
+	if c.switchEpoch != startSwitchEpoch {
+		c.mu.Unlock()
+		return nil, errStaleSwitchPoll
+	}
 	if discoveredLocID != "" {
 		c.failoverLocationID = discoveredLocID
 	}
@@ -346,9 +430,19 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 		needESIM = true
 	}
 
-	c.lastSlot = snap.CurrentSimSlot
+	prevSlot := c.lastSlot
+	prevBearerReady := c.lastBearerReady
+	bearerReadyNow := isBearerReady(snap)
+	inFlight := c.switchInFlight
+	suppressedExternal := emitExternal &&
+		(inFlight > 0 || (c.connector != nil && c.connector.Status().SwitchStatus.State == router.SwitchReconnecting))
+	if !suppressedExternal {
+		c.lastSlot = snap.CurrentSimSlot
+		c.lastBearerReady = bearerReadyNow
+	}
 	c.lastRAT = activeRAT
 	c.snapshot = snap
+	c.snapSeq++
 	c.lastFastAt = time.Now()
 	c.lastPollFailed = false
 	c.invalidated = false
@@ -357,6 +451,26 @@ func (c *Collector) PollFast(ctx context.Context) (*Snapshot, error) {
 
 	if c.broker != nil {
 		c.broker.Publish("cellular.updated", outCopy)
+	}
+	if emitExternal && !suppressedExternal {
+		if prevSlot != 0 && prevSlot != outCopy.CurrentSimSlot {
+			c.notifySwitchLifecycle(SwitchLifecycleEvent{
+				Phase:       "slot_changed",
+				Kind:        "external",
+				Slot:        outCopy.CurrentSimSlot,
+				PrevSlot:    prevSlot,
+				BearerReady: bearerReadyNow,
+			})
+		} else if prevSlot != 0 && !prevBearerReady && bearerReadyNow {
+			c.notifySwitchLifecycle(SwitchLifecycleEvent{
+				Phase:       "bearer_ready",
+				Kind:        "poll_fast",
+				Slot:        outCopy.CurrentSimSlot,
+				PrevSlot:    prevSlot,
+				BearerReady: true,
+				OK:          true,
+			})
+		}
 	}
 
 	if needSlowQoS && c.scheduler != nil {
