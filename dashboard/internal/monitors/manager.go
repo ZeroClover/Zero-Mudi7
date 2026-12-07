@@ -307,7 +307,7 @@ func (m *Manager) applyDeletedLocked(id string) {
 	}
 }
 
-func (m *Manager) resetRuntimeForConfigChangeLocked(rt *monitorRuntime, prevCfg, nextCfg Monitor) {
+func resetRuntimeStatsLocked(rt *monitorRuntime) {
 	rt.configEpoch++
 	rt.status = StatusUnknown
 	rt.baselineStatus = StatusUnknown
@@ -322,6 +322,10 @@ func (m *Manager) resetRuntimeForConfigChangeLocked(rt *monitorRuntime, prevCfg,
 	rt.packetLossPct = 0
 	rt.lastEmittedAt = time.Time{}
 	rt.pendingEvent = nil
+}
+
+func (m *Manager) resetRuntimeForConfigChangeLocked(rt *monitorRuntime, prevCfg, nextCfg Monitor) {
+	resetRuntimeStatsLocked(rt)
 	rt.probes = []ProbeDiagnostic{}
 
 	now := m.nowFn()
@@ -495,21 +499,8 @@ func (m *Manager) enterPostSwitchPhaseBLocked(rt *monitorRuntime, now time.Time)
 }
 
 func (m *Manager) enterSwitchStartedLocked(rt *monitorRuntime) {
-	rt.configEpoch++
+	resetRuntimeStatsLocked(rt)
 	rt.pausedReason = PausedSwitching
-	rt.status = StatusUnknown
-	rt.baselineStatus = StatusUnknown
-	rt.reason = ReasonNone
-	rt.consecutiveFailures = 0
-	rt.consecutiveUnhealthy = 0
-	rt.consecutiveDegradedRecov = 0
-	rt.consecutiveSuccesses = 0
-	rt.failedCount = 0
-	rt.passedCount = 0
-	rt.latencyMS = 0
-	rt.packetLossPct = 0
-	rt.lastEmittedAt = time.Time{}
-	rt.pendingEvent = nil
 	rt.awaitingBearerForGrace = false
 	rt.bearerWaitUntil = time.Time{}
 	rt.graceUntil = time.Time{}
@@ -556,21 +547,8 @@ func (m *Manager) HandleSwitchLifecycle(ev cellular.SwitchLifecycleEvent) {
 			if ev.Superseded {
 				continue
 			}
-			rt.configEpoch++
+			resetRuntimeStatsLocked(rt)
 			rt.pausedReason = ""
-			rt.status = StatusUnknown
-			rt.baselineStatus = StatusUnknown
-			rt.reason = ReasonNone
-			rt.consecutiveFailures = 0
-			rt.consecutiveUnhealthy = 0
-			rt.consecutiveDegradedRecov = 0
-			rt.consecutiveSuccesses = 0
-			rt.failedCount = 0
-			rt.passedCount = 0
-			rt.latencyMS = 0
-			rt.packetLossPct = 0
-			rt.lastEmittedAt = time.Time{}
-			rt.pendingEvent = nil
 			rt.awaitingBearerForGrace = false
 			rt.bearerWaitUntil = time.Time{}
 			rt.graceUntil = time.Time{}
@@ -618,20 +596,7 @@ func (m *Manager) HandleSwitchLifecycle(ev cellular.SwitchLifecycleEvent) {
 				rt.lastSlot = ev.Slot
 				rt.slot = ev.Slot
 			}
-			rt.configEpoch++
-			rt.status = StatusUnknown
-			rt.baselineStatus = StatusUnknown
-			rt.reason = ReasonNone
-			rt.consecutiveFailures = 0
-			rt.consecutiveUnhealthy = 0
-			rt.consecutiveDegradedRecov = 0
-			rt.consecutiveSuccesses = 0
-			rt.failedCount = 0
-			rt.passedCount = 0
-			rt.latencyMS = 0
-			rt.packetLossPct = 0
-			rt.lastEmittedAt = time.Time{}
-			rt.pendingEvent = nil
+			resetRuntimeStatsLocked(rt)
 			if ev.BearerReady {
 				m.enterPostSwitchPhaseBLocked(rt, now)
 			} else {
@@ -681,20 +646,7 @@ func (m *Manager) applyRoundOutcomeLocked(rt *monitorRuntime, startEpoch uint64,
 				// Externally observed slot switch via META
 				rt.lastSlot = exec.Meta.Slot
 				rt.slot = exec.Meta.Slot
-				rt.configEpoch++
-				rt.status = StatusUnknown
-				rt.baselineStatus = StatusUnknown
-				rt.reason = ReasonNone
-				rt.consecutiveFailures = 0
-				rt.consecutiveUnhealthy = 0
-				rt.consecutiveDegradedRecov = 0
-				rt.consecutiveSuccesses = 0
-				rt.failedCount = 0
-				rt.passedCount = 0
-				rt.latencyMS = 0
-				rt.packetLossPct = 0
-				rt.lastEmittedAt = time.Time{}
-				rt.pendingEvent = nil
+				resetRuntimeStatsLocked(rt)
 				bearerReady := exec.Meta.Up && (exec.Meta.IPv4 != "" || exec.Meta.IPv6 != "")
 				if bearerReady {
 					m.enterPostSwitchPhaseBLocked(rt, now)
@@ -1211,6 +1163,13 @@ func (m *Manager) GetView(id string) (*MonitorView, error) {
 
 // GetMonitorMeta implements rules.MonitorLookup for fast UUID -> (rule_id, name) resolution.
 func (m *Manager) GetMonitorMeta(id string) (ruleID, name string, err error) {
+	m.mu.Lock()
+	if rt, ok := m.runtimes[id]; ok {
+		ruleID, name = rt.config.RuleID, rt.config.Name
+		m.mu.Unlock()
+		return ruleID, name, nil
+	}
+	m.mu.Unlock()
 	mon, err := m.store.Get(id)
 	if err != nil {
 		return "", "", err

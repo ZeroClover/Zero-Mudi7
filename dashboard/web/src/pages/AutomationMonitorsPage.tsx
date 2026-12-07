@@ -19,6 +19,7 @@ import {
   formatMonitorReason,
   formatMonitorStatus,
 } from "@/lib/format";
+import { useLiveSelector } from "@/lib/liveStore";
 import {
   createEmptyProbe,
   createMonitor,
@@ -39,19 +40,15 @@ import {
   type ProbeInput,
   type ProbeType,
 } from "@/lib/monitors";
+import { extractConflictRefs } from "@/lib/ui";
 import { makeCopyRuleID, slugifyRuleID } from "@/lib/webhooks";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Select } from "@/components/ui/input";
 import { Switch } from "@/components/ui/table";
-import type { CellularSnapshot } from "./CellularPage";
-
-interface AutomationMonitorsPageProps {
-  cellularSnapshot: CellularSnapshot | null;
-  refreshNonce: number;
-}
 
 function statusBadgeVariant(status: string): "success" | "warning" | "destructive" | "secondary" {
   switch (status) {
@@ -192,10 +189,45 @@ function ProbeDiagRow({ p }: { p: ProbeDiagnostic }) {
   );
 }
 
-export function AutomationMonitorsPage({
-  cellularSnapshot,
-  refreshNonce,
-}: AutomationMonitorsPageProps) {
+function MonitorTestResultBox({
+  label,
+  result,
+  showIcon = false,
+  keyPrefix,
+}: {
+  label: string;
+  result: MonitorTestResult;
+  showIcon?: boolean;
+  keyPrefix: string;
+}) {
+  return (
+    <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          {showIcon && <CheckCircle2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />}
+          <span className="font-semibold">{label}</span>
+          <Badge variant={statusBadgeVariant(result.outcome)}>{formatMonitorStatus(result.outcome)}</Badge>
+          <span>{formatMonitorReason(result.reason)}</span>
+        </div>
+        <span className="font-mono text-[11px] text-slate-500">
+          {result.interface || "default"} · {result.duration_ms} ms
+        </span>
+      </div>
+      {result.message && <p className="text-slate-600 dark:text-slate-400">{result.message}</p>}
+      {result.probes && result.probes.length > 0 && (
+        <div className="grid gap-1.5">
+          {result.probes.map((p) => (
+            <ProbeDiagRow key={`${keyPrefix}-${p.index}-${p.target}`} p={p} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function AutomationMonitorsPage() {
+  const refreshNonce = useLiveSelector((s) => s.monitorsNonce);
+  const stockFailoverEnabled = useLiveSelector((s) => s.failoverEnabled);
   const [monitors, setMonitors] = useState<NetworkMonitorView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -332,15 +364,8 @@ export function AutomationMonitorsPage({
       setEditorOpen(false);
       await load(true);
     } catch (e) {
-      if (e instanceof ApiError) {
-        setEditorError(e.message);
-        const body = e.data as { used_by?: MonitorReference[] } | undefined;
-        if (Array.isArray(body?.used_by)) {
-          setEditorConflictRefs(body.used_by);
-        }
-      } else {
-        setEditorError(e instanceof Error ? e.message : "Failed to save monitor");
-      }
+      setEditorError(e instanceof Error ? e.message : "Failed to save monitor");
+      setEditorConflictRefs(extractConflictRefs<MonitorReference>(e));
     } finally {
       setSaving(false);
     }
@@ -396,15 +421,8 @@ export function AutomationMonitorsPage({
       await deleteMonitor(m.id);
       await load();
     } catch (e) {
-      if (e instanceof ApiError) {
-        setError(e.message);
-        const body = e.data as { used_by?: MonitorReference[] } | undefined;
-        if (Array.isArray(body?.used_by)) {
-          setConflictRefs(body.used_by);
-        }
-      } else {
-        setError(e instanceof Error ? e.message : "Delete failed");
-      }
+      setError(e instanceof ApiError ? e.message : e instanceof Error ? e.message : "Delete failed");
+      setConflictRefs(extractConflictRefs<MonitorReference>(e));
     } finally {
       setBusyID(null);
     }
@@ -433,7 +451,6 @@ export function AutomationMonitorsPage({
   };
 
   const hasTCPProbe = useMemo(() => draft.probes.some((p) => p.type === "tcp"), [draft.probes]);
-  const stockFailoverEnabled = Boolean(cellularSnapshot?.failover?.enable_switch);
   const hasEnabledCellularMonitor = useMemo(
     () => monitors.some((m) => m.enabled && m.config.executor === "router_cellular"),
     [monitors],
@@ -465,8 +482,11 @@ export function AutomationMonitorsPage({
       </div>
 
       {stockFailoverEnabled && hasEnabledCellularMonitor && (
-        <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/35 dark:text-amber-200">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <AlertBanner
+          variant="warning"
+          icon={<AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />}
+          className="items-start gap-2.5 py-3"
+        >
           <div className="space-y-1">
             <div className="font-semibold">
               Stock GL.iNet Cellular Failover (NOD / kmwan) is currently enabled
@@ -477,32 +497,34 @@ export function AutomationMonitorsPage({
               failover in Cellular Settings. Dashboard never modifies router failover config automatically.
             </p>
           </div>
-        </div>
+        </AlertBanner>
       )}
 
-      <div className="flex items-start gap-2.5 rounded-lg border border-blue-200/80 bg-blue-50/70 px-4 py-2.5 text-xs text-blue-900 dark:border-blue-500/30 dark:bg-blue-950/30 dark:text-blue-200">
-        <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-        <p>
-          <strong>SSH Topology Requirement:</strong> Probes run inside an active Dashboard → Mudi 7 SSH session. If
-          the Dashboard connects solely over cellular WAN or Tailscale, a full cellular outage causes SSH disconnect (
-          <code>router_unreachable</code>) rather than triggering SIM switch rules; use a LAN or out-of-band management
-          path for cellular failover.
-        </p>
-      </div>
+      <AlertBanner
+        variant="info"
+        icon={<Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />}
+        className="items-start gap-2.5"
+      >
+        <strong>SSH Topology Requirement:</strong> Probes run inside an active Dashboard → Mudi 7 SSH session. If
+        the Dashboard connects solely over cellular WAN or Tailscale, a full cellular outage causes SSH disconnect (
+        <code>router_unreachable</code>) rather than triggering SIM switch rules; use a LAN or out-of-band management
+        path for cellular failover.
+      </AlertBanner>
 
       {(error || loadError) && (
-        <div className="space-y-1.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300">
-          <div className="flex items-center gap-2 font-medium">
-            <ShieldAlert className="h-4 w-4 shrink-0" />
-            <span>{error || loadError}</span>
+        <AlertBanner
+          icon={<ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />}
+          className="items-start py-3"
+        >
+          <div className="space-y-1">
+            <div className="font-medium">{error || loadError}</div>
+            {error && conflictRefs.length > 0 && (
+              <div className="text-[11px]">
+                Referenced by: {conflictRefs.map((ref) => `${ref.name} (${ref.usage})`).join(", ")}
+              </div>
+            )}
           </div>
-          {error && conflictRefs.length > 0 && (
-            <div className="pl-6 text-[11px]">
-              Referenced by:{" "}
-              {conflictRefs.map((ref) => `${ref.name} (${ref.usage})`).join(", ")}
-            </div>
-          )}
-        </div>
+        </AlertBanner>
       )}
 
       {loading ? (
@@ -641,29 +663,7 @@ export function AutomationMonitorsPage({
                   )}
 
                   {testRes && (
-                    <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <CheckCircle2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                          <span className="font-semibold">On-Demand Test Result:</span>
-                          <Badge variant={statusBadgeVariant(testRes.outcome)}>
-                            {formatMonitorStatus(testRes.outcome)}
-                          </Badge>
-                          <span>{formatMonitorReason(testRes.reason)}</span>
-                        </div>
-                        <span className="font-mono text-[11px] text-slate-500">
-                          {testRes.interface || "default"} · {testRes.duration_ms} ms
-                        </span>
-                      </div>
-                      {testRes.message && <p className="text-slate-600 dark:text-slate-400">{testRes.message}</p>}
-                      {testRes.probes && testRes.probes.length > 0 && (
-                        <div className="grid gap-1.5">
-                          {testRes.probes.map((p) => (
-                            <ProbeDiagRow key={`test-${p.index}-${p.target}`} p={p} />
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                    <MonitorTestResultBox label="On-Demand Test Result:" result={testRes} showIcon keyPrefix="test" />
                   )}
                 </CardContent>
               </Card>
@@ -708,15 +708,16 @@ export function AutomationMonitorsPage({
           </div>
 
           {editorError && (
-            <div className="space-y-1 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300">
-              <div>{editorError}</div>
-              {editorConflictRefs.length > 0 && (
-                <div className="text-[11px]">
-                  Referenced by:{" "}
-                  {editorConflictRefs.map((ref) => `${ref.name} (${ref.usage})`).join(", ")}
-                </div>
-              )}
-            </div>
+            <AlertBanner className="rounded-md px-3 py-2">
+              <div className="space-y-1">
+                <div>{editorError}</div>
+                {editorConflictRefs.length > 0 && (
+                  <div className="text-[11px]">
+                    Referenced by: {editorConflictRefs.map((ref) => `${ref.name} (${ref.usage})`).join(", ")}
+                  </div>
+                )}
+              </div>
+            </AlertBanner>
           )}
 
           <div className="grid gap-3 md:grid-cols-2">
@@ -830,25 +831,27 @@ export function AutomationMonitorsPage({
           </div>
 
           {stockFailoverEnabled && draft.enabled && draft.executor === "router_cellular" && (
-            <div className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/35 dark:text-amber-200">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <p>
-                <strong>Stock Cellular Failover Enabled:</strong> <code>cellular.failover_enabled</code> is{" "}
-                <code>true</code> on Mudi 7. Coordinate failover thresholds with stock firmware or disable stock
-                failover in Cellular Settings to avoid competing SIM switches.
-              </p>
-            </div>
+            <AlertBanner
+              variant="warning"
+              icon={<AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />}
+              className="items-start rounded-md px-3 py-2"
+            >
+              <strong>Stock Cellular Failover Enabled:</strong> <code>cellular.failover_enabled</code> is{" "}
+              <code>true</code> on Mudi 7. Coordinate failover thresholds with stock firmware or disable stock
+              failover in Cellular Settings to avoid competing SIM switches.
+            </AlertBanner>
           )}
 
           {hasTCPProbe && (
-            <div className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/35 dark:text-amber-200">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <p>
-                <strong>TCP Probe L4 Notice:</strong> TCP only checks L4 <code>SYN-ACK</code> handshake and cannot
-                detect carrier L7 DPI quota-exhaustion redirects or captive portals. Do not pair <code>tcp</code> with{" "}
-                <code>http</code> under <code>any_pass</code> if you expect HTTP failures to trigger SIM failover.
-              </p>
-            </div>
+            <AlertBanner
+              variant="warning"
+              icon={<AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />}
+              className="items-start rounded-md px-3 py-2"
+            >
+              <strong>TCP Probe L4 Notice:</strong> TCP only checks L4 <code>SYN-ACK</code> handshake and cannot
+              detect carrier L7 DPI quota-exhaustion redirects or captive portals. Do not pair <code>tcp</code> with{" "}
+              <code>http</code> under <code>any_pass</code> if you expect HTTP failures to trigger SIM failover.
+            </AlertBanner>
           )}
 
           <div className="space-y-2">
@@ -1036,28 +1039,7 @@ export function AutomationMonitorsPage({
           </div>
 
           {draftTestResult && (
-            <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold">Draft Test:</span>
-                  <Badge variant={statusBadgeVariant(draftTestResult.outcome)}>
-                    {formatMonitorStatus(draftTestResult.outcome)}
-                  </Badge>
-                  <span>{formatMonitorReason(draftTestResult.reason)}</span>
-                </div>
-                <span className="font-mono text-[11px] text-slate-500">
-                  {draftTestResult.interface || "default"} · {draftTestResult.duration_ms} ms
-                </span>
-              </div>
-              {draftTestResult.message && <p>{draftTestResult.message}</p>}
-              {draftTestResult.probes && (
-                <div className="grid gap-1.5">
-                  {draftTestResult.probes.map((p) => (
-                    <ProbeDiagRow key={`draft-test-${p.index}-${p.target}`} p={p} />
-                  ))}
-                </div>
-              )}
-            </div>
+            <MonitorTestResultBox label="Draft Test:" result={draftTestResult} keyPrefix="draft-test" />
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
@@ -1086,11 +1068,7 @@ export function AutomationMonitorsPage({
         maxWidthClass="max-w-md"
       >
         <div className="space-y-3 text-xs">
-          {dupError && (
-            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300">
-              {dupError}
-            </div>
-          )}
+          {dupError && <AlertBanner className="rounded-md px-3 py-2">{dupError}</AlertBanner>}
           <label className="block space-y-1">
             <span className="font-medium">Name</span>
             <Input value={dupName} onChange={(e) => setDupName(e.target.value)} />

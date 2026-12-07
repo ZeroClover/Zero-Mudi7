@@ -8,33 +8,35 @@ import (
 
 const radioSentinel = -32768
 
-// FlexInt decodes a JSON number or numeric string (firmware emits slot as "2" in network info vs 2 elsewhere).
-type FlexInt int
-
-func (f *FlexInt) UnmarshalJSON(data []byte) error {
+func parseFlexInt64(data []byte) (int64, error) {
 	s := strings.TrimSpace(string(data))
 	if s == "" || s == "null" || s == `""` {
-		*f = 0
-		return nil
+		return 0, nil
 	}
 	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
 		var str string
 		if err := json.Unmarshal(data, &str); err != nil {
-			return err
+			return 0, err
 		}
-		if strings.TrimSpace(str) == "" {
-			*f = 0
-			return nil
+		str = strings.TrimSpace(str)
+		if str == "" {
+			return 0, nil
 		}
-		v, err := strconv.Atoi(strings.TrimSpace(str))
-		if err != nil {
-			return err
-		}
-		*f = FlexInt(v)
-		return nil
+		return strconv.ParseInt(str, 10, 64)
 	}
-	var v int
+	var v int64
 	if err := json.Unmarshal(data, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// FlexInt decodes a JSON number or numeric string (firmware emits slot as "2" in network info vs 2 elsewhere).
+type FlexInt int
+
+func (f *FlexInt) UnmarshalJSON(data []byte) error {
+	v, err := parseFlexInt64(data)
+	if err != nil {
 		return err
 	}
 	*f = FlexInt(v)
@@ -45,29 +47,8 @@ func (f *FlexInt) UnmarshalJSON(data []byte) error {
 type FlexInt64 int64
 
 func (f *FlexInt64) UnmarshalJSON(data []byte) error {
-	s := strings.TrimSpace(string(data))
-	if s == "" || s == "null" || s == `""` {
-		*f = 0
-		return nil
-	}
-	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
-		var str string
-		if err := json.Unmarshal(data, &str); err != nil {
-			return err
-		}
-		if strings.TrimSpace(str) == "" {
-			*f = 0
-			return nil
-		}
-		v, err := strconv.ParseInt(strings.TrimSpace(str), 10, 64)
-		if err != nil {
-			return err
-		}
-		*f = FlexInt64(v)
-		return nil
-	}
-	var v int64
-	if err := json.Unmarshal(data, &v); err != nil {
+	v, err := parseFlexInt64(data)
+	if err != nil {
 		return err
 	}
 	*f = FlexInt64(v)

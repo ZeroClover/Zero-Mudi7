@@ -1,7 +1,9 @@
 package sms
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"path"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"zero-mudi7/dashboard/internal/cellular"
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/events"
 	"zero-mudi7/dashboard/internal/redact"
 	"zero-mudi7/dashboard/internal/router"
@@ -45,14 +48,17 @@ type Syncer struct {
 	pollInterval time.Duration
 	maxSMSAge    time.Duration
 
+	syncMu sync.Mutex
+
 	mu                       sync.Mutex
 	seen                     map[fileKey]fileStat
+	backfillDoneCached       bool
 	initialInventoryCaptured bool
 	pendingBackfill          map[string]struct{}
 	sweptStage               bool
 	wakeCh                   chan struct{}
-	onFreshIn   func(context.Context, Message)
-	onStaleIn   func(context.Context, Message)
+	onFreshIn                func(context.Context, Message)
+	onStaleIn                func(context.Context, Message)
 }
 
 // NewSyncer constructs an SMS spool Syncer.
@@ -121,14 +127,23 @@ func (s *Syncer) Start(ctx context.Context) {
 	}()
 }
 
+const (
+	smsReadBatchSize   = 50
+	smsBatchMarker     = "===SMS_BATCH_FILE=== "
+	smsBatchReadScript = `while IFS= read -r p; do [ -n "$p" ] || continue; if [ -f "$p" ]; then sz=$(/bin/stat -c '%s' "$p" 2>/dev/null) || sz=-1; printf '===SMS_BATCH_FILE=== %s %s\n' "$p" "$sz"; if [ "$sz" -gt 0 ] 2>/dev/null; then cat "$p"; printf '\n'; fi; else printf '===SMS_BATCH_FILE=== %s -1\n' "$p"; fi; done`
+)
+
 // SyncOnce executes a single incremental spool synchronization pass.
 func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if s.connector == nil {
 		return router.ErrNoRouterEndpoint
 	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 
 	s.mu.Lock()
 	needSweep := !s.sweptStage
+	backfillDone := s.backfillDoneCached
 	s.mu.Unlock()
 	if needSweep {
 		sweepCmd := `[ ! -d /etc/spool/sms/.staging ] || rm -f /etc/spool/sms/.staging/dash_*`
@@ -152,17 +167,21 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 
 	routerNow, routerLoc, entries := parseInventoryOutput(string(out))
 
-	backfillDone, err := s.store.IsInitialBackfillDone()
-	if err != nil {
-		return err
+	if !backfillDone {
+		backfillDone, err = s.store.IsInitialBackfillDone()
+		if err != nil {
+			return err
+		}
+		if backfillDone {
+			s.mu.Lock()
+			s.backfillDoneCached = true
+			s.mu.Unlock()
+		}
 	}
 
-	simNames := map[int]string{}
+	var simNames map[int]string
 	if s.cellular != nil {
-		snap := s.cellular.CurrentSnapshot(24)
-		for _, sl := range snap.Slots {
-			simNames[sl.Slot] = sl.FriendlyName
-		}
+		simNames = s.cellular.SlotNames()
 	}
 
 	s.mu.Lock()
@@ -180,18 +199,17 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			}
 		}
 	}
-	s.mu.Unlock()
 
-	var anyUpdates bool
-	var freshQueue []Message
-	var staleQueue []Message
-
+	type pendingEntry struct {
+		ent               spoolEntry
+		key               fileKey
+		fullPath          string
+		isPendingBackfill bool
+	}
+	var toRead []pendingEntry
 	for _, ent := range entries {
 		key := fileKey{dir: ent.dir, name: ent.name}
-		s.mu.Lock()
 		prev, known := s.seen[key]
-		_, isPendingBackfill := s.pendingBackfill[ent.name]
-		s.mu.Unlock()
 		if known && prev.size == ent.size && prev.mtime == ent.mtime {
 			continue
 		}
@@ -199,130 +217,202 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			if s.logger != nil {
 				s.logger.Debug("skipping empty sms spool file", "spool_dir", ent.dir)
 			}
-			s.mu.Lock()
 			s.seen[key] = fileStat{size: ent.size, mtime: ent.mtime}
 			delete(s.pendingBackfill, ent.name)
+			continue
+		}
+		_, isPending := s.pendingBackfill[ent.name]
+		toRead = append(toRead, pendingEntry{
+			ent:               ent,
+			key:               key,
+			fullPath:          path.Join(spoolRoot, ent.dir, ent.name),
+			isPendingBackfill: isPending,
+		})
+	}
+	s.mu.Unlock()
+
+	type parsedItem struct {
+		item   pendingEntry
+		parsed *ParsedSpoolMessage
+	}
+	var ready []parsedItem
+
+	markPendingIfBackfill := func(item pendingEntry) {
+		if !backfillDone && (firstBackfillPass || item.isPendingBackfill) {
+			s.mu.Lock()
+			s.pendingBackfill[item.ent.name] = struct{}{}
 			s.mu.Unlock()
-			continue
 		}
+	}
 
-		// Read exact file over SSH and verify read byte count matches reported size
-		fullPath := path.Join(spoolRoot, ent.dir, ent.name)
-		rawBytes, _, err := s.connector.RunCommand(ctx, "cat "+posixQuote(fullPath), nil)
-		if err != nil {
-			if !backfillDone && (firstBackfillPass || isPendingBackfill) {
-				s.mu.Lock()
-				s.pendingBackfill[ent.name] = struct{}{}
-				s.mu.Unlock()
-			}
-			continue
+	processRaw := func(item pendingEntry, rawBytes []byte, readOK bool) {
+		if !readOK {
+			markPendingIfBackfill(item)
+			return
 		}
-		if len(rawBytes) != ent.size {
-			if !backfillDone && (firstBackfillPass || isPendingBackfill) {
-				s.mu.Lock()
-				s.pendingBackfill[ent.name] = struct{}{}
-				s.mu.Unlock()
-			}
+		if len(rawBytes) != item.ent.size {
+			markPendingIfBackfill(item)
 			if s.logger != nil {
-				s.logger.Warn("discarding partial sms spool read", "spool_dir", ent.dir, "expected_bytes", ent.size, "actual_bytes", len(rawBytes))
+				s.logger.Warn("discarding partial sms spool read", "spool_dir", item.ent.dir, "expected_bytes", item.ent.size, "actual_bytes", len(rawBytes))
 			}
-			continue
+			return
 		}
-
-		parsed, err := ParseSpoolFile(rawBytes, ent.dir, ent.name, routerLoc)
-		if err != nil {
-			// Full file bytes were read cleanly, so a parse failure is permanent for this size/mtime:
-			// record seen + remove from pendingBackfill so one corrupt file never stalls onboarding forever.
+		parsed, parseErr := ParseSpoolFile(rawBytes, item.ent.dir, item.ent.name, routerLoc)
+		if parseErr != nil {
 			if s.logger != nil {
-				s.logger.Warn("failed to parse sms spool file", "spool_dir", ent.dir, "error", err)
+				s.logger.Warn("failed to parse sms spool file", "spool_dir", item.ent.dir, "error", parseErr)
 			}
 			s.mu.Lock()
-			s.seen[key] = fileStat{size: ent.size, mtime: ent.mtime}
-			delete(s.pendingBackfill, ent.name)
+			s.seen[item.key] = fileStat{size: item.ent.size, mtime: item.ent.mtime}
+			delete(s.pendingBackfill, item.ent.name)
 			s.mu.Unlock()
-			continue
+			return
 		}
+		ready = append(ready, parsedItem{item: item, parsed: parsed})
+	}
 
-		registerPhoneSecret(s.redactor, parsed.Sender, parsed.Recipient)
-
-		simName := simNames[parsed.Slot]
-		if parsed.Direction == "inbound" {
-			isInitialEntry := !backfillDone && (firstBackfillPass || isPendingBackfill)
-			isStale := isInitialEntry || !parsed.TimestampParsed || routerNow.Sub(parsed.ReceivedAtUTC) > s.maxSMSAge
-			skipReason := ""
-			if isInitialEntry {
-				skipReason = "backfill"
-			} else if isStale {
-				skipReason = "skipped_stale"
+	if len(toRead) == 1 {
+		item := toRead[0]
+		rawBytes, _, rErr := s.connector.RunCommand(ctx, "cat "+posixQuote(item.fullPath), nil)
+		processRaw(item, rawBytes, rErr == nil)
+	} else if len(toRead) > 1 {
+		for start := 0; start < len(toRead); start += smsReadBatchSize {
+			end := start + smsReadBatchSize
+			if end > len(toRead) {
+				end = len(toRead)
 			}
-			msg := Message{
-				ID:                   uuid.NewString(),
-				Direction:            "inbound",
-				Slot:                 parsed.Slot,
-				SimName:              simName,
-				Sender:               parsed.Sender,
-				SenderTOA:            parsed.SenderTOA,
-				Body:                 parsed.Body,
-				SpoolDir:             parsed.SpoolDir,
-				SpoolBasename:        parsed.SpoolBasename,
-				ContentHash:          parsed.ContentHash,
-				Status:               parsed.Status,
-				IsRead:               parsed.SpoolDir == "storage",
-				RouterTimestamp:      parsed.RouterTimestamp,
-				ReceivedAt:           parsed.ReceivedAtUTC.Format(time.RFC3339),
-				AutomationEvaluated:  isStale,
-				AutomationSkipReason: skipReason,
+			chunk := toRead[start:end]
+			paths := make([]string, len(chunk))
+			for i, item := range chunk {
+				paths[i] = item.fullPath
 			}
-			inserted, saved, err := s.store.UpsertInbound(msg)
-			if err != nil {
-				if isInitialEntry {
-					s.mu.Lock()
-					s.pendingBackfill[ent.name] = struct{}{}
-					s.mu.Unlock()
+			batchFiles := s.readSpoolBatch(ctx, paths)
+			for _, item := range chunk {
+				if rawBytes, ok := batchFiles[item.fullPath]; ok {
+					processRaw(item, rawBytes, true)
+					continue
 				}
-				continue
-			}
-			anyUpdates = true
-			if inserted && saved != nil {
-				if s.logger != nil {
-					s.logger.Info("ingested inbound sms", "sms_id", saved.ID, "slot", saved.Slot, "spool_dir", saved.SpoolDir, "stale", isStale, "skip_reason", skipReason)
-				}
-				if !isStale {
-					freshQueue = append(freshQueue, *saved)
-				} else if !isInitialEntry && skipReason == "skipped_stale" {
-					staleQueue = append(staleQueue, *saved)
-				}
-			}
-		} else {
-			msg := Message{
-				ID:              uuid.NewString(),
-				Direction:       "outbound",
-				Slot:            parsed.Slot,
-				SimName:         simName,
-				Recipient:       parsed.Recipient,
-				RecipientTOA:    parsed.RecipientTOA,
-				Body:            parsed.Body,
-				SpoolDir:        parsed.SpoolDir,
-				SpoolBasename:   parsed.SpoolBasename,
-				ContentHash:     parsed.ContentHash,
-				Status:          parsed.Status,
-				IsRead:          true,
-				RouterTimestamp: parsed.RouterTimestamp,
-				ReceivedAt:      parsed.ReceivedAtUTC.Format(time.RFC3339),
-			}
-			changed, savedOut, err := s.store.UpsertOutboundFromSpool(msg)
-			if err == nil && changed {
-				anyUpdates = true
-				if s.logger != nil && savedOut != nil {
-					s.logger.Info("updated outbound sms spool state", "sms_id", savedOut.ID, "slot", savedOut.Slot, "spool_dir", savedOut.SpoolDir, "status", savedOut.Status)
-				}
+				// Missing/drifted file in batch: fall back to individual cat to preserve exact partial/error semantics.
+				rawBytes, _, rErr := s.connector.RunCommand(ctx, "cat "+posixQuote(item.fullPath), nil)
+				processRaw(item, rawBytes, rErr == nil)
 			}
 		}
+	}
 
-		s.mu.Lock()
-		s.seen[key] = fileStat{size: ent.size, mtime: ent.mtime}
-		delete(s.pendingBackfill, ent.name)
-		s.mu.Unlock()
+	var anyUpdates bool
+	var freshQueue []Message
+	var staleQueue []Message
+	var phoneSecrets []string
+
+	if len(ready) > 0 {
+		type committedEntry struct {
+			key  fileKey
+			stat fileStat
+			name string
+		}
+		var committed []committedEntry
+		_ = s.store.WithTx(func(tx *sql.Tx) error {
+			for _, pi := range ready {
+				item := pi.item
+				parsed := pi.parsed
+				if parsed.Sender != "" {
+					phoneSecrets = append(phoneSecrets, parsed.Sender)
+				}
+				if parsed.Recipient != "" {
+					phoneSecrets = append(phoneSecrets, parsed.Recipient)
+				}
+				simName := simNames[parsed.Slot]
+				if parsed.Direction == "inbound" {
+					isInitialEntry := !backfillDone && (firstBackfillPass || item.isPendingBackfill)
+					isStale := isInitialEntry || !parsed.TimestampParsed || routerNow.Sub(parsed.ReceivedAtUTC) > s.maxSMSAge
+					skipReason := ""
+					if isInitialEntry {
+						skipReason = "backfill"
+					} else if isStale {
+						skipReason = "skipped_stale"
+					}
+					msg := Message{
+						ID:                   uuid.NewString(),
+						Direction:            "inbound",
+						Slot:                 parsed.Slot,
+						SimName:              simName,
+						Sender:               parsed.Sender,
+						SenderTOA:            parsed.SenderTOA,
+						Body:                 parsed.Body,
+						SpoolDir:             parsed.SpoolDir,
+						SpoolBasename:        parsed.SpoolBasename,
+						ContentHash:          parsed.ContentHash,
+						Status:               parsed.Status,
+						IsRead:               parsed.SpoolDir == "storage",
+						RouterTimestamp:      parsed.RouterTimestamp,
+						ReceivedAt:           parsed.ReceivedAtUTC.Format(time.RFC3339),
+						AutomationEvaluated:  isStale,
+						AutomationSkipReason: skipReason,
+					}
+					inserted, changed, saved, uErr := s.store.UpsertInboundTx(tx, msg)
+					if uErr != nil {
+						if isInitialEntry {
+							markPendingIfBackfill(item)
+						}
+						continue
+					}
+					if inserted || changed {
+						anyUpdates = true
+					}
+					if inserted && saved != nil {
+						if s.logger != nil {
+							s.logger.Info("ingested inbound sms", "sms_id", saved.ID, "slot", saved.Slot, "spool_dir", saved.SpoolDir, "stale", isStale, "skip_reason", skipReason)
+						}
+						if !isStale {
+							freshQueue = append(freshQueue, *saved)
+						} else if !isInitialEntry && skipReason == "skipped_stale" {
+							staleQueue = append(staleQueue, *saved)
+						}
+					}
+				} else {
+					msg := Message{
+						ID:              uuid.NewString(),
+						Direction:       "outbound",
+						Slot:            parsed.Slot,
+						SimName:         simName,
+						Recipient:       parsed.Recipient,
+						RecipientTOA:    parsed.RecipientTOA,
+						Body:            parsed.Body,
+						SpoolDir:        parsed.SpoolDir,
+						SpoolBasename:   parsed.SpoolBasename,
+						ContentHash:     parsed.ContentHash,
+						Status:          parsed.Status,
+						IsRead:          true,
+						RouterTimestamp: parsed.RouterTimestamp,
+						ReceivedAt:      parsed.ReceivedAtUTC.Format(time.RFC3339),
+					}
+					changed, savedOut, uErr := s.store.UpsertOutboundFromSpoolTx(tx, msg)
+					if uErr == nil && changed {
+						anyUpdates = true
+						if s.logger != nil && savedOut != nil {
+							s.logger.Info("updated outbound sms spool state", "sms_id", savedOut.ID, "slot", savedOut.Slot, "spool_dir", savedOut.SpoolDir, "status", savedOut.Status)
+						}
+					}
+				}
+				committed = append(committed, committedEntry{
+					key:  item.key,
+					stat: fileStat{size: item.ent.size, mtime: item.ent.mtime},
+					name: item.ent.name,
+				})
+			}
+			return nil
+		})
+		if len(phoneSecrets) > 0 {
+			registerPhoneSecret(s.redactor, phoneSecrets...)
+		}
+		if len(committed) > 0 {
+			s.mu.Lock()
+			for _, c := range committed {
+				s.seen[c.key] = c.stat
+				delete(s.pendingBackfill, c.name)
+			}
+			s.mu.Unlock()
+		}
 	}
 
 	if !backfillDone {
@@ -331,7 +421,11 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		pendingCount := len(s.pendingBackfill)
 		s.mu.Unlock()
 		if pendingCount == 0 {
-			_ = s.store.MarkInitialBackfillDone()
+			if err := s.store.MarkInitialBackfillDone(); err == nil {
+				s.mu.Lock()
+				s.backfillDoneCached = true
+				s.mu.Unlock()
+			}
 			if s.logger != nil {
 				s.logger.Info("completed initial sms spool backfill", "entries", len(entries))
 			}
@@ -354,6 +448,61 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (s *Syncer) readSpoolBatch(ctx context.Context, paths []string) map[string][]byte {
+	var stdinBuf bytes.Buffer
+	for _, p := range paths {
+		stdinBuf.WriteString(p)
+		stdinBuf.WriteByte('\n')
+	}
+	out, _, err := s.connector.RunCommand(ctx, smsBatchReadScript, &stdinBuf)
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	return parseSpoolBatchOutput(out)
+}
+
+func parseSpoolBatchOutput(raw []byte) map[string][]byte {
+	res := make(map[string][]byte)
+	marker := []byte(smsBatchMarker)
+	pos := 0
+	for pos < len(raw) {
+		if !bytes.HasPrefix(raw[pos:], marker) {
+			return res
+		}
+		nl := bytes.IndexByte(raw[pos:], '\n')
+		if nl < 0 {
+			return res
+		}
+		header := string(raw[pos+len(marker) : pos+nl])
+		pos += nl + 1
+		sp := strings.LastIndexByte(header, ' ')
+		if sp <= 0 {
+			return res
+		}
+		p := header[:sp]
+		sz, err := strconv.Atoi(header[sp+1:])
+		if err != nil || sz < 0 {
+			continue
+		}
+		if sz == 0 {
+			res[p] = []byte{}
+			continue
+		}
+		if pos+sz > len(raw) {
+			return res
+		}
+		data := append([]byte(nil), raw[pos:pos+sz]...)
+		pos += sz
+		if pos < len(raw) && raw[pos] == '\n' {
+			pos++
+		} else {
+			return res
+		}
+		res[p] = data
+	}
+	return res
 }
 
 // DeleteFromRouterSpool removes the physical spool file matching dir/basename on the router.
@@ -495,6 +644,4 @@ func isIgnoredSpoolFile(name string) bool {
 		strings.HasSuffix(lower, ".tmp")
 }
 
-func posixQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+func posixQuote(s string) string { return common.PosixQuote(s) }

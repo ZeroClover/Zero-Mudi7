@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/redact"
 )
@@ -318,6 +319,15 @@ func (s *Service) Update(id string, req SaveRequest) (*CredentialView, error) {
 	return s.Get(id)
 }
 
+// GetTypeAndName returns a credential's name and type without scanning references.
+func (s *Service) GetTypeAndName(id string) (name, credType string, err error) {
+	err = s.db.QueryRow(`SELECT name, type FROM credentials WHERE id = ?`, id).Scan(&name, &credType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	return name, credType, err
+}
+
 // Delete removes an SSH credential unless referenced by router_endpoints or automation_rules external_ssh actions.
 func (s *Service) Delete(id string) error {
 	s.mu.RLock()
@@ -328,15 +338,12 @@ func (s *Service) Delete(id string) error {
 		defer m.Unlock()
 	}
 
-	if _, err := s.Get(id); err != nil {
-		return err
-	}
-	refs, err := s.referencesFor(id)
+	existing, err := s.Get(id)
 	if err != nil {
 		return err
 	}
-	if len(refs) > 0 {
-		return &ConflictError{UsedBy: refs}
+	if len(existing.UsedBy) > 0 {
+		return &ConflictError{UsedBy: existing.UsedBy}
 	}
 	res, err := s.db.Exec(`DELETE FROM credentials WHERE id = ? AND type = 'ssh'`, id)
 	if err != nil {
@@ -528,19 +535,7 @@ func (s *Service) buildSSHMaterialized(req SaveRequest, src *DecryptedCredential
 }
 
 func applySecretField(existing string, input *SecretInput) string {
-	if input == nil {
-		return existing
-	}
-	switch input.Mode {
-	case "", ModeInherit:
-		return existing
-	case ModeReplace:
-		return input.Value
-	case ModeClear:
-		return ""
-	default:
-		return existing
-	}
+	return common.ApplySecretField(existing, input)
 }
 
 func (s *Service) allReferences() (map[string][]Reference, error) {

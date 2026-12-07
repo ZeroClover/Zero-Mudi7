@@ -116,226 +116,53 @@ var (
 		AllowTransforms: false,
 	}
 
+	eqNeInOps       = []string{"eq", "ne", "in", "!in"}
+	eqNeContainsOps = []string{"eq", "ne", "contains", "!contains", "in", "!in"}
+	intCmpOps       = []string{"gt", "ge", "lt", "le", "eq", "ne"}
+	slotEnum        = []int64{1, 2}
+
 	staticFieldConstraints = map[string]FieldConstraint{
 		// Inbound SMS fields
-		"sms.body": {
-			Category:        "sms",
-			Type:            TypeString,
-			AllowedOps:      fullStringOps,
-			AllowTransforms: true,
-		},
-		"sms.sender": {
-			Category:        "sms",
-			Type:            TypeString,
-			AllowedOps:      fullStringOps,
-			AllowTransforms: true,
-		},
-		"sms.sender.toa": {
-			Category:        "sms",
-			Type:            TypeString,
-			AllowedOps:      []string{"eq", "ne", "in", "!in"},
-			AllowTransforms: false,
-		},
-		"sms.slot": {
-			Category:         "sms",
-			Type:             TypeInt,
-			AllowedOps:       []string{"eq"},
-			AllowTransforms:  false,
-			AllowedIntValues: []int64{1, 2},
-		},
-		"sms.sim_name": {
-			Category:        "sms",
-			Type:            TypeString,
-			AllowedOps:      []string{"eq", "ne", "contains", "!contains", "in", "!in"},
-			AllowTransforms: false,
-		},
-		"sms.length": {
-			Category:        "sms",
-			Type:            TypeInt,
-			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
-			AllowTransforms: false,
-		},
+		"sms.body":       {Category: "sms", Type: TypeString, AllowedOps: fullStringOps, AllowTransforms: true},
+		"sms.sender":     {Category: "sms", Type: TypeString, AllowedOps: fullStringOps, AllowTransforms: true},
+		"sms.sender.toa": {Category: "sms", Type: TypeString, AllowedOps: eqNeInOps},
+		"sms.slot":       {Category: "sms", Type: TypeInt, AllowedOps: []string{"eq"}, AllowedIntValues: slotEnum},
+		"sms.sim_name":   {Category: "sms", Type: TypeString, AllowedOps: eqNeContainsOps},
+		"sms.length":     {Category: "sms", Type: TypeInt, AllowedOps: intCmpOps},
 
 		// Inbound Webhook static fields
-		"webhook.rule_id": {
-			Category:        "webhook",
-			Type:            TypeString,
-			AllowedOps:      []string{"eq", "ne", "in", "!in"},
-			AllowTransforms: false,
-		},
-		"webhook.name": {
-			Category:        "webhook",
-			Type:            TypeString,
-			AllowedOps:      []string{"eq", "ne", "contains", "!contains", "in", "!in"},
-			AllowTransforms: false,
-		},
-		"webhook.method": {
-			Category:         "webhook",
-			Type:             TypeString,
-			AllowedOps:       []string{"eq", "ne", "in", "!in"},
-			AllowTransforms:  false,
-			AllowedStrValues: []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
-		},
-		"webhook.body": {
-			Category:        "webhook",
-			Type:            TypeString,
-			AllowedOps:      fullStringOps,
-			AllowTransforms: true,
-		},
-		"webhook.query": {
-			Category:        "webhook",
-			Type:            TypeString,
-			AllowedOps:      webhookQueryRawOps,
-			AllowTransforms: true,
-		},
-		"webhook.content_type": {
-			Category:        "webhook",
-			Type:            TypeString,
-			AllowedOps:      []string{"eq", "ne", "starts_with", "!starts_with", "in", "!in"},
-			AllowTransforms: false,
-		},
+		"webhook.rule_id":      {Category: "webhook", Type: TypeString, AllowedOps: eqNeInOps},
+		"webhook.name":         {Category: "webhook", Type: TypeString, AllowedOps: eqNeContainsOps},
+		"webhook.method":       {Category: "webhook", Type: TypeString, AllowedOps: eqNeInOps, AllowedStrValues: []string{"GET", "POST", "PUT", "PATCH", "DELETE"}},
+		"webhook.body":         {Category: "webhook", Type: TypeString, AllowedOps: fullStringOps, AllowTransforms: true},
+		"webhook.query":        {Category: "webhook", Type: TypeString, AllowedOps: webhookQueryRawOps, AllowTransforms: true},
+		"webhook.content_type": {Category: "webhook", Type: TypeString, AllowedOps: []string{"eq", "ne", "starts_with", "!starts_with", "in", "!in"}},
 
 		// Network Monitor fields
-		"monitor.rule_id": {
-			Category:        "network_monitor",
-			Type:            TypeString,
-			AllowedOps:      []string{"eq", "ne", "in", "!in"},
-			AllowTransforms: false,
-		},
-		"monitor.name": {
-			Category:        "network_monitor",
-			Type:            TypeString,
-			AllowedOps:      []string{"eq", "ne", "contains", "!contains", "in", "!in"},
-			AllowTransforms: false,
-		},
-		"monitor.status": {
-			Category:         "network_monitor",
-			Type:             TypeString,
-			AllowedOps:       []string{"eq", "ne", "in", "!in"},
-			AllowTransforms:  false,
-			AllowedStrValues: []string{"online", "degraded", "offline"},
-		},
-		"monitor.prev_status": {
-			Category:         "network_monitor",
-			Type:             TypeString,
-			AllowedOps:       []string{"eq", "ne", "in", "!in"},
-			AllowTransforms:  false,
-			AllowedStrValues: []string{"unknown", "online", "degraded", "offline"},
-		},
-		"monitor.reason": {
-			Category:         "network_monitor",
-			Type:             TypeString,
-			AllowedOps:       []string{"eq", "ne", "in", "!in"},
-			AllowTransforms:  false,
-			AllowedStrValues: []string{"none", "interface_down", "http_failed", "dns_failed", "icmp_failed", "tcp_failed", "high_latency", "packet_loss", "multi_failed"},
-		},
-		"monitor.slot": {
-			Category:         "network_monitor",
-			Type:             TypeInt,
-			AllowedOps:       []string{"eq"},
-			AllowTransforms:  false,
-			AllowedIntValues: []int64{1, 2},
-		},
-		"monitor.interface": {
-			Category:        "network_monitor",
-			Type:            TypeString,
-			AllowedOps:      []string{"eq", "ne", "in", "!in"},
-			AllowTransforms: false,
-		},
-		"monitor.consecutive_failures": {
-			Category:        "network_monitor",
-			Type:            TypeInt,
-			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
-			AllowTransforms: false,
-		},
-		"monitor.failed_count": {
-			Category:        "network_monitor",
-			Type:            TypeInt,
-			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
-			AllowTransforms: false,
-		},
-		"monitor.passed_count": {
-			Category:        "network_monitor",
-			Type:            TypeInt,
-			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
-			AllowTransforms: false,
-		},
-		"monitor.latency_ms": {
-			Category:        "network_monitor",
-			Type:            TypeInt,
-			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
-			AllowTransforms: false,
-		},
-		"monitor.packet_loss_pct": {
-			Category:        "network_monitor",
-			Type:            TypeInt,
-			AllowedOps:      []string{"gt", "ge", "lt", "le", "eq", "ne"},
-			AllowTransforms: false,
-		},
+		"monitor.rule_id":              {Category: "network_monitor", Type: TypeString, AllowedOps: eqNeInOps},
+		"monitor.name":                 {Category: "network_monitor", Type: TypeString, AllowedOps: eqNeContainsOps},
+		"monitor.status":               {Category: "network_monitor", Type: TypeString, AllowedOps: eqNeInOps, AllowedStrValues: []string{"online", "degraded", "offline"}},
+		"monitor.prev_status":          {Category: "network_monitor", Type: TypeString, AllowedOps: eqNeInOps, AllowedStrValues: []string{"unknown", "online", "degraded", "offline"}},
+		"monitor.reason":               {Category: "network_monitor", Type: TypeString, AllowedOps: eqNeInOps, AllowedStrValues: []string{"none", "interface_down", "http_failed", "dns_failed", "icmp_failed", "tcp_failed", "high_latency", "packet_loss", "multi_failed"}},
+		"monitor.slot":                 {Category: "network_monitor", Type: TypeInt, AllowedOps: []string{"eq"}, AllowedIntValues: slotEnum},
+		"monitor.interface":            {Category: "network_monitor", Type: TypeString, AllowedOps: eqNeInOps},
+		"monitor.consecutive_failures": {Category: "network_monitor", Type: TypeInt, AllowedOps: intCmpOps},
+		"monitor.failed_count":         {Category: "network_monitor", Type: TypeInt, AllowedOps: intCmpOps},
+		"monitor.passed_count":         {Category: "network_monitor", Type: TypeInt, AllowedOps: intCmpOps},
+		"monitor.latency_ms":           {Category: "network_monitor", Type: TypeInt, AllowedOps: intCmpOps},
+		"monitor.packet_loss_pct":      {Category: "network_monitor", Type: TypeInt, AllowedOps: intCmpOps},
 
 		// Cellular fields
-		"cellular.active_slot": {
-			Category:         "cellular",
-			Type:             TypeInt,
-			AllowedOps:       []string{"eq"},
-			AllowTransforms:  false,
-			AllowedIntValues: []int64{1, 2},
-		},
-		"cellular.rat": {
-			Category:         "cellular",
-			Type:             TypeString,
-			AllowedOps:       []string{"eq", "ne", "in", "!in"},
-			AllowTransforms:  false,
-			AllowedStrValues: []string{"NR5G-SA", "NR5G-NSA", "NR5G", "LTE", "WCDMA"},
-		},
-		"cellular.failover_enabled": {
-			Category:        "cellular",
-			Type:            TypeBool,
-			AllowedOps:      boolFieldOps,
-			AllowTransforms: false,
-		},
-		"cellular.slot1.sim_available": {
-			Category:        "cellular",
-			Type:            TypeBool,
-			AllowedOps:      boolFieldOps,
-			AllowTransforms: false,
-		},
-		"cellular.slot2.sim_available": {
-			Category:        "cellular",
-			Type:            TypeBool,
-			AllowedOps:      boolFieldOps,
-			AllowTransforms: false,
-		},
-		"cellular.esim.available": {
-			Category:        "cellular",
-			Type:            TypeBool,
-			AllowedOps:      boolFieldOps,
-			AllowTransforms: false,
-		},
-		"cellular.slot1.registered": {
-			Category:        "cellular",
-			Type:            TypeBool,
-			AllowedOps:      boolFieldOps,
-			AllowTransforms: false,
-		},
-		"cellular.slot2.registered": {
-			Category:        "cellular",
-			Type:            TypeBool,
-			AllowedOps:      boolFieldOps,
-			AllowTransforms: false,
-		},
-		"cellular.slot1.data_available": {
-			Category:        "cellular",
-			Type:            TypeBool,
-			AllowedOps:      boolFieldOps,
-			AllowTransforms: false,
-		},
-		"cellular.slot2.data_available": {
-			Category:        "cellular",
-			Type:            TypeBool,
-			AllowedOps:      boolFieldOps,
-			AllowTransforms: false,
-		},
+		"cellular.active_slot":          {Category: "cellular", Type: TypeInt, AllowedOps: []string{"eq"}, AllowedIntValues: slotEnum},
+		"cellular.rat":                  {Category: "cellular", Type: TypeString, AllowedOps: eqNeInOps, AllowedStrValues: []string{"NR5G-SA", "NR5G-NSA", "NR5G", "LTE", "WCDMA"}},
+		"cellular.failover_enabled":     {Category: "cellular", Type: TypeBool, AllowedOps: boolFieldOps},
+		"cellular.slot1.sim_available":  {Category: "cellular", Type: TypeBool, AllowedOps: boolFieldOps},
+		"cellular.slot2.sim_available":  {Category: "cellular", Type: TypeBool, AllowedOps: boolFieldOps},
+		"cellular.esim.available":       {Category: "cellular", Type: TypeBool, AllowedOps: boolFieldOps},
+		"cellular.slot1.registered":     {Category: "cellular", Type: TypeBool, AllowedOps: boolFieldOps},
+		"cellular.slot2.registered":     {Category: "cellular", Type: TypeBool, AllowedOps: boolFieldOps},
+		"cellular.slot1.data_available": {Category: "cellular", Type: TypeBool, AllowedOps: boolFieldOps},
+		"cellular.slot2.data_available": {Category: "cellular", Type: TypeBool, AllowedOps: boolFieldOps},
 	}
 
 	dynamicFamilyConstraints = map[string]FieldConstraint{

@@ -9,7 +9,6 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,6 +22,7 @@ import (
 
 	"golang.org/x/crypto/argon2"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/events"
 	"zero-mudi7/dashboard/internal/redact"
@@ -103,45 +103,63 @@ func NewManager(
 		broker.SetAuthCheck(m.IsAuthenticated)
 	}
 
-	if resetPassword {
+	initPasswordAndEpoch := func(label string) error {
 		if len([]byte(password)) > maxPasswordBytes {
-			return nil, fmt.Errorf("DASHBOARD_PASSWORD exceeds maximum length of %d bytes", maxPasswordBytes)
+			return fmt.Errorf("DASHBOARD_PASSWORD exceeds maximum length of %d bytes", maxPasswordBytes)
 		}
 		if redactor != nil {
 			redactor.AddSecrets(password)
 		}
 		hash, err := hashPasswordArgon2id(password)
 		if err != nil {
-			return nil, fmt.Errorf("hash reset password: %w", err)
+			return fmt.Errorf("hash %s password: %w", label, err)
 		}
 		epoch, err := generateSessionEpoch()
 		if err != nil {
-			return nil, fmt.Errorf("generate session epoch: %w", err)
+			return fmt.Errorf("generate session epoch: %w", err)
 		}
 		if err := persistPasswordAndEpoch(sqlDB, hash, epoch); err != nil {
-			return nil, fmt.Errorf("persist reset password: %w", err)
+			return fmt.Errorf("persist %s password: %w", label, err)
 		}
 		m.passwordHash = hash
 		m.sessionEpoch = epoch
 		m.signingKey = deriveSigningKey(baseSigningKey, epoch)
+		return nil
+	}
+	loadOrInitEpoch := func(persist bool) error {
+		epoch, err := loadMetaValue(sqlDB, sessionEpochMetaKey)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("load session epoch: %w", err)
+		}
+		if epoch == "" {
+			epoch, err = generateSessionEpoch()
+			if err != nil {
+				return fmt.Errorf("generate session epoch: %w", err)
+			}
+			if persist {
+				if err := upsertMetaValue(sqlDB, sessionEpochMetaKey, epoch); err != nil {
+					return fmt.Errorf("store session epoch: %w", err)
+				}
+			}
+		}
+		m.sessionEpoch = epoch
+		m.signingKey = deriveSigningKey(baseSigningKey, epoch)
+		return nil
+	}
+
+	if resetPassword {
+		if err := initPasswordAndEpoch("reset"); err != nil {
+			return nil, err
+		}
 		m.resetEnvActive = true
 		logger.Warn("RESET_DASHBOARD_PASSWORD=true reset the persisted administrator password and invalidated prior sessions; unset RESET_DASHBOARD_PASSWORD after restart to preserve UI password changes")
 		return m, nil
 	}
 
 	if authDisabled {
-		epoch, err := loadMetaValue(sqlDB, sessionEpochMetaKey)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("load session epoch: %w", err)
+		if err := loadOrInitEpoch(false); err != nil {
+			return nil, err
 		}
-		if epoch == "" {
-			epoch, err = generateSessionEpoch()
-			if err != nil {
-				return nil, fmt.Errorf("generate session epoch: %w", err)
-			}
-		}
-		m.sessionEpoch = epoch
-		m.signingKey = deriveSigningKey(baseSigningKey, epoch)
 		return m, nil
 	}
 
@@ -151,22 +169,10 @@ func NewManager(
 		return nil, fmt.Errorf("load admin password hash: %w", err)
 	}
 	if storedHash != "" {
-		epoch, err := loadMetaValue(sqlDB, sessionEpochMetaKey)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("load session epoch: %w", err)
-		}
-		if epoch == "" {
-			epoch, err = generateSessionEpoch()
-			if err != nil {
-				return nil, fmt.Errorf("generate session epoch: %w", err)
-			}
-			if err := upsertMetaValue(sqlDB, sessionEpochMetaKey, epoch); err != nil {
-				return nil, fmt.Errorf("store session epoch: %w", err)
-			}
-		}
 		m.passwordHash = storedHash
-		m.sessionEpoch = epoch
-		m.signingKey = deriveSigningKey(baseSigningKey, epoch)
+		if err := loadOrInitEpoch(true); err != nil {
+			return nil, err
+		}
 		return m, nil
 	}
 
@@ -174,26 +180,9 @@ func NewManager(
 	if password == "" {
 		return nil, errors.New("authentication is fail-closed: set DASHBOARD_PASSWORD or explicitly set AUTH_DISABLED=true")
 	}
-	if len([]byte(password)) > maxPasswordBytes {
-		return nil, fmt.Errorf("DASHBOARD_PASSWORD exceeds maximum length of %d bytes", maxPasswordBytes)
+	if err := initPasswordAndEpoch("bootstrap"); err != nil {
+		return nil, err
 	}
-	if redactor != nil {
-		redactor.AddSecrets(password)
-	}
-	hash, err := hashPasswordArgon2id(password)
-	if err != nil {
-		return nil, fmt.Errorf("hash bootstrap password: %w", err)
-	}
-	epoch, err := generateSessionEpoch()
-	if err != nil {
-		return nil, fmt.Errorf("generate session epoch: %w", err)
-	}
-	if err := persistPasswordAndEpoch(sqlDB, hash, epoch); err != nil {
-		return nil, fmt.Errorf("persist bootstrap password: %w", err)
-	}
-	m.passwordHash = hash
-	m.sessionEpoch = epoch
-	m.signingKey = deriveSigningKey(baseSigningKey, epoch)
 	return m, nil
 }
 
@@ -204,7 +193,7 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 			if err != nil || mediaType != "application/json" {
-				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+				common.WriteJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 				return
 			}
 		}
@@ -213,7 +202,7 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		if !m.IsAuthenticated(r) {
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			common.WriteJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -234,7 +223,7 @@ func (m *Manager) IsAuthenticated(r *http.Request) bool {
 
 // HandleStatus returns current authentication mode and session state.
 func (m *Manager) HandleStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	common.WriteJSON(w, http.StatusOK, map[string]any{
 		"auth_disabled":    m.authDisabled,
 		"authenticated":    m.IsAuthenticated(r),
 		"reset_env_active": m.resetEnvActive,
@@ -245,18 +234,18 @@ func (m *Manager) HandleStatus(w http.ResponseWriter, r *http.Request) {
 // and sets an HttpOnly SameSite=Lax signed session cookie.
 func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	if m.authDisabled {
-		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "auth_disabled": true})
+		common.WriteJSON(w, http.StatusOK, map[string]any{"authenticated": true, "auth_disabled": true})
 		return
 	}
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+	if err := common.DecodeJSON(w, r, &req, 4096); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	if len([]byte(req.Password)) > maxPasswordBytes {
-		writeJSONError(w, http.StatusUnauthorized, "invalid password")
+		common.WriteJSONError(w, http.StatusUnauthorized, "invalid password")
 		return
 	}
 
@@ -267,18 +256,18 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 
 	ok, err := m.verifyPasswordWithLimit(r.Context(), req.Password, currentHash)
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "request canceled")
+		common.WriteJSONError(w, http.StatusServiceUnavailable, "request canceled")
 		return
 	}
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "invalid password")
+		common.WriteJSONError(w, http.StatusUnauthorized, "invalid password")
 		return
 	}
 
 	m.mu.RLock()
 	if m.passwordHash != currentHash || m.sessionEpoch != currentEpoch {
 		m.mu.RUnlock()
-		writeJSONError(w, http.StatusUnauthorized, "invalid password")
+		common.WriteJSONError(w, http.StatusUnauthorized, "invalid password")
 		return
 	}
 	verifiedKey := m.signingKey
@@ -286,11 +275,11 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 
 	token, exp, err := issueTokenWithKey(time.Now().UTC(), verifiedKey)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to create session")
+		common.WriteJSONError(w, http.StatusInternalServerError, "failed to create session")
 		return
 	}
-	setSessionCookie(w, r, token, exp)
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
+	writeSessionCookie(w, r, token, exp, int(sessionTTL.Seconds()))
+	common.WriteJSON(w, http.StatusOK, map[string]any{"authenticated": true})
 }
 
 // HandleChangePassword updates the persisted Argon2id administrator password hash,
@@ -298,27 +287,27 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 // and re-issues a fresh session cookie for the caller.
 func (m *Manager) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if m.authDisabled {
-		writeJSONError(w, http.StatusBadRequest, "password management is disabled when AUTH_DISABLED=true")
+		common.WriteJSONError(w, http.StatusBadRequest, "password management is disabled when AUTH_DISABLED=true")
 		return
 	}
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+	if err := common.DecodeJSON(w, r, &req, 8192); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	if utf8.RuneCountInString(req.NewPassword) < minPasswordRunes {
-		writeJSONError(w, http.StatusBadRequest, "new password must be at least 8 characters")
+		common.WriteJSONError(w, http.StatusBadRequest, "new password must be at least 8 characters")
 		return
 	}
 	if len([]byte(req.NewPassword)) > maxPasswordBytes {
-		writeJSONError(w, http.StatusBadRequest, "new password must not exceed 1024 bytes")
+		common.WriteJSONError(w, http.StatusBadRequest, "new password must not exceed 1024 bytes")
 		return
 	}
 	if len([]byte(req.CurrentPassword)) > maxPasswordBytes {
-		writeJSONError(w, http.StatusBadRequest, "current password is incorrect")
+		common.WriteJSONError(w, http.StatusBadRequest, "current password is incorrect")
 		return
 	}
 
@@ -331,11 +320,11 @@ func (m *Manager) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 
 	ok, err := m.verifyPasswordWithLimit(r.Context(), req.CurrentPassword, currentHash)
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "request canceled")
+		common.WriteJSONError(w, http.StatusServiceUnavailable, "request canceled")
 		return
 	}
 	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "current password is incorrect")
+		common.WriteJSONError(w, http.StatusBadRequest, "current password is incorrect")
 		return
 	}
 	if m.redactor != nil {
@@ -344,16 +333,16 @@ func (m *Manager) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 
 	newHash, err := m.hashPasswordWithLimit(r.Context(), req.NewPassword)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to hash password")
+		common.WriteJSONError(w, http.StatusInternalServerError, "failed to hash password")
 		return
 	}
 	newEpoch, err := generateSessionEpoch()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to rotate session epoch")
+		common.WriteJSONError(w, http.StatusInternalServerError, "failed to rotate session epoch")
 		return
 	}
 	if err := persistPasswordAndEpoch(m.db, newHash, newEpoch); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to save new password")
+		common.WriteJSONError(w, http.StatusInternalServerError, "failed to save new password")
 		return
 	}
 
@@ -370,47 +359,31 @@ func (m *Manager) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 
 	token, exp, err := issueTokenWithKey(time.Now().UTC(), newSigningKey)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to create session")
+		common.WriteJSONError(w, http.StatusInternalServerError, "failed to create session")
 		return
 	}
-	setSessionCookie(w, r, token, exp)
+	writeSessionCookie(w, r, token, exp, int(sessionTTL.Seconds()))
 	m.logger.Info("administrator password updated and prior sessions revoked")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // HandleLogout clears the session cookie.
 func (m *Manager) HandleLogout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		Expires:  time.Unix(0, 0),
-		MaxAge:   -1,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
-	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeSessionCookie(w, r, "", time.Unix(0, 0), -1)
+	common.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, exp time.Time) {
+func writeSessionCookie(w http.ResponseWriter, r *http.Request, token string, exp time.Time, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
 		Path:     "/",
 		Expires:  exp,
-		MaxAge:   int(sessionTTL.Seconds()),
+		MaxAge:   maxAge,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 	})
-}
-
-func (m *Manager) issueToken(now time.Time) (string, time.Time, error) {
-	m.mu.RLock()
-	key := m.signingKey
-	m.mu.RUnlock()
-	return issueTokenWithKey(now, key)
 }
 
 func issueTokenWithKey(now time.Time, key []byte) (string, time.Time, error) {
@@ -616,14 +589,4 @@ func persistPasswordAndEpoch(sqlDB *sql.DB, hash, epoch string) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

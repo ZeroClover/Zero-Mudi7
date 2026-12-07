@@ -113,26 +113,42 @@ func (o evalOutcome) activeCaps() []string {
 // Phase 1 evaluates all passive conditions without firing any active HTTP probes;
 // Phase 2 runs only when Phase 1 resolves to Unknown, memoizing each (executor, rule_id) probe once.
 func Eval(root Node, ctx EvalContext, sourceExpr string) EvalResult {
-	st := &evalState{
-		ctx:          ctx,
-		src:          sourceExpr,
-		passiveCache: make(map[Node]evalOutcome),
-		tracedNodes:  make(map[Node]bool),
-		probeCache:   make(map[ProbeRef]ProbeResponse),
+	return evalWithOptions(root, ctx, sourceExpr, true, true)
+}
+
+// EvalFast evaluates a parsed AST for live rule matching without building Dry-Run clause traces.
+// When hasProbes is false, it evaluates in a single short-circuiting pass with zero map allocations.
+func EvalFast(root Node, ctx EvalContext, hasProbes bool) (bool, []string) {
+	res := evalWithOptions(root, ctx, "", false, hasProbes)
+	return res.Matched, res.Captures
+}
+
+func evalWithOptions(root Node, ctx EvalContext, sourceExpr string, trace bool, hasProbes bool) EvalResult {
+	st := evalState{
+		ctx:       ctx,
+		src:       sourceExpr,
+		traceOn:   trace,
+		hasProbes: hasProbes,
+	}
+	if trace {
+		st.tracedNodes = make(map[Node]bool)
+	}
+	if hasProbes {
+		st.passiveCache = make(map[Node]evalOutcome)
+		st.probeCache = make(map[ProbeRef]ProbeResponse)
 	}
 
-	// Phase 1: passive three-valued pass (zero active probes)
-	outcome := st.evalPassive(root)
+	outcome := st.evalNode(root, false)
 
-	// Phase 2: resolve remaining unknown active-probe branches only if needed
 	skipReason := "short-circuited by passive conditions"
 	if outcome.val == triUnknown {
-		outcome = st.evalActive(root)
+		outcome = st.evalNode(root, true)
 		skipReason = "short-circuited by earlier clause"
 	}
 
-	// Annotate any active-probe leaf predicates that were short-circuited without execution.
-	st.appendSkippedProbeTraces(root, skipReason)
+	if trace {
+		st.appendSkippedProbeTraces(root, skipReason)
+	}
 
 	captures := outcome.trueCaps
 	if outcome.val != triTrue || captures == nil {
@@ -148,36 +164,73 @@ func Eval(root Node, ctx EvalContext, sourceExpr string) EvalResult {
 type evalState struct {
 	ctx          EvalContext
 	src          string
+	traceOn      bool
+	hasProbes    bool
 	passiveCache map[Node]evalOutcome
 	tracedNodes  map[Node]bool
 	probeCache   map[ProbeRef]ProbeResponse
 	trace        []ClauseTrace
 }
 
-func (s *evalState) evalPassive(n Node) evalOutcome {
+func (s *evalState) evalNode(n Node, active bool) evalOutcome {
+	if active && s.passiveCache != nil {
+		if cached, ok := s.passiveCache[n]; ok && cached.val != triUnknown {
+			return cached
+		}
+	}
+
 	var out evalOutcome
 	switch node := n.(type) {
 	case *ParenNode:
-		out = s.evalPassive(node.Inner)
+		out = s.evalNode(node.Inner, active)
 
 	case *NotNode:
 		if node.Infix {
-			if nodeContainsProbe(node.Inner) {
+			if !active && s.hasProbes && nodeContainsProbe(node.Inner) {
 				out = evalOutcome{val: triUnknown}
 			} else {
-				inner := s.evalLeafWithSuppress(node.Inner, false, true)
+				inner := s.evalLeafWithSuppress(node.Inner, active, true)
 				out = invertOutcome(inner)
-				s.tracedNodes[node.Inner] = true
-				s.recordTrace(node, node.Span, out.val == triTrue, false, inner.notice, nil)
+				if s.traceOn {
+					s.tracedNodes[node.Inner] = true
+					s.recordTrace(node, node.Span, out.val == triTrue, false, inner.notice, nil)
+				}
 			}
 			break
 		}
-		inner := s.evalPassive(node.Inner)
-		out = invertOutcome(inner)
+		out = invertOutcome(s.evalNode(node.Inner, active))
 
 	case *LogicalNode:
-		l := s.evalPassive(node.Left)
-		r := s.evalPassive(node.Right)
+		if active || (!s.traceOn && !s.hasProbes) {
+			if node.Op == "and" {
+				l := s.evalNode(node.Left, active)
+				if l.val == triFalse {
+					out = evalOutcome{val: triFalse, falseCaps: l.falseCaps}
+					break
+				}
+				r := s.evalNode(node.Right, active)
+				if r.val == triFalse {
+					out = evalOutcome{val: triFalse, falseCaps: r.falseCaps}
+					break
+				}
+				out = evalOutcome{val: triTrue, trueCaps: firstNonNil(l.trueCaps, r.trueCaps)}
+				break
+			}
+			l := s.evalNode(node.Left, active)
+			if l.val == triTrue {
+				out = evalOutcome{val: triTrue, trueCaps: l.trueCaps}
+				break
+			}
+			r := s.evalNode(node.Right, active)
+			if r.val == triTrue {
+				out = evalOutcome{val: triTrue, trueCaps: r.trueCaps}
+				break
+			}
+			out = evalOutcome{val: triFalse, falseCaps: firstNonNil(l.falseCaps, r.falseCaps)}
+			break
+		}
+		l := s.evalNode(node.Left, false)
+		r := s.evalNode(node.Right, false)
 		if node.Op == "and" {
 			if l.val == triFalse {
 				out = evalOutcome{val: triFalse, falseCaps: l.falseCaps}
@@ -188,7 +241,7 @@ func (s *evalState) evalPassive(n Node) evalOutcome {
 			} else {
 				out = evalOutcome{val: triUnknown}
 			}
-		} else { // "or"
+		} else {
 			if l.val == triTrue {
 				out = evalOutcome{val: triTrue, trueCaps: l.trueCaps}
 			} else if r.val == triTrue {
@@ -201,98 +254,40 @@ func (s *evalState) evalPassive(n Node) evalOutcome {
 		}
 
 	case *FieldNode:
-		v, _ := s.evalValue(node, false).(bool)
-		s.recordTrace(node, node.Span, v, false, "", nil)
+		v, _ := s.evalValue(node, active).(bool)
+		if s.traceOn {
+			s.recordTrace(node, node.Span, v, false, "", nil)
+		}
 		out = evalOutcome{val: boolToTri(v)}
 
 	case *LiteralNode:
 		v, _ := node.Value.(bool)
-		s.recordTrace(node, node.Span, v, false, "", nil)
+		if s.traceOn {
+			s.recordTrace(node, node.Span, v, false, "", nil)
+		}
 		out = evalOutcome{val: boolToTri(v)}
 
 	case *CompareNode:
 		if isBoolCompareNode(node) {
-			out = s.evalBoolCompare(node, false)
-		} else if nodeContainsProbe(node) {
+			out = s.evalBoolCompare(node, active)
+		} else if !active && s.hasProbes && nodeContainsProbe(node) {
 			out = evalOutcome{val: triUnknown}
 		} else {
-			out = s.evalCompareLeaf(node, false, false)
+			out = s.evalCompareLeaf(node, active, false)
 		}
 
 	case *InNode:
-		if nodeContainsProbe(node) {
+		if !active && s.hasProbes && nodeContainsProbe(node) {
 			out = evalOutcome{val: triUnknown}
 		} else {
-			out = s.evalInLeaf(node, false, false)
+			out = s.evalInLeaf(node, active, false)
 		}
 	}
-	s.passiveCache[n] = out
+
+	if !active && s.passiveCache != nil {
+		s.passiveCache[n] = out
+	}
 	return out
-}
-
-func (s *evalState) evalActive(n Node) evalOutcome {
-	if cached, ok := s.passiveCache[n]; ok && cached.val != triUnknown {
-		return cached
-	}
-
-	switch node := n.(type) {
-	case *ParenNode:
-		return s.evalActive(node.Inner)
-
-	case *NotNode:
-		if node.Infix {
-			inner := s.evalLeafWithSuppress(node.Inner, true, true)
-			out := invertOutcome(inner)
-			s.tracedNodes[node.Inner] = true
-			s.recordTrace(node, node.Span, out.val == triTrue, false, inner.notice, nil)
-			return out
-		}
-		inner := s.evalActive(node.Inner)
-		return invertOutcome(inner)
-
-	case *LogicalNode:
-		if node.Op == "and" {
-			l := s.evalActive(node.Left)
-			if l.val == triFalse {
-				return evalOutcome{val: triFalse, falseCaps: l.falseCaps}
-			}
-			r := s.evalActive(node.Right)
-			if r.val == triFalse {
-				return evalOutcome{val: triFalse, falseCaps: r.falseCaps}
-			}
-			return evalOutcome{val: triTrue, trueCaps: firstNonNil(l.trueCaps, r.trueCaps)}
-		}
-		// "or"
-		l := s.evalActive(node.Left)
-		if l.val == triTrue {
-			return evalOutcome{val: triTrue, trueCaps: l.trueCaps}
-		}
-		r := s.evalActive(node.Right)
-		if r.val == triTrue {
-			return evalOutcome{val: triTrue, trueCaps: r.trueCaps}
-		}
-		return evalOutcome{val: triFalse, falseCaps: firstNonNil(l.falseCaps, r.falseCaps)}
-
-	case *FieldNode:
-		v, _ := s.evalValue(node, true).(bool)
-		s.recordTrace(node, node.Span, v, false, "", nil)
-		return evalOutcome{val: boolToTri(v)}
-
-	case *LiteralNode:
-		v, _ := node.Value.(bool)
-		s.recordTrace(node, node.Span, v, false, "", nil)
-		return evalOutcome{val: boolToTri(v)}
-
-	case *CompareNode:
-		if isBoolCompareNode(node) {
-			return s.evalBoolCompare(node, true)
-		}
-		return s.evalCompareLeaf(node, true, false)
-
-	case *InNode:
-		return s.evalInLeaf(node, true, false)
-	}
-	return evalOutcome{val: triFalse}
 }
 
 func invertOutcome(inner evalOutcome) evalOutcome {
@@ -316,10 +311,7 @@ func (s *evalState) evalLeafWithSuppress(n Node, allowProbes bool, suppressTrace
 	case *InNode:
 		return s.evalInLeaf(inner, allowProbes, suppressTrace)
 	default:
-		if allowProbes {
-			return s.evalActive(n)
-		}
-		return s.evalPassive(n)
+		return s.evalNode(n, allowProbes)
 	}
 }
 
@@ -328,23 +320,19 @@ func isBoolCompareNode(node *CompareNode) bool {
 }
 
 func (s *evalState) evalBoolCompare(node *CompareNode, active bool) evalOutcome {
-	var l, r evalOutcome
-	if active {
-		l = s.evalActive(node.Left)
-		r = s.evalActive(node.Right)
-	} else {
-		l = s.evalPassive(node.Left)
-		r = s.evalPassive(node.Right)
-		if l.val == triUnknown || r.val == triUnknown {
-			return evalOutcome{val: triUnknown}
-		}
+	l := s.evalNode(node.Left, active)
+	r := s.evalNode(node.Right, active)
+	if !active && (l.val == triUnknown || r.val == triUnknown) {
+		return evalOutcome{val: triUnknown}
 	}
 
 	res := l.val == r.val
 	if node.Op == "ne" {
 		res = !res
 	}
-	s.recordTrace(node, node.Span, res, false, "", nil)
+	if s.traceOn {
+		s.recordTrace(node, node.Span, res, false, "", nil)
+	}
 
 	caps := firstNonNil(l.activeCaps(), r.activeCaps())
 	if res {
@@ -439,12 +427,7 @@ func (s *evalState) evalValueWithNotice(n Node, allowProbes bool) (any, string) 
 			return int64(utf8.RuneCountInString(arg)), notice
 		}
 	case *CompareNode, *InNode, *NotNode, *LogicalNode:
-		var out evalOutcome
-		if allowProbes {
-			out = s.evalActive(node)
-		} else {
-			out = s.evalPassive(node)
-		}
+		out := s.evalNode(node, allowProbes)
 		return out.val == triTrue, ""
 	}
 	return nil, ""
@@ -611,7 +594,7 @@ func (s *evalState) appendSkippedProbeTraces(root Node, reason string) {
 }
 
 func (s *evalState) recordTrace(node Node, sp Span, res bool, skipped bool, notice string, caps []string) {
-	if s.tracedNodes[node] {
+	if !s.traceOn || s.tracedNodes[node] {
 		return
 	}
 	s.tracedNodes[node] = true

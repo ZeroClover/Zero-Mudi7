@@ -1,7 +1,6 @@
 package rules
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,13 +9,13 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/credentials"
 	"zero-mudi7/dashboard/internal/router"
 )
@@ -227,115 +226,31 @@ func buildEnvMap(ev EventValues) [][2]string {
 }
 
 func buildBoundedAutomationEventJSON(tt string, ev EventValues, matches []string, maxBytes int) string {
+	var body, query string
+	var bodyTrunc bool
 	switch tt {
 	case TriggerTypeInboundWebhook:
-		body, bodyTrunc := truncateUTF8Bytes(stripNUL(ev.WebhookBody), maxShellVarBodyBytes)
-		query, _ := truncateUTF8Bytes(stripNUL(ev.WebhookQuery), maxShellVarQueryBytes)
-		ct, _ := truncateUTF8Bytes(stripNUL(ev.WebhookContentType), maxShellVarContentTypeBytes)
-		return marshalBoundedEventJSON(maxBytes, body, bodyTrunc, query, matches, func(curBody string, bTrunc bool, curQuery string, curMatches []string, eTrunc bool) any {
-			m := map[string]any{
-				"trigger_type": TriggerTypeInboundWebhook,
-				"webhook": map[string]any{
-					"rule_id":        stripNUL(ev.WebhookRuleID),
-					"name":           stripNUL(ev.WebhookName),
-					"method":         stripNUL(ev.WebhookMethod),
-					"content_type":   ct,
-					"query":          curQuery,
-					"body":           curBody,
-					"body_truncated": bTrunc,
-				},
-				"cellular": map[string]any{
-					"active_slot": ev.CellularActiveSlot,
-					"rat":         stripNUL(ev.CellularRAT),
-				},
-				"matches": curMatches,
-			}
-			if eTrunc {
-				m["event_truncated"] = true
-			}
-			return m
-		})
-
-	case TriggerTypeSchedule:
-		return marshalBoundedEventJSON(maxBytes, "", false, "", matches, func(_ string, _ bool, _ string, curMatches []string, eTrunc bool) any {
-			m := map[string]any{
-				"trigger_type": TriggerTypeSchedule,
-				"schedule": map[string]any{
-					"cron":     stripNUL(ev.ScheduleCron),
-					"fired_at": stripNUL(ev.ScheduleFiredAt),
-				},
-				"cellular": map[string]any{
-					"active_slot": ev.CellularActiveSlot,
-					"rat":         stripNUL(ev.CellularRAT),
-				},
-				"matches": curMatches,
-			}
-			if eTrunc {
-				m["event_truncated"] = true
-			}
-			return m
-		})
-
-	case TriggerTypeNetworkMonitor:
-		return marshalBoundedEventJSON(maxBytes, "", false, "", matches, func(_ string, _ bool, _ string, curMatches []string, eTrunc bool) any {
-			m := map[string]any{
-				"trigger_type": TriggerTypeNetworkMonitor,
-				"monitor": map[string]any{
-					"rule_id":              stripNUL(ev.MonitorRuleID),
-					"name":                 stripNUL(ev.MonitorName),
-					"status":               stripNUL(ev.MonitorStatus),
-					"prev_status":          stripNUL(ev.MonitorPrevStatus),
-					"reason":               stripNUL(ev.MonitorReason),
-					"slot":                 ev.MonitorSlot,
-					"interface":            stripNUL(ev.MonitorInterface),
-					"consecutive_failures": ev.MonitorConsecutiveFailures,
-					"failed_count":         ev.MonitorFailedCount,
-					"passed_count":         ev.MonitorPassedCount,
-					"latency_ms":           ev.MonitorLatencyMS,
-					"packet_loss_pct":      ev.MonitorPacketLossPct,
-				},
-				"cellular": map[string]any{
-					"active_slot": ev.CellularActiveSlot,
-					"rat":         stripNUL(ev.CellularRAT),
-				},
-				"matches": curMatches,
-			}
-			if eTrunc {
-				m["event_truncated"] = true
-			}
-			return m
-		})
-
-	default: // inbound_sms
-		body, bodyTrunc := truncateUTF8Bytes(stripNUL(ev.SMSBody), maxShellVarBodyBytes)
-		return marshalBoundedEventJSON(maxBytes, body, bodyTrunc, "", matches, func(curBody string, bTrunc bool, _ string, curMatches []string, eTrunc bool) any {
-			smsObj := map[string]any{
-				"id":         stripNUL(ev.SMSID),
-				"slot":       ev.SMSSlot,
-				"sim_name":   stripNUL(ev.SMSSimName),
-				"sender":     stripNUL(ev.SMSSender),
-				"sender_toa": stripNUL(ev.SMSSenderTOA),
-				"body":       curBody,
-				"timestamp":  stripNUL(ev.SMSTimestamp),
-			}
-			if bTrunc {
-				smsObj["body_truncated"] = true
-			}
-			m := map[string]any{
-				"trigger_type": TriggerTypeInboundSMS,
-				"sms":          smsObj,
-				"cellular": map[string]any{
-					"active_slot": ev.CellularActiveSlot,
-					"rat":         stripNUL(ev.CellularRAT),
-				},
-				"matches": curMatches,
-			}
-			if eTrunc {
-				m["event_truncated"] = true
-			}
-			return m
-		})
+		body, bodyTrunc = truncateUTF8Bytes(stripNUL(ev.WebhookBody), maxShellVarBodyBytes)
+		query, _ = truncateUTF8Bytes(stripNUL(ev.WebhookQuery), maxShellVarQueryBytes)
+		ev.WebhookContentType, _ = truncateUTF8Bytes(stripNUL(ev.WebhookContentType), maxShellVarContentTypeBytes)
+	case TriggerTypeSchedule, TriggerTypeNetworkMonitor:
+	default:
+		tt = TriggerTypeInboundSMS
+		body, bodyTrunc = truncateUTF8Bytes(stripNUL(ev.SMSBody), maxShellVarBodyBytes)
 	}
+	return marshalBoundedEventJSON(maxBytes, body, bodyTrunc, query, matches, func(curBody string, bTrunc bool, curQuery string, curMatches []string, eTrunc bool) any {
+		_, sectionKey, sectionObj := buildTriggerPayload(tt, ev, stripNUL, &curBody, &bTrunc, &curQuery)
+		m := map[string]any{
+			"trigger_type": tt,
+			sectionKey:     sectionObj,
+			"cellular":     map[string]any{"active_slot": ev.CellularActiveSlot, "rat": stripNUL(ev.CellularRAT)},
+			"matches":      curMatches,
+		}
+		if eTrunc {
+			m["event_truncated"] = true
+		}
+		return m
+	})
 }
 
 func buildBoundedLegacySMSEventJSON(ev EventValues, matches []string, maxBytes int) string {
@@ -460,9 +375,7 @@ func marshalBoundedEventJSON(
 	return string(b)
 }
 
-func quotePOSIX(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+func quotePOSIX(s string) string { return common.PosixQuote(s) }
 
 func quoteFish(s string) string {
 	// Inside fish single quotes, only backslash and single-quote are special.
@@ -541,8 +454,8 @@ func (r *ShellRunner) Run(ctx context.Context, target, containerShell, credID, s
 }
 
 func execSSHStdin(ctx context.Context, client *ssh.Client, interpCmd, stdinPayload string, maxBytes int) ([]byte, []byte, int, int, int, error) {
-	outBuf := &limitedBuf{limit: maxBytes}
-	errBuf := &limitedBuf{limit: maxBytes}
+	outBuf := common.NewCappedBuffer(maxBytes)
+	errBuf := common.NewCappedBuffer(maxBytes)
 
 	type startRes struct {
 		sess *ssh.Session
@@ -647,8 +560,8 @@ func runContainerShell(ctx context.Context, sh, script string, ev EventValues, l
 		"TZ=" + tz,
 	}
 
-	outBuf := &limitedBuf{limit: limit}
-	errBuf := &limitedBuf{limit: limit}
+	outBuf := common.NewCappedBuffer(limit)
+	errBuf := common.NewCappedBuffer(limit)
 	cmd.Stdout = outBuf
 	cmd.Stderr = errBuf
 
@@ -734,42 +647,4 @@ func classifyRunResult(start time.Time, outLen, errLen, code int, err error) She
 		StderrBytes: errLen,
 		ErrorCode:   errCode,
 	}
-}
-
-type limitedBuf struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
-	totalSeen int
-}
-
-func (l *limitedBuf) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.totalSeen += len(p)
-	if l.limit <= 0 {
-		l.buf.Write(p)
-		return len(p), nil
-	}
-	rem := l.limit - l.buf.Len()
-	if rem > 0 {
-		if len(p) <= rem {
-			l.buf.Write(p)
-		} else {
-			l.buf.Write(p[:rem])
-		}
-	}
-	return len(p), nil
-}
-
-func (l *limitedBuf) Snapshot() ([]byte, int) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]byte(nil), l.buf.Bytes()...), l.totalSeen
-}
-
-func (l *limitedBuf) Bytes() []byte {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]byte(nil), l.buf.Bytes()...)
 }

@@ -103,12 +103,8 @@ func (s *Sender) Send(ctx context.Context, req SendRequest) (*Message, error) {
 
 	simName := ""
 	if s.cellular != nil {
-		snap := s.cellular.CurrentSnapshot(24)
-		for _, sl := range snap.Slots {
-			if sl.Slot == req.Slot {
-				simName = sl.FriendlyName
-				break
-			}
+		if names := s.cellular.SlotNames(); names != nil {
+			simName = names[req.Slot]
 		}
 	}
 

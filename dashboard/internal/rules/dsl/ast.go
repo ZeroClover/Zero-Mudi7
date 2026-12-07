@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
 const (
@@ -20,7 +22,7 @@ const (
 
 var (
 	reDynamicKey = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
-	reRuleID     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9_]*[a-z0-9])?$`)
+	reRuleID     = common.ReRuleID
 )
 
 // ParseContext configures context-scoped field availability and outbound webhook rule_id validation.
@@ -117,18 +119,6 @@ func ParseProbeField(name string) (executor string, kind string, ruleID string, 
 		}
 	}
 	return "", "", "", false
-}
-
-// IsProbeBodyField reports whether the field name refers to an active HTTP probe body.
-func IsProbeBodyField(name string) bool {
-	_, kind, _, ok := ParseProbeField(name)
-	return ok && kind == "body"
-}
-
-// IsProbeStatusField reports whether the field name refers to an active HTTP probe status code.
-func IsProbeStatusField(name string) bool {
-	_, kind, _, ok := ParseProbeField(name)
-	return ok && kind == "status"
 }
 
 // ProbeRef uniquely identifies an active HTTP probe target referenced in an AST.
@@ -329,29 +319,6 @@ func unwrapLiteralNode(n Node) (*LiteralNode, bool) {
 	}
 	lit, ok := n.(*LiteralNode)
 	return lit, ok
-}
-
-// ReferencedProbes returns a sorted, deduplicated list of (executor, rule_id) active HTTP probes in the AST.
-func ReferencedProbes(root Node) []ProbeRef {
-	seen := make(map[ProbeRef]struct{})
-	Walk(root, func(n Node) {
-		if fn, ok := n.(*FieldNode); ok {
-			if exec, _, rid, isProbe := ParseProbeField(fn.Name); isProbe && rid != "" {
-				seen[ProbeRef{Executor: exec, RuleID: rid}] = struct{}{}
-			}
-		}
-	})
-	out := make([]ProbeRef, 0, len(seen))
-	for ref := range seen {
-		out = append(out, ref)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Executor != out[j].Executor {
-			return out[i].Executor < out[j].Executor
-		}
-		return out[i].RuleID < out[j].RuleID
-	})
-	return out
 }
 
 // ReferencesCellular reports whether the AST references any cellular.* field.

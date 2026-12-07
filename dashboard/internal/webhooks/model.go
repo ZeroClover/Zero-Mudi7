@@ -1,19 +1,19 @@
 package webhooks
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
 const (
-	ModeInherit = "inherit"
-	ModeReplace = "replace"
-	ModeClear   = "clear"
+	ModeInherit = common.ModeInherit
+	ModeReplace = common.ModeReplace
+	ModeClear   = common.ModeClear
 
 	MaxInboundQueryBytes       = 8 * 1024
 	MaxInboundBodyBytes        = 64 * 1024
@@ -25,7 +25,7 @@ var (
 	ErrConflict   = errors.New("webhook is in use")
 	ErrValidation = errors.New("validation failed")
 
-	ReRuleID        = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9_]*[a-z0-9])?$`)
+	ReRuleID        = common.ReRuleID
 	ReTemplateToken = regexp.MustCompile(`\{\{[^}]+\}\}`)
 )
 
@@ -54,57 +54,14 @@ func (e *ConflictError) Is(target error) bool { return target == ErrConflict }
 // ValidateRuleID validates a webhook rule_id (1–64 chars, lowercase ASCII letters, digits, underscores,
 // with no leading or trailing underscore).
 func ValidateRuleID(ruleID string) error {
-	if len(ruleID) < 1 || len(ruleID) > 64 || !ReRuleID.MatchString(ruleID) {
-		return &ValidationError{
-			Message: "rule_id must be 1–64 characters containing only lowercase letters, digits, and underscores without leading or trailing underscores",
-		}
+	if !common.ValidRuleID(ruleID) {
+		return &ValidationError{Message: common.RuleIDErrorMessage}
 	}
 	return nil
 }
 
 // SecretInput supports explicit inherit/replace/clear semantics as well as plain JSON strings.
-type SecretInput struct {
-	Mode  string `json:"mode"`
-	Value string `json:"value,omitempty"`
-}
-
-// UnmarshalJSON accepts either {"mode":"...","value":"..."} or a plain JSON string.
-func (s *SecretInput) UnmarshalJSON(data []byte) error {
-	var str string
-	if err := json.Unmarshal(data, &str); err == nil {
-		if str == "" {
-			s.Mode = ModeClear
-			s.Value = ""
-		} else {
-			s.Mode = ModeReplace
-			s.Value = str
-		}
-		return nil
-	}
-	type alias struct {
-		Mode  string `json:"mode"`
-		Value string `json:"value"`
-	}
-	var obj alias
-	if err := json.Unmarshal(data, &obj); err != nil {
-		return err
-	}
-	mode := strings.ToLower(strings.TrimSpace(obj.Mode))
-	switch mode {
-	case "", ModeInherit:
-		s.Mode = ModeInherit
-		s.Value = ""
-	case ModeReplace:
-		s.Mode = ModeReplace
-		s.Value = obj.Value
-	case ModeClear:
-		s.Mode = ModeClear
-		s.Value = ""
-	default:
-		return fmt.Errorf("invalid secret mode %q", obj.Mode)
-	}
-	return nil
-}
+type SecretInput = common.SecretInput
 
 // Reference identifies an automation rule referencing an Outbound or Inbound Webhook.
 type Reference struct {

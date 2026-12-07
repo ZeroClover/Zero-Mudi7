@@ -6,7 +6,14 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"zero-mudi7/dashboard/internal/common"
 )
+
+type sqlExecQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+	Exec(query string, args ...any) (sql.Result, error)
+}
 
 var ErrNotFound = errors.New("sms message not found")
 
@@ -299,42 +306,69 @@ func (s *Store) MarkInitialBackfillDone() error {
 	return err
 }
 
+// WithTx executes fn inside a single SQLite transaction.
+func (s *Store) WithTx(fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // UpsertInbound inserts a new inbound message or updates its spool_dir across incoming->storage moves
 // while respecting soft-delete tombstones and preventing duplicate ingestion.
 func (s *Store) UpsertInbound(msg Message) (inserted bool, saved *Message, err error) {
-	var existingID string
-	var deletedAt string
-	err = s.db.QueryRow(
-		`SELECT id, COALESCE(deleted_at, '') FROM sms_messages WHERE direction = 'inbound' AND spool_basename = ? AND content_hash = ?`,
+	inserted, _, saved, err = s.upsertInboundOn(s.db, msg, true)
+	return inserted, saved, err
+}
+
+// UpsertInboundTx is the transaction-scoped variant used by batched spool sync.
+func (s *Store) UpsertInboundTx(tx *sql.Tx, msg Message) (inserted, changed bool, saved *Message, err error) {
+	return s.upsertInboundOn(tx, msg, false)
+}
+
+func (s *Store) upsertInboundOn(q sqlExecQuerier, msg Message, loadExisting bool) (inserted, changed bool, saved *Message, err error) {
+	var existingID, existingDir, existingStatus, deletedAt string
+	err = q.QueryRow(
+		`SELECT id, spool_dir, status, COALESCE(deleted_at, '') FROM sms_messages WHERE direction = 'inbound' AND spool_basename = ? AND content_hash = ?`,
 		msg.SpoolBasename, msg.ContentHash,
-	).Scan(&existingID, &deletedAt)
+	).Scan(&existingID, &existingDir, &existingStatus, &deletedAt)
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if err == nil {
-		// Existing record (including tombstone): update spool_dir & status only; never resurrect or re-trigger.
-		_, upErr := s.db.Exec(
-			`UPDATE sms_messages SET spool_dir = ?, status = ?, updated_at = ? WHERE id = ?`,
-			msg.SpoolDir, msg.Status, now, existingID,
-		)
-		if upErr != nil {
-			return false, nil, upErr
+		if existingDir != msg.SpoolDir || existingStatus != msg.Status {
+			if _, upErr := q.Exec(
+				`UPDATE sms_messages SET spool_dir = ?, status = ?, updated_at = ? WHERE id = ?`,
+				msg.SpoolDir, msg.Status, now, existingID,
+			); upErr != nil {
+				return false, false, nil, upErr
+			}
+			changed = true
 		}
-		rec, getErr := s.Get(existingID)
-		return false, rec, getErr
+		if loadExisting {
+			rec, getErr := scanMessage(q.QueryRow(`
+				SELECT id, direction, slot, sim_name, sender, sender_toa, recipient, recipient_toa,
+				       body, spool_dir, spool_basename, content_hash, status, is_read,
+				       router_timestamp, received_at, COALESCE(deleted_at, ''),
+				       automation_evaluated, automation_skip_reason, created_at, updated_at
+				FROM sms_messages WHERE id = ?
+			`, existingID))
+			if getErr != nil {
+				return false, changed, nil, getErr
+			}
+			return false, changed, &rec, nil
+		}
+		return false, changed, nil, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return false, nil, err
+		return false, false, nil, err
 	}
 
-	isReadInt := 0
-	if msg.IsRead {
-		isReadInt = 1
-	}
-	evalInt := 0
-	if msg.AutomationEvaluated {
-		evalInt = 1
-	}
-	_, err = s.db.Exec(`
+	_, err = q.Exec(`
 		INSERT INTO sms_messages (
 			id, direction, slot, sim_name, sender, sender_toa, recipient, recipient_toa,
 			body, spool_dir, spool_basename, content_hash, status, is_read,
@@ -342,42 +376,69 @@ func (s *Store) UpsertInbound(msg Message) (inserted bool, saved *Message, err e
 			created_at, updated_at
 		) VALUES (?, 'inbound', ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
 	`, msg.ID, msg.Slot, msg.SimName, msg.Sender, msg.SenderTOA, msg.Body,
-		msg.SpoolDir, msg.SpoolBasename, msg.ContentHash, msg.Status, isReadInt,
-		msg.RouterTimestamp, msg.ReceivedAt, evalInt, msg.AutomationSkipReason, now, now)
+		msg.SpoolDir, msg.SpoolBasename, msg.ContentHash, msg.Status, common.BoolToInt(msg.IsRead),
+		msg.RouterTimestamp, msg.ReceivedAt, common.BoolToInt(msg.AutomationEvaluated), msg.AutomationSkipReason, now, now)
 	if err != nil {
-		return false, nil, err
+		return false, false, nil, err
 	}
-	rec, err := s.Get(msg.ID)
-	return true, rec, err
+	msg.Direction = "inbound"
+	msg.Recipient = ""
+	msg.RecipientTOA = ""
+	msg.DeletedAt = ""
+	msg.CreatedAt = now
+	msg.UpdatedAt = now
+	return true, true, &msg, nil
 }
 
 // UpsertOutboundFromSpool correlates an outbound spool file by spool_basename across outgoing/checked/sent/failed.
 func (s *Store) UpsertOutboundFromSpool(msg Message) (changed bool, saved *Message, err error) {
+	return s.upsertOutboundOn(s.db, msg, true)
+}
+
+// UpsertOutboundFromSpoolTx is the transaction-scoped variant used by batched spool sync.
+func (s *Store) UpsertOutboundFromSpoolTx(tx *sql.Tx, msg Message) (changed bool, saved *Message, err error) {
+	return s.upsertOutboundOn(tx, msg, false)
+}
+
+func (s *Store) upsertOutboundOn(q sqlExecQuerier, msg Message, loadUnchanged bool) (changed bool, saved *Message, err error) {
 	var existingID, existingDir, existingStatus string
-	err = s.db.QueryRow(
+	err = q.QueryRow(
 		`SELECT id, spool_dir, status FROM sms_messages WHERE direction = 'outbound' AND spool_basename = ?`,
 		msg.SpoolBasename,
 	).Scan(&existingID, &existingDir, &existingStatus)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if err == nil {
 		if existingDir != msg.SpoolDir || existingStatus != msg.Status {
-			if _, upErr := s.db.Exec(
+			if _, upErr := q.Exec(
 				`UPDATE sms_messages SET spool_dir = ?, status = ?, updated_at = ? WHERE id = ?`,
 				msg.SpoolDir, msg.Status, now, existingID,
 			); upErr != nil {
 				return false, nil, upErr
 			}
-			rec, gErr := s.Get(existingID)
-			return true, rec, gErr
+			msg.ID = existingID
+			msg.UpdatedAt = now
+			return true, &msg, nil
 		}
-		rec, gErr := s.Get(existingID)
-		return false, rec, gErr
+		if loadUnchanged {
+			rec, gErr := scanMessage(q.QueryRow(`
+				SELECT id, direction, slot, sim_name, sender, sender_toa, recipient, recipient_toa,
+				       body, spool_dir, spool_basename, content_hash, status, is_read,
+				       router_timestamp, received_at, COALESCE(deleted_at, ''),
+				       automation_evaluated, automation_skip_reason, created_at, updated_at
+				FROM sms_messages WHERE id = ?
+			`, existingID))
+			if gErr != nil {
+				return false, nil, gErr
+			}
+			return false, &rec, nil
+		}
+		return false, nil, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return false, nil, err
 	}
 
-	_, err = s.db.Exec(`
+	_, err = q.Exec(`
 		INSERT INTO sms_messages (
 			id, direction, slot, sim_name, sender, sender_toa, recipient, recipient_toa,
 			body, spool_dir, spool_basename, content_hash, status, is_read,
@@ -390,8 +451,12 @@ func (s *Store) UpsertOutboundFromSpool(msg Message) (changed bool, saved *Messa
 	if err != nil {
 		return false, nil, err
 	}
-	rec, err := s.Get(msg.ID)
-	return true, rec, err
+	msg.Direction = "outbound"
+	msg.IsRead = true
+	msg.AutomationEvaluated = true
+	msg.CreatedAt = now
+	msg.UpdatedAt = now
+	return true, &msg, nil
 }
 
 // InsertQueuedOutbound persists a newly initiated outbound SMS before spool staging.
@@ -416,11 +481,7 @@ func (s *Store) UpdateOutboundStatus(id, spoolDir, status string) error {
 	return err
 }
 
-type rowScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanMessage(r rowScanner) (Message, error) {
+func scanMessage(r common.RowScanner) (Message, error) {
 	var m Message
 	var isReadInt, evalInt int
 	err := r.Scan(

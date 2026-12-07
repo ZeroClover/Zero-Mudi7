@@ -2,19 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Activity, ArrowRight, Clock, HeartPulse, RefreshCw, ShieldAlert, Webhook, Workflow } from "lucide-react";
 import { apiFetch } from "@/lib/api";
-import {
-  formatActionType,
-  formatAuditRuleName,
-  formatAuditStatus,
-  formatErrorCode,
-  formatTriggerType,
-} from "@/lib/format";
+import { useLiveSelector } from "@/lib/liveStore";
 import type { MonitorOverviewCounts } from "@/lib/monitors";
 import type { AuditEntry } from "@/lib/rules";
+import { AutomationAuditTable } from "@/components/AutomationAuditTable";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 interface AutomationOverviewResponse {
   rules: {
@@ -39,7 +34,8 @@ interface AutomationOverviewResponse {
   recent_audit: AuditEntry[];
 }
 
-export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number }) {
+export function AutomationOverviewPage() {
+  const refreshNonce = useLiveSelector((s) => s.rulesNonce + s.monitorsNonce);
   const [data, setData] = useState<AutomationOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -76,10 +72,7 @@ export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number 
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300">
-          <ShieldAlert className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
-        </div>
+        <AlertBanner icon={<ShieldAlert className="h-4 w-4 shrink-0" />}>{error}</AlertBanner>
       )}
 
       {loading && !data ? (
@@ -87,7 +80,6 @@ export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number 
       ) : (
         <>
           <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-            {/* Rules Card */}
             <Card className="flex flex-col justify-between">
               <CardHeader className="pb-2">
                 <div className="flex items-center justify-between">
@@ -118,7 +110,6 @@ export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number 
               </CardContent>
             </Card>
 
-            {/* Network Monitors Card */}
             <Card className="flex flex-col justify-between">
               <CardHeader className="pb-2">
                 <div className="flex items-center justify-between">
@@ -146,7 +137,6 @@ export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number 
               </CardContent>
             </Card>
 
-            {/* Webhooks Card */}
             <Card className="flex flex-col justify-between">
               <CardHeader className="pb-2">
                 <div className="flex items-center justify-between">
@@ -174,7 +164,6 @@ export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number 
               </CardContent>
             </Card>
 
-            {/* 24h Executions Card */}
             <Card className="flex flex-col justify-between">
               <CardHeader className="pb-2">
                 <div className="flex items-center justify-between">
@@ -226,69 +215,7 @@ export function AutomationOverviewPage({ refreshNonce }: { refreshNonce: number 
               </div>
             </CardHeader>
             <CardContent>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Time</TableHead>
-                    <TableHead>Trigger</TableHead>
-                    <TableHead>Rule</TableHead>
-                    <TableHead>Action</TableHead>
-                    <TableHead>Status</TableHead>
-                    <TableHead>Duration</TableHead>
-                    <TableHead>Code / Bytes</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {!data || data.recent_audit.length === 0 ? (
-                    <TableRow>
-                      <TableCell colSpan={7} className="text-slate-500">
-                        No execution audit records yet.
-                      </TableCell>
-                    </TableRow>
-                  ) : (
-                    data.recent_audit.map((l) => {
-                      const metricParts: string[] = [];
-                      if (l.exit_code !== undefined) metricParts.push(`Exit ${l.exit_code}`);
-                      if (l.http_status !== undefined) metricParts.push(`HTTP ${l.http_status}`);
-                      if (l.stdout_bytes > 0 || l.stderr_bytes > 0) {
-                        metricParts.push(`Out ${l.stdout_bytes} B / Err ${l.stderr_bytes} B`);
-                      }
-                      const errLabel =
-                        l.error_code && l.error_code !== l.status ? formatErrorCode(l.error_code) : "";
-                      return (
-                        <TableRow key={l.id}>
-                          <TableCell className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                            {new Date(l.created_at).toLocaleString()}
-                          </TableCell>
-                          <TableCell>
-                            <Badge variant="outline">{formatTriggerType(l.trigger_type)}</Badge>
-                          </TableCell>
-                          <TableCell className="text-xs font-medium">{formatAuditRuleName(l.rule_name)}</TableCell>
-                          <TableCell className="text-xs">{formatActionType(l.action_type)}</TableCell>
-                          <TableCell>
-                            <Badge
-                              variant={
-                                l.status === "success"
-                                  ? "success"
-                                  : l.status === "failed" || l.status === "blocked"
-                                    ? "destructive"
-                                    : "warning"
-                              }
-                            >
-                              {formatAuditStatus(l.status)}
-                              {errLabel ? ` (${errLabel})` : ""}
-                            </Badge>
-                          </TableCell>
-                          <TableCell className="font-mono text-xs">{l.duration_ms} ms</TableCell>
-                          <TableCell className="font-mono text-xs">
-                            {metricParts.length > 0 ? metricParts.join(" • ") : "—"}
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })
-                  )}
-                </TableBody>
-              </Table>
+              <AutomationAuditTable logs={data?.recent_audit || []} />
             </CardContent>
           </Card>
         </>

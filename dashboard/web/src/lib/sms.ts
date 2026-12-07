@@ -235,6 +235,11 @@ function formatClockTime(d: Date): string {
   return `${hh}:${mm}`;
 }
 
+const fmtWeekdayShort = new Intl.DateTimeFormat("en-US", { weekday: "short" });
+const fmtMonthDay = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+const fmtWeekdayMonthDay = new Intl.DateTimeFormat("en-US", { weekday: "short", month: "short", day: "numeric" });
+const fmtMonthDayYear = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
+
 export function formatConversationTime(m: SMSMessage, now = new Date()): string {
   const d = getMessageDate(m);
   if (!d) return m.router_timestamp || "";
@@ -250,10 +255,10 @@ export function formatConversationTime(m: SMSMessage, now = new Date()): string 
       86_400_000,
   );
   if (diffDays > 0 && diffDays < 7) {
-    return d.toLocaleDateString("en-US", { weekday: "short" });
+    return fmtWeekdayShort.format(d);
   }
   if (d.getFullYear() === now.getFullYear()) {
-    return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    return fmtMonthDay.format(d);
   }
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
@@ -284,9 +289,9 @@ export function formatDateDivider(d: Date, now = new Date()): string {
   if (isSameDay(d, now)) return "Today";
   if (isYesterday(d, now)) return "Yesterday";
   if (d.getFullYear() === now.getFullYear()) {
-    return d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+    return fmtWeekdayMonthDay.format(d);
   }
-  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  return fmtMonthDayYear.format(d);
 }
 
 export function formatPreviewText(body: string): string {

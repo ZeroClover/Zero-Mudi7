@@ -10,46 +10,53 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
-const DefaultProbeBatchOutputBytes = 64 * 1024
+const (
+	// DefaultProbeBatchOutputBytes caps captured stdout from a router monitor probe batch.
+	DefaultProbeBatchOutputBytes = 64 * 1024
+)
 
-// ErrProbeTransport indicates an SSH transport failure or SSH deadline expiry during RunProbeBatch.
-var ErrProbeTransport = errors.New("router probe ssh transport failed")
+// ErrProbeTransport indicates an SSH transport/session failure (as opposed to non-zero probe script exit).
+var ErrProbeTransport = errors.New("router probe transport error")
 
-// ProbeBatchResult holds stdout captured from a single stdin-driven router probe batch.
+// ProbeBatchResult holds stdout captured from a single non-retried router probe batch execution.
 type ProbeBatchResult struct {
 	Stdout    []byte
 	Truncated bool
 }
 
-// RunProbeBatch runs script via bare `sh -s` over stdin on the currently active SSH connection.
-// It never retries across failover and never tears down healthy SSH sessions on script exit codes;
-// only SSH session setup/transport errors or deadline expiry return ErrProbeTransport / ErrNoRouterEndpoint
-// and trigger asynchronous path failover.
-func (c *Connector) RunProbeBatch(
+func (c *Connector) triggerAsyncFailover(epID string, err error) {
+	c.markEndpointUnhealthy(epID, err)
+	if !c.closed.Load() {
+		go func() {
+			failCtx, failCancel := context.WithTimeout(context.Background(), c.cfg.DialTimeout)
+			defer failCancel()
+			c.failoverFrom(failCtx, epID)
+		}()
+	}
+}
+
+// runBoundedProbeSession executes one non-retried SSH session under a strict deadline with
+// cancellation isolation, close-grace waiting, and async failover on dead transports.
+func runBoundedProbeSession[T any](
+	c *Connector,
 	ctx context.Context,
-	script string,
 	deadline time.Duration,
-	maxOutputBytes int,
-) (ProbeBatchResult, error) {
-	if c == nil {
-		return ProbeBatchResult{}, ErrNoRouterEndpoint
+	failoverOnGraceExit bool,
+	execFn func(sess *ssh.Session) (T, error),
+) (T, error) {
+	var zero T
+	if c == nil || c.closed.Load() {
+		return zero, ErrNoRouterEndpoint
 	}
 	mc := c.acquireActiveConn()
 	if mc == nil {
-		return ProbeBatchResult{}, ErrNoRouterEndpoint
+		return zero, ErrNoRouterEndpoint
 	}
 
-	if deadline <= 0 {
-		deadline = c.probeSSHDeadline
-		if deadline <= 0 {
-			deadline = DefaultProbeSSHDeadline
-		}
-	}
-	if maxOutputBytes <= 0 {
-		maxOutputBytes = DefaultProbeBatchOutputBytes
-	}
 	closeGrace := c.probeCloseGrace
 	if closeGrace <= 0 {
 		closeGrace = DefaultProbeCloseGrace
@@ -78,18 +85,16 @@ func (c *Connector) RunProbeBatch(
 		}
 	}
 
-	type batchOutcome struct {
-		res          ProbeBatchResult
+	type outcome struct {
+		val          T
 		transportErr error
 	}
-	doneCh := make(chan batchOutcome, 1)
+	doneCh := make(chan outcome, 1)
 
 	go func() {
 		defer mc.release()
-		var out batchOutcome
-		defer func() {
-			doneCh <- out
-		}()
+		var out outcome
+		defer func() { doneCh <- out }()
 
 		if mc.client == nil {
 			out.transportErr = ErrNoRouterEndpoint
@@ -122,35 +127,7 @@ func (c *Connector) RunProbeBatch(
 			_ = sess.Close()
 		}()
 
-		outBuf := &cappedBuffer{limit: maxOutputBytes}
-		sess.Stdin = strings.NewReader(script)
-		sess.Stdout = outBuf
-		sess.Stderr = io.Discard
-
-		if err := sess.Start("sh -s"); err != nil {
-			out.transportErr = fmt.Errorf("%w: start sh -s: %v", ErrProbeTransport, err)
-			return
-		}
-
-		waitErr := sess.Wait()
-		snap, total := outBuf.Snapshot()
-		if waitErr == nil {
-			out.res = ProbeBatchResult{
-				Stdout:    snap,
-				Truncated: total > maxOutputBytes,
-			}
-			return
-		}
-		var exitErr *ssh.ExitError
-		if errors.As(waitErr, &exitErr) {
-			// Non-zero exit from script/probes does NOT implicate SSH transport health.
-			out.res = ProbeBatchResult{
-				Stdout:    snap,
-				Truncated: total > maxOutputBytes,
-			}
-			return
-		}
-		out.transportErr = fmt.Errorf("%w: %v", ErrProbeTransport, waitErr)
+		out.val, out.transportErr = execFn(sess)
 	}()
 
 	epID := mc.endpointID
@@ -158,43 +135,34 @@ func (c *Connector) RunProbeBatch(
 	case out := <-doneCh:
 		if out.transportErr != nil {
 			if ctx.Err() != nil {
-				return ProbeBatchResult{}, ctx.Err()
+				return zero, ctx.Err()
 			}
 			if errors.Is(out.transportErr, ErrProbeTransport) {
-				c.markEndpointUnhealthy(epID, out.transportErr)
-				if !c.closed.Load() {
-					go func() {
-						failCtx, failCancel := context.WithTimeout(context.Background(), c.cfg.DialTimeout)
-						defer failCancel()
-						c.failoverFrom(failCtx, epID)
-					}()
-				}
+				c.triggerAsyncFailover(epID, out.transportErr)
 			}
-			return ProbeBatchResult{}, out.transportErr
+			return zero, out.transportErr
 		}
-		return out.res, nil
+		return out.val, nil
 
 	case <-probeCtx.Done():
 		triggerAsyncCancel()
 
 		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			timer := time.NewTimer(closeGrace)
+			exitedCleanly := false
 			select {
 			case <-doneCh:
 				timer.Stop()
+				exitedCleanly = true
 			case <-timer.C:
 				mc.forceClose()
 			}
-			err := fmt.Errorf("%w: %v", ErrProbeTransport, probeCtx.Err())
-			c.markEndpointUnhealthy(epID, err)
-			if !c.closed.Load() {
-				go func() {
-					failCtx, failCancel := context.WithTimeout(context.Background(), c.cfg.DialTimeout)
-					defer failCancel()
-					c.failoverFrom(failCtx, epID)
-				}()
+			if !exitedCleanly || failoverOnGraceExit {
+				err := fmt.Errorf("%w: %v", ErrProbeTransport, probeCtx.Err())
+				c.triggerAsyncFailover(epID, err)
+				return zero, err
 			}
-			return ProbeBatchResult{}, err
+			return zero, probeCtx.Err()
 		}
 
 		remaining := time.Until(probeDeadline) + closeGrace
@@ -211,6 +179,50 @@ func (c *Connector) RunProbeBatch(
 				m.forceClose()
 			}
 		}(mc, remaining)
-		return ProbeBatchResult{}, ctx.Err()
+		return zero, ctx.Err()
 	}
+}
+
+// RunProbeBatch executes a self-contained POSIX sh script over the active router SSH connection
+// as a single non-retried exec session with a strict deadline and bounded stdout capture.
+// It never dials replacement paths synchronously and tears down the shared SSH transport
+// only when the session fails to exit cleanly past its deadline.
+func (c *Connector) RunProbeBatch(
+	ctx context.Context,
+	script string,
+	deadline time.Duration,
+	maxOutputBytes int,
+) (ProbeBatchResult, error) {
+	if deadline <= 0 {
+		deadline = c.probeSSHDeadline
+		if deadline <= 0 {
+			deadline = DefaultProbeSSHDeadline
+		}
+	}
+	if maxOutputBytes <= 0 {
+		maxOutputBytes = DefaultProbeBatchOutputBytes
+	}
+
+	return runBoundedProbeSession(c, ctx, deadline, true, func(sess *ssh.Session) (ProbeBatchResult, error) {
+		outBuf := common.NewCappedBuffer(maxOutputBytes)
+		sess.Stdin = strings.NewReader(script)
+		sess.Stdout = outBuf
+		sess.Stderr = io.Discard
+
+		if err := sess.Start("sh -s"); err != nil {
+			return ProbeBatchResult{}, fmt.Errorf("%w: start sh -s: %v", ErrProbeTransport, err)
+		}
+
+		waitErr := sess.Wait()
+		snap, total := outBuf.Snapshot()
+		if waitErr == nil {
+			return ProbeBatchResult{Stdout: snap, Truncated: total > maxOutputBytes}, nil
+		}
+		var exitErr *ssh.ExitError
+		if errors.As(waitErr, &exitErr) {
+			// Non-zero exit from script/probes does NOT implicate SSH transport health.
+			return ProbeBatchResult{Stdout: snap, Truncated: total > maxOutputBytes}, nil
+		}
+		return ProbeBatchResult{}, fmt.Errorf("%w: %v", ErrProbeTransport, waitErr)
+	})
 }

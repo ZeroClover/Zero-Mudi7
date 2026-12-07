@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -18,7 +18,7 @@ import {
   Webhook,
   Zap,
 } from "lucide-react";
-import { formatActionType } from "@/lib/format";
+import { formatActionType, formatLocalDateTime } from "@/lib/format";
 import {
   SCHEDULE_PRESET_CRON,
   getShellVariableGroups,
@@ -33,8 +33,10 @@ import {
   type TriggerSource,
 } from "@/lib/rules";
 import type { NetworkMonitorView } from "@/lib/monitors";
+import { moveArrayItem, useFlipUpward, usePopoverDismiss } from "@/lib/ui";
 import type { InboundWebhookView, OutboundWebhookView } from "@/lib/webhooks";
 import { cn } from "@/lib/utils";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -44,6 +46,24 @@ import { Switch } from "@/components/ui/table";
 import type { CredentialView } from "@/pages/CredentialsPage";
 import { ExpressionEditor } from "./ExpressionEditor";
 import { RuleSelect } from "./RuleSelect";
+
+export interface RuleDraft {
+  editingId: string;
+  editingPriority: number;
+  name: string;
+  enabled: boolean;
+  kind: RuleKind;
+  triggerSource: TriggerSource;
+  inboundWebhookId: string;
+  networkMonitorId: string;
+  schedulePreset: SchedulePreset;
+  cronExpression: string;
+  stopOnMatch: boolean;
+  rateLimitCount: string;
+  rateLimitTouched: boolean;
+  rateLimitWindow: string;
+  actions: ActionConfig[];
+}
 
 function VariablePickerPopover({
   groups,
@@ -55,35 +75,11 @@ function VariablePickerPopover({
   onInsert: (token: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [openUpward, setOpenUpward] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    if (buttonRef.current) {
-      const rect = buttonRef.current.getBoundingClientRect();
-      const spaceBelow = window.innerHeight - rect.bottom;
-      setOpenUpward(spaceBelow < 320 && rect.top > spaceBelow);
-    }
-    const handlePointerDown = (ev: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleEscape = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setOpen(false);
-        buttonRef.current?.focus();
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleEscape);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleEscape);
-    };
-  }, [open]);
+  const close = useCallback(() => setOpen(false), []);
+  usePopoverDismiss(open, containerRef, close, buttonRef);
+  const openUpward = useFlipUpward(open, buttonRef, 320);
 
   return (
     <div ref={containerRef} className="relative">
@@ -150,20 +146,9 @@ function VariablePickerPopover({
 }
 
 interface RuleEditorProps {
-  editingId: string;
-  ruleName: string;
-  ruleEnabled: boolean;
-  ruleKind: RuleKind;
-  triggerSource: TriggerSource;
-  inboundWebhookId: string;
-  networkMonitorId: string;
-  schedulePreset: SchedulePreset;
-  cronExpression: string;
+  draft: RuleDraft;
   cronPreview: CronValidateResult | null;
   cronValidating: boolean;
-  stopOnMatch: boolean;
-  rateLimitCount: string;
-  rateLimitWindow: string;
   editorMode: "visual" | "raw";
   dnf: DNFModel;
   expression: string;
@@ -171,7 +156,6 @@ interface RuleEditorProps {
   diagError: DiagnosticError | null;
   rawInvalid: boolean;
   saveError: string;
-  actions: ActionConfig[];
   saving: boolean;
   emptyMSISDN: boolean;
   sshCreds: CredentialView[];
@@ -180,55 +164,29 @@ interface RuleEditorProps {
   monitors: NetworkMonitorView[];
   stockFailoverEnabled?: boolean;
   simNames?: string[];
-  onChangeRuleName: (v: string) => void;
-  onChangeRuleEnabled: (v: boolean) => void;
+  onPatchDraft: (patch: Partial<RuleDraft>) => void;
   onChangeRuleKind: (v: RuleKind) => void;
   onChangeTriggerSource: (v: TriggerSource) => void;
-  onChangeInboundWebhookId: (v: string) => void;
-  onChangeNetworkMonitorId: (v: string) => void;
-  onChangeSchedulePreset: (v: SchedulePreset) => void;
-  onChangeCronExpression: (v: string) => void;
-  onChangeStopOnMatch: (v: boolean) => void;
-  onChangeRateLimitCount: (v: string) => void;
-  onChangeRateLimitWindow: (v: string) => void;
   onUpdateDNF: (nextDNF: DNFModel, immediate?: boolean) => void;
   onChangeExpression: (nextExpr: string) => void;
   onSwitchToVisual: () => void;
   onSwitchToRaw: () => void;
-  onChangeActions: (nextActions: ActionConfig[]) => void;
   onOpenDryRun: () => void;
   onCancel: () => void;
   onSave: (e: React.FormEvent) => void;
 }
 
-function getActionIcon(type: ActionConfig["type"]) {
-  switch (type) {
-    case "exec_shell":
-      return Terminal;
-    case "send_sms":
-      return Send;
-    case "switch_sim":
-      return ArrowLeftRight;
-    case "webhook":
-      return Webhook;
-  }
-}
+const ACTION_ICONS = {
+  exec_shell: Terminal,
+  send_sms: Send,
+  switch_sim: ArrowLeftRight,
+  webhook: Webhook,
+} as const;
 
 export function RuleEditor({
-  editingId,
-  ruleName,
-  ruleEnabled,
-  ruleKind,
-  triggerSource,
-  inboundWebhookId,
-  networkMonitorId,
-  schedulePreset,
-  cronExpression,
+  draft,
   cronPreview,
   cronValidating,
-  stopOnMatch,
-  rateLimitCount,
-  rateLimitWindow,
   editorMode,
   dnf,
   expression,
@@ -236,7 +194,6 @@ export function RuleEditor({
   diagError,
   rawInvalid,
   saveError,
-  actions,
   saving,
   emptyMSISDN,
   sshCreds,
@@ -245,48 +202,40 @@ export function RuleEditor({
   monitors,
   stockFailoverEnabled,
   simNames,
-  onChangeRuleName,
-  onChangeRuleEnabled,
+  onPatchDraft,
   onChangeRuleKind,
   onChangeTriggerSource,
-  onChangeInboundWebhookId,
-  onChangeNetworkMonitorId,
-  onChangeSchedulePreset,
-  onChangeCronExpression,
-  onChangeStopOnMatch,
-  onChangeRateLimitCount,
-  onChangeRateLimitWindow,
   onUpdateDNF,
   onChangeExpression,
   onSwitchToVisual,
   onSwitchToRaw,
-  onChangeActions,
   onOpenDryRun,
   onCancel,
   onSave,
 }: RuleEditorProps) {
+  const {
+    editingId,
+    name: ruleName,
+    enabled: ruleEnabled,
+    kind: ruleKind,
+    triggerSource,
+    inboundWebhookId,
+    networkMonitorId,
+    schedulePreset,
+    cronExpression,
+    stopOnMatch,
+    rateLimitCount,
+    rateLimitWindow,
+    actions,
+  } = draft;
+
   const [addActionOpen, setAddActionOpen] = useState(false);
   const addActionRef = useRef<HTMLDivElement | null>(null);
   const textareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
+  const closeAddAction = useCallback(() => setAddActionOpen(false), []);
+  usePopoverDismiss(addActionOpen, addActionRef, closeAddAction);
 
-  useEffect(() => {
-    if (!addActionOpen) return;
-    const handlePointerDown = (ev: MouseEvent) => {
-      if (addActionRef.current && !addActionRef.current.contains(ev.target as Node)) {
-        setAddActionOpen(false);
-      }
-    };
-    const handleEscape = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setAddActionOpen(false);
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleEscape);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleEscape);
-    };
-  }, [addActionOpen]);
-
+  const setActions = (next: ActionConfig[]) => onPatchDraft({ actions: next });
   const isInboundSMS = ruleKind === "trigger" && triggerSource === "inbound_sms";
 
   const shellVarGroups = useMemo(
@@ -300,42 +249,26 @@ export function RuleEditor({
 
   const addActionOfType = (type: ActionConfig["type"]) => {
     setAddActionOpen(false);
-    switch (type) {
-      case "exec_shell":
-        onChangeActions([
-          ...actions,
-          { type: "exec_shell", target: "router", script: "", timeout_seconds: 15 },
-        ]);
-        break;
-      case "send_sms":
-        onChangeActions([
-          ...actions,
-          isInboundSMS
+    const created: ActionConfig =
+      type === "exec_shell"
+        ? { type: "exec_shell", target: "router", script: "", timeout_seconds: 15 }
+        : type === "send_sms"
+          ? isInboundSMS
             ? { type: "send_sms", recipient: "{{sms.sender}}", slot_mode: "same_as_incoming", template: "" }
-            : { type: "send_sms", recipient: "", slot_mode: "active_data_slot", template: "" },
-        ]);
-        break;
-      case "switch_sim":
-        onChangeActions([...actions, { type: "switch_sim", switch_target: "other_slot" }]);
-        break;
-      case "webhook":
-        onChangeActions([...actions, { type: "webhook", webhook_ids: [] }]);
-        break;
-    }
+            : { type: "send_sms", recipient: "", slot_mode: "active_data_slot", template: "" }
+          : type === "switch_sim"
+            ? { type: "switch_sim", switch_target: "other_slot" }
+            : { type: "webhook", webhook_ids: [] };
+    setActions([...actions, created]);
   };
 
   const moveAction = (idx: number, delta: -1 | 1) => {
-    const target = idx + delta;
-    if (target < 0 || target >= actions.length) return;
-    const next = [...actions];
-    [next[idx], next[target]] = [next[target], next[idx]];
-    onChangeActions(next);
+    const next = moveArrayItem(actions, idx, delta);
+    if (next) setActions(next);
   };
 
   const updateAction = (idx: number, patch: Partial<ActionConfig>) => {
-    const next = [...actions];
-    next[idx] = { ...next[idx], ...patch };
-    onChangeActions(next);
+    setActions(actions.map((a, i) => (i === idx ? { ...a, ...patch } : a)));
   };
 
   const insertIntoActionTextarea = (
@@ -424,7 +357,7 @@ export function RuleEditor({
             <Input
               id="rule-name-input"
               value={ruleName}
-              onChange={(e) => onChangeRuleName(e.target.value)}
+              onChange={(e) => onPatchDraft({ name: e.target.value })}
               required
               placeholder="Rule name"
               className="rounded-lg"
@@ -528,7 +461,7 @@ export function RuleEditor({
                           badge: iw.enabled ? "Active" : "Disabled",
                         })),
                       ]}
-                      onChange={onChangeInboundWebhookId}
+                      onChange={(v) => onPatchDraft({ inboundWebhookId: v })}
                     />
                   </div>
                 )}
@@ -554,7 +487,7 @@ export function RuleEditor({
                           badge: m.enabled ? "Enabled" : "Disabled",
                         })),
                       ]}
-                      onChange={onChangeNetworkMonitorId}
+                      onChange={(v) => onPatchDraft({ networkMonitorId: v })}
                     />
                   </div>
                 )}
@@ -580,7 +513,7 @@ export function RuleEditor({
                           sublabel: "5-field cron or descriptor",
                         },
                       ]}
-                      onChange={(v) => onChangeSchedulePreset(v as SchedulePreset)}
+                      onChange={(v) => onPatchDraft({ schedulePreset: v as SchedulePreset })}
                     />
                   </div>
 
@@ -606,7 +539,7 @@ export function RuleEditor({
                           : SCHEDULE_PRESET_CRON[schedulePreset]
                       }
                       readOnly={schedulePreset !== "custom"}
-                      onChange={(e) => onChangeCronExpression(e.target.value)}
+                      onChange={(e) => onPatchDraft({ cronExpression: e.target.value })}
                       placeholder="5-field cron or descriptor"
                       className="rounded-lg font-mono text-xs"
                     />
@@ -645,7 +578,7 @@ export function RuleEditor({
                                 key={i}
                                 className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:bg-slate-900 dark:text-slate-300"
                               >
-                                {new Date(ts).toLocaleString()}
+                                {formatLocalDateTime(ts)}
                               </span>
                             ))}
                           </div>
@@ -672,7 +605,7 @@ export function RuleEditor({
                 Disabled rules stay saved without executing.
               </div>
             </div>
-            <Switch checked={ruleEnabled} onCheckedChange={onChangeRuleEnabled} aria-label="Enable rule" />
+            <Switch checked={ruleEnabled} onCheckedChange={(v) => onPatchDraft({ enabled: v })} aria-label="Enable rule" />
           </div>
         </CardContent>
       </Card>
@@ -787,7 +720,7 @@ export function RuleEditor({
             </div>
           ) : (
             actions.map((act, idx) => {
-              const Icon = getActionIcon(act.type);
+              const Icon = ACTION_ICONS[act.type];
               const scriptRefKey = `script-${idx}`;
               const templateRefKey = `template-${idx}`;
               return (
@@ -847,7 +780,7 @@ export function RuleEditor({
                         type="button"
                         size="icon"
                         variant="ghost"
-                        onClick={() => onChangeActions(actions.filter((_, i) => i !== idx))}
+                        onClick={() => setActions(actions.filter((_, i) => i !== idx))}
                         title="Remove action"
                       >
                         <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
@@ -1134,7 +1067,7 @@ export function RuleEditor({
                     sublabel: "Halt evaluation for this event once matched",
                   },
                 ]}
-                onChange={(v) => onChangeStopOnMatch(v === "stop")}
+                onChange={(v) => onPatchDraft({ stopOnMatch: v === "stop" })}
               />
             </div>
           ) : (
@@ -1157,7 +1090,7 @@ export function RuleEditor({
                   type="number"
                   min={0}
                   value={rateLimitCount}
-                  onChange={(e) => onChangeRateLimitCount(e.target.value)}
+                  onChange={(e) => onPatchDraft({ rateLimitCount: e.target.value, rateLimitTouched: true })}
                   aria-label="Max triggers"
                   className="rounded-lg"
                 />
@@ -1168,7 +1101,7 @@ export function RuleEditor({
                   type="number"
                   min={1}
                   value={rateLimitWindow}
-                  onChange={(e) => onChangeRateLimitWindow(e.target.value)}
+                  onChange={(e) => onPatchDraft({ rateLimitWindow: e.target.value })}
                   aria-label="Rate limit window seconds"
                   disabled={parsedRateLimitCount === 0}
                   className="rounded-lg"
@@ -1191,10 +1124,12 @@ export function RuleEditor({
       </fieldset>
 
       {saveError && (
-        <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50/90 px-4 py-3 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/35 dark:text-red-300">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
-          <span>{saveError}</span>
-        </div>
+        <AlertBanner
+          icon={<AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />}
+          className="items-start rounded-xl py-3"
+        >
+          {saveError}
+        </AlertBanner>
       )}
 
       {/* Bottom Action Bar */}

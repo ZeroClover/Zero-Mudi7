@@ -21,6 +21,9 @@ import {
   formatRouterHashValue,
   formatSwitchState,
 } from "@/lib/format";
+import { refreshLiveInitialState, useLiveSelector } from "@/lib/liveStore";
+import { moveArrayItem } from "@/lib/ui";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -97,19 +100,11 @@ export interface RouterPoolStatus {
   endpoints: EndpointStatus[];
 }
 
-export function RouterSettingsPage({
-  poolStatus,
-  onRefreshStatus,
-  embedded = false,
-}: {
-  poolStatus: RouterPoolStatus | null;
-  onRefreshStatus: () => void;
-  embedded?: boolean;
-}) {
+export function RouterSettingsPage() {
+  const poolStatus = useLiveSelector((s) => s.poolStatus);
   const [sshCreds, setSshCreds] = useState<CredentialView[]>([]);
   const [selectedCredId, setSelectedCredId] = useState("");
   const [endpoints, setEndpoints] = useState<{ credential_id: string; enabled: boolean }[]>([]);
-  const [dirty, setDirty] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
@@ -131,24 +126,22 @@ export function RouterSettingsPage({
       const res = await apiFetch<{ credentials: CredentialView[] }>("/api/credentials");
       const sshOnly = (res.credentials || []).filter((c) => c.type === "ssh");
       setSshCreds(sshOnly);
-      if (!selectedCredId) {
-        const firstValid = sshOnly.find((c) => c.config.shell === "sh" || c.config.shell === "bash");
-        if (firstValid) setSelectedCredId(firstValid.id);
-      }
+      const firstValid = sshOnly.find((c) => c.config.shell === "sh" || c.config.shell === "bash");
+      if (firstValid) setSelectedCredId((prev) => prev || firstValid.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load SSH credentials");
     }
-  }, [selectedCredId]);
+  }, []);
 
   useEffect(() => {
-    loadCreds();
+    void loadCreds();
   }, [loadCreds]);
 
   useEffect(() => {
-    if (!dirty && poolStatus) {
+    if (poolStatus) {
       setEndpoints(poolStatus.endpoints.map((ep) => ({ credential_id: ep.credential_id, enabled: ep.enabled })));
     }
-  }, [poolStatus, dirty]);
+  }, [poolStatus]);
 
   const savePool = async (nextList: { credential_id: string; enabled: boolean }[]) => {
     setSaving(true);
@@ -158,8 +151,7 @@ export function RouterSettingsPage({
         method: "PUT",
         body: JSON.stringify({ endpoints: nextList }),
       });
-      setDirty(false);
-      onRefreshStatus();
+      void refreshLiveInitialState();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to save router endpoints");
     } finally {
@@ -168,18 +160,15 @@ export function RouterSettingsPage({
   };
 
   const addPath = async () => {
-    if (!selectedCredId) return;
-    if (endpoints.some((e) => e.credential_id === selectedCredId)) return;
+    if (!selectedCredId || endpoints.some((e) => e.credential_id === selectedCredId)) return;
     const next = [...endpoints, { credential_id: selectedCredId, enabled: true }];
     setEndpoints(next);
     await savePool(next);
   };
 
   const movePath = async (idx: number, delta: -1 | 1) => {
-    const target = idx + delta;
-    if (target < 0 || target >= endpoints.length) return;
-    const next = [...endpoints];
-    [next[idx], next[target]] = [next[target], next[idx]];
+    const next = moveArrayItem(endpoints, idx, delta);
+    if (!next) return;
     setEndpoints(next);
     await savePool(next);
   };
@@ -201,7 +190,7 @@ export function RouterSettingsPage({
     setError("");
     try {
       await apiFetch("/api/router/probe", { method: "POST" });
-      onRefreshStatus();
+      void refreshLiveInitialState();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Probe failed");
     } finally {
@@ -396,11 +385,7 @@ export function RouterSettingsPage({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          {embedded ? (
-            <h2 className="text-base font-semibold">Router Multi-Path Pool &amp; SMS Wakeup Hook</h2>
-          ) : (
-            <h1 className="text-xl font-semibold">Router Multi-Path Pool &amp; Inbound Webhook</h1>
-          )}
+          <h2 className="text-base font-semibold">Router Multi-Path Pool &amp; SMS Wakeup Hook</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Priority-ordered SSH endpoints (LAN → Tailscale → WAN) with Dropbear-safe keepalive and automatic failback.
           </p>
@@ -418,23 +403,19 @@ export function RouterSettingsPage({
       </div>
 
       {poolStatus?.shell_mismatch_warning && (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200">
+        <AlertBanner variant="warning">
           Shell consistency warning: enabled router paths mix <code>sh</code> and <code>bash</code> credentials.
-        </div>
+        </AlertBanner>
       )}
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
-        <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-800 dark:border-blue-500/40 dark:bg-blue-950/30 dark:text-blue-200">
+        <AlertBanner variant="info">
           Switch Status: <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
-        </div>
+        </AlertBanner>
       )}
 
-      {error && (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
-          {error}
-        </div>
-      )}
+      {error && <AlertBanner>{error}</AlertBanner>}
 
       <Card>
         <CardHeader>
@@ -545,16 +526,12 @@ export function RouterSettingsPage({
         maxWidthClass="max-w-2xl"
       >
         <div className="space-y-4">
-          {whError && (
-            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
-              {whError}
-            </div>
-          )}
+          {whError && <AlertBanner className="rounded-md px-3 py-2">{whError}</AlertBanner>}
 
           {whNotice && (
-            <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/30 dark:text-emerald-300">
+            <AlertBanner variant="success" className="rounded-md px-3 py-2">
               {whNotice}
-            </div>
+            </AlertBanner>
           )}
 
           {whLoading ? (
@@ -601,11 +578,11 @@ export function RouterSettingsPage({
                 )}
 
                 {hookStatus.state === "modified" && hookStatus.token_in_sync === false && (
-                  <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200">
+                  <AlertBanner variant="warning" className="rounded-md px-3 py-2">
                     {!hookStatus.hook_script_present
                       ? "/etc/mudi7-dashboard-hook.sh is missing on the router. Click Update Hook to recreate it, or Restore to revert /etc/forward."
                       : "The router hook token does not match the current dashboard secret. Click Update Hook to sync it."}
-                  </div>
+                  </AlertBanner>
                 )}
 
                 <div className="space-y-1 border-t border-slate-200 pt-2 font-mono text-[11px] text-slate-600 dark:border-slate-800/80 dark:text-slate-400">

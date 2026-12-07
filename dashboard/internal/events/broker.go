@@ -2,7 +2,6 @@ package events
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -113,11 +112,19 @@ func (b *Broker) DisconnectAll() {
 
 // Publish broadcasts an event to all active subscribers without blocking on slow clients.
 func (b *Broker) Publish(eventType string, data any) {
+	if b.count.Load() == 0 {
+		return
+	}
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return
 	}
-	frame := []byte(fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, payload))
+	frame := make([]byte, 0, len(eventType)+len(payload)+16)
+	frame = append(frame, "event: "...)
+	frame = append(frame, eventType...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, payload...)
+	frame = append(frame, "\n\n"...)
 
 	b.mu.RLock()
 	defer b.mu.RUnlock()

@@ -1,9 +1,10 @@
 package monitors
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
 // Handler exposes HTTP REST endpoints for Network Monitors under /api/automation/monitors.
@@ -31,16 +32,25 @@ func (h *Handler) Register(apiMux *http.ServeMux) {
 func (h *Handler) handleList(w http.ResponseWriter, _ *http.Request) {
 	views, err := h.mgr.ListViews()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"monitors": views})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"monitors": views})
+}
+
+func (h *Handler) writeSavedView(w http.ResponseWriter, status int, action string, mon *Monitor) {
+	h.mgr.PublishMonitorUpdated(action, mon.ID)
+	if view, err := h.mgr.GetView(mon.ID); err == nil {
+		common.WriteJSON(w, status, view)
+		return
+	}
+	common.WriteJSON(w, status, mon)
 }
 
 func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 	var req SaveRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 256*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	mon, err := h.store.Create(req)
@@ -48,55 +58,35 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, err)
 		return
 	}
-	h.mgr.PublishMonitorUpdated("created", mon.ID)
-	view, err := h.mgr.GetView(mon.ID)
-	if err != nil {
-		writeJSON(w, http.StatusCreated, mon)
-		return
-	}
-	writeJSON(w, http.StatusCreated, view)
+	h.writeSavedView(w, http.StatusCreated, "created", mon)
 }
 
 func (h *Handler) handleUpdate(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
 	var req SaveRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 256*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
-	mon, err := h.store.Update(id, req)
+	mon, err := h.store.Update(r.PathValue("id"), req)
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
-	h.mgr.PublishMonitorUpdated("updated", mon.ID)
-	view, err := h.mgr.GetView(mon.ID)
-	if err != nil {
-		writeJSON(w, http.StatusOK, mon)
-		return
-	}
-	writeJSON(w, http.StatusOK, view)
+	h.writeSavedView(w, http.StatusOK, "updated", mon)
 }
 
 func (h *Handler) handleDuplicate(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
 	var req DuplicateRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 64*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
-	mon, err := h.store.Duplicate(id, req)
+	mon, err := h.store.Duplicate(r.PathValue("id"), req)
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
-	h.mgr.PublishMonitorUpdated("created", mon.ID)
-	view, err := h.mgr.GetView(mon.ID)
-	if err != nil {
-		writeJSON(w, http.StatusCreated, mon)
-		return
-	}
-	writeJSON(w, http.StatusCreated, view)
+	h.writeSavedView(w, http.StatusCreated, "created", mon)
 }
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -106,23 +96,22 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mgr.PublishMonitorUpdated("deleted", id)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Handler) handleTestSaved(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	res, err := h.mgr.TestSaved(r.Context(), id)
+	res, err := h.mgr.TestSaved(r.Context(), r.PathValue("id"))
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	common.WriteJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) handleTestDraft(w http.ResponseWriter, r *http.Request) {
 	var req SaveRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 256*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	res, err := h.mgr.TestDraft(r.Context(), req)
@@ -130,7 +119,7 @@ func (h *Handler) handleTestDraft(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	common.WriteJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) writeError(w http.ResponseWriter, err error) {
@@ -138,29 +127,19 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 	var confErr *ConflictError
 	switch {
 	case errors.Is(err, ErrNotFound):
-		writeJSONError(w, http.StatusNotFound, err.Error())
+		common.WriteJSONError(w, http.StatusNotFound, err.Error())
 	case errors.As(err, &valErr):
-		writeJSONError(w, http.StatusBadRequest, valErr.Message)
+		common.WriteJSONError(w, http.StatusBadRequest, valErr.Message)
 	case errors.As(err, &confErr):
 		usedBy := confErr.UsedBy
 		if usedBy == nil {
 			usedBy = []Reference{}
 		}
-		writeJSON(w, http.StatusConflict, map[string]any{
+		common.WriteJSON(w, http.StatusConflict, map[string]any{
 			"error":   confErr.Message,
 			"used_by": usedBy,
 		})
 	default:
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

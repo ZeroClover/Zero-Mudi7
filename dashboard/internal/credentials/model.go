@@ -2,61 +2,20 @@ package credentials
 
 import (
 	"encoding/json"
-	"fmt"
-	"strings"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
 const (
 	TypeSSH = "ssh"
 
-	ModeInherit = "inherit"
-	ModeReplace = "replace"
-	ModeClear   = "clear"
+	ModeInherit = common.ModeInherit
+	ModeReplace = common.ModeReplace
+	ModeClear   = common.ModeClear
 )
 
 // SecretInput supports explicit inherit/replace/clear semantics as well as plain string values on creation.
-type SecretInput struct {
-	Mode  string `json:"mode"`
-	Value string `json:"value,omitempty"`
-}
-
-// UnmarshalJSON accepts either {"mode":"...","value":"..."} or a plain JSON string.
-func (s *SecretInput) UnmarshalJSON(data []byte) error {
-	var str string
-	if err := json.Unmarshal(data, &str); err == nil {
-		if str == "" {
-			s.Mode = ModeClear
-			s.Value = ""
-		} else {
-			s.Mode = ModeReplace
-			s.Value = str
-		}
-		return nil
-	}
-	type alias struct {
-		Mode  string `json:"mode"`
-		Value string `json:"value"`
-	}
-	var obj alias
-	if err := json.Unmarshal(data, &obj); err != nil {
-		return err
-	}
-	mode := strings.ToLower(strings.TrimSpace(obj.Mode))
-	switch mode {
-	case "", ModeInherit:
-		s.Mode = ModeInherit
-		s.Value = ""
-	case ModeReplace:
-		s.Mode = ModeReplace
-		s.Value = obj.Value
-	case ModeClear:
-		s.Mode = ModeClear
-		s.Value = ""
-	default:
-		return fmt.Errorf("invalid secret mode %q", obj.Mode)
-	}
-	return nil
-}
+type SecretInput = common.SecretInput
 
 // SSHConfig stores non-secret SSH connection attributes.
 type SSHConfig struct {

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/credentials"
 	"zero-mudi7/dashboard/internal/monitors"
 	"zero-mudi7/dashboard/internal/rules/dsl"
@@ -107,46 +108,27 @@ func (p ruleSavePayload) toRule() Rule {
 }
 
 func (h *Handler) handleOverview(w http.ResponseWriter, _ *http.Request) {
-	allRules, err := h.store.ListRules()
+	totalRules, enabledCount, triggeredCount, scheduledCount, err := h.store.OverviewRuleCounts()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	var enabledCount, triggeredCount, scheduledCount int
-	for _, r := range allRules {
-		if r.Enabled {
-			enabledCount++
-		}
-		if r.Kind == dsl.KindSchedule {
-			scheduledCount++
-		} else {
-			triggeredCount++
-		}
 	}
 
 	var outboundCount, inboundCount, inboundEnabled int
 	if h.webhooks != nil {
-		if outs, err := h.webhooks.ListOutbound(); err == nil {
-			outboundCount = len(outs)
-		}
-		if ins, err := h.webhooks.ListInbound(); err == nil {
-			inboundCount = len(ins)
-			for _, iw := range ins {
-				if iw.Enabled {
-					inboundEnabled++
-				}
-			}
+		if o, in, inEn, wErr := h.webhooks.OverviewCounts(); wErr == nil {
+			outboundCount, inboundCount, inboundEnabled = o, in, inEn
 		}
 	}
 
 	execStats, err := h.store.ExecutionStatsSince(time.Now().UTC().Add(-24 * time.Hour))
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	recentAudit, err := h.store.ListAuditLogsFiltered(AuditFilter{Limit: 10})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -155,9 +137,9 @@ func (h *Handler) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		monCounts = h.monitors.OverviewCounts()
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	common.WriteJSON(w, http.StatusOK, map[string]any{
 		"rules": map[string]int{
-			"total":     len(allRules),
+			"total":     totalRules,
 			"enabled":   enabledCount,
 			"triggered": triggeredCount,
 			"scheduled": scheduledCount,
@@ -176,10 +158,10 @@ func (h *Handler) handleOverview(w http.ResponseWriter, _ *http.Request) {
 func (h *Handler) handleList(w http.ResponseWriter, _ *http.Request) {
 	items, err := h.store.ListRules()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rules": items})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"rules": items})
 }
 
 func (h *Handler) validateRuleCredentials(req Rule) error {
@@ -188,7 +170,7 @@ func (h *Handler) validateRuleCredentials(req Rule) error {
 	if kind == "" || kind == dsl.KindTrigger {
 		if triggerSource == dsl.TriggerSourceInboundWebhook && strings.TrimSpace(req.InboundWebhookID) != "" {
 			if h.webhooks != nil {
-				if _, err := h.webhooks.GetInbound(strings.TrimSpace(req.InboundWebhookID)); err != nil {
+				if exists, err := h.webhooks.InboundExists(strings.TrimSpace(req.InboundWebhookID)); err != nil || !exists {
 					return &RuleValidationError{Message: fmt.Sprintf("inbound_webhook_id %q not found", req.InboundWebhookID)}
 				}
 			}
@@ -206,18 +188,18 @@ func (h *Handler) validateRuleCredentials(req Rule) error {
 		switch a.Type {
 		case "exec_shell":
 			if a.Target == TargetExternalSSH && a.CredentialID != "" && h.engine != nil && h.engine.creds != nil {
-				c, err := h.engine.creds.Get(a.CredentialID)
+				name, cType, err := h.engine.creds.GetTypeAndName(a.CredentialID)
 				if err != nil {
 					return &RuleValidationError{Message: fmt.Sprintf("action %d (exec_shell): credential %q not found", i+1, a.CredentialID)}
 				}
-				if c.Type != credentials.TypeSSH {
-					return &RuleValidationError{Message: fmt.Sprintf("action %d (exec_shell): credential %q must be of type ssh (got %s)", i+1, c.Name, c.Type)}
+				if cType != credentials.TypeSSH {
+					return &RuleValidationError{Message: fmt.Sprintf("action %d (exec_shell): credential %q must be of type ssh (got %s)", i+1, name, cType)}
 				}
 			}
 		case "webhook":
 			if h.webhooks != nil {
 				for _, id := range a.WebhookIDs {
-					if _, err := h.webhooks.GetOutbound(id); err != nil {
+					if exists, err := h.webhooks.OutboundExists(id); err != nil || !exists {
 						return &RuleValidationError{Message: fmt.Sprintf("action %d (webhook): outbound webhook %q not found", i+1, id)}
 					}
 				}
@@ -239,41 +221,17 @@ func (h *Handler) outboundRuleIDSet() (map[string]struct{}, bool, error) {
 }
 
 func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
-	var payload ruleSavePayload
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
-		return
-	}
-	req := payload.toRule()
-
-	h.refMu.Lock()
-	if err := h.validateRuleCredentials(req); err != nil {
-		h.refMu.Unlock()
-		h.writeRuleError(w, err)
-		return
-	}
-	outboundIDs, skipLookup, err := h.outboundRuleIDSet()
-	if err != nil {
-		h.refMu.Unlock()
-		writeJSONError(w, http.StatusInternalServerError, "failed to load outbound webhook IDs")
-		return
-	}
-	saved, err := h.store.SaveRuleWithOutboundIDs("", req, outboundIDs, skipLookup)
-	h.refMu.Unlock()
-	if err != nil {
-		h.writeRuleError(w, err)
-		return
-	}
-	if h.cronSched != nil {
-		h.cronSched.Reload()
-	}
-	writeJSON(w, http.StatusCreated, saved)
+	h.handleSave(w, r, "", http.StatusCreated)
 }
 
 func (h *Handler) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	h.handleSave(w, r, r.PathValue("id"), http.StatusOK)
+}
+
+func (h *Handler) handleSave(w http.ResponseWriter, r *http.Request, id string, status int) {
 	var payload ruleSavePayload
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &payload, 256*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	req := payload.toRule()
@@ -287,10 +245,10 @@ func (h *Handler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	outboundIDs, skipLookup, err := h.outboundRuleIDSet()
 	if err != nil {
 		h.refMu.Unlock()
-		writeJSONError(w, http.StatusInternalServerError, "failed to load outbound webhook IDs")
+		common.WriteJSONError(w, http.StatusInternalServerError, "failed to load outbound webhook IDs")
 		return
 	}
-	saved, err := h.store.SaveRuleWithOutboundIDs(r.PathValue("id"), req, outboundIDs, skipLookup)
+	saved, err := h.store.SaveRuleWithOutboundIDs(id, req, outboundIDs, skipLookup)
 	h.refMu.Unlock()
 	if err != nil {
 		h.writeRuleError(w, err)
@@ -299,7 +257,7 @@ func (h *Handler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	if h.cronSched != nil {
 		h.cronSched.Reload()
 	}
-	writeJSON(w, http.StatusOK, saved)
+	common.WriteJSON(w, status, saved)
 }
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -313,7 +271,7 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	if h.cronSched != nil {
 		h.cronSched.Reload()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Handler) handleReorder(w http.ResponseWriter, r *http.Request) {
@@ -323,15 +281,15 @@ func (h *Handler) handleReorder(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024))
 	dec.UseNumber()
 	if err := dec.Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	if err := h.store.ReorderRules(req.RuleIDs); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	items, _ := h.store.ListRules()
-	writeJSON(w, http.StatusOK, map[string]any{"rules": items})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"rules": items})
 }
 
 func (h *Handler) handleParse(w http.ResponseWriter, r *http.Request) {
@@ -344,13 +302,13 @@ func (h *Handler) handleParse(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024))
 	dec.UseNumber()
 	if err := dec.Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 
 	outboundIDs, skipLookup, err := h.outboundRuleIDSet()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to load outbound webhook IDs")
+		common.WriteJSONError(w, http.StatusInternalServerError, "failed to load outbound webhook IDs")
 		return
 	}
 	pctx := dsl.ParseContext{
@@ -363,16 +321,16 @@ func (h *Handler) handleParse(w http.ResponseWriter, r *http.Request) {
 	if req.DNF != nil {
 		expr, diag := dsl.FromDNFForContext(*req.DNF, pctx)
 		if diag != nil {
-			writeJSON(w, http.StatusOK, dsl.ParseResponse{Valid: false, Diagnostic: diag})
+			common.WriteJSON(w, http.StatusOK, dsl.ParseResponse{Valid: false, Diagnostic: diag})
 			return
 		}
 		ast, pDiag := dsl.ParseForContext(expr, pctx)
 		if pDiag != nil {
-			writeJSON(w, http.StatusOK, dsl.ParseResponse{Valid: false, Diagnostic: pDiag})
+			common.WriteJSON(w, http.StatusOK, dsl.ParseResponse{Valid: false, Diagnostic: pDiag})
 			return
 		}
 		dnfOut, isDNF := dsl.ToDNF(ast)
-		writeJSON(w, http.StatusOK, dsl.ParseResponse{
+		common.WriteJSON(w, http.StatusOK, dsl.ParseResponse{
 			Valid:                true,
 			IsDNF:                isDNF,
 			NormalizedExpression: expr,
@@ -383,7 +341,7 @@ func (h *Handler) handleParse(w http.ResponseWriter, r *http.Request) {
 
 	ast, diag := dsl.ParseForContext(req.Expression, pctx)
 	if diag != nil {
-		writeJSON(w, http.StatusOK, dsl.ParseResponse{Valid: false, Diagnostic: diag})
+		common.WriteJSON(w, http.StatusOK, dsl.ParseResponse{Valid: false, Diagnostic: diag})
 		return
 	}
 	dnfModel, isDNF := dsl.ToDNF(ast)
@@ -398,29 +356,27 @@ func (h *Handler) handleParse(w http.ResponseWriter, r *http.Request) {
 			resp.NormalizedExpression = norm
 		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	common.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleCronValidate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Expression string `json:"expression"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 16*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
-	res := ValidateAndPreviewCron(req.Expression, time.Now(), 5)
-	writeJSON(w, http.StatusOK, res)
+	common.WriteJSON(w, http.StatusOK, ValidateAndPreviewCron(req.Expression, time.Now(), 5))
 }
 
 func (h *Handler) handleDryRun(w http.ResponseWriter, r *http.Request) {
 	var req DryRunRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 256*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
-	resp := h.engine.DryRun(r.Context(), req)
-	writeJSON(w, http.StatusOK, resp)
+	common.WriteJSON(w, http.StatusOK, h.engine.DryRun(r.Context(), req))
 }
 
 func (h *Handler) handleAudit(w http.ResponseWriter, r *http.Request) {
@@ -433,30 +389,20 @@ func (h *Handler) handleAudit(w http.ResponseWriter, r *http.Request) {
 		RuleID:      q.Get("rule_id"),
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"logs": logs})
 }
 
 func (h *Handler) writeRuleError(w http.ResponseWriter, err error) {
 	var rvErr *RuleValidationError
 	switch {
 	case errors.Is(err, ErrRuleNotFound):
-		writeJSONError(w, http.StatusNotFound, err.Error())
+		common.WriteJSONError(w, http.StatusNotFound, err.Error())
 	case errors.As(err, &rvErr):
-		writeJSON(w, http.StatusBadRequest, rvErr)
+		common.WriteJSON(w, http.StatusBadRequest, rvErr)
 	default:
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

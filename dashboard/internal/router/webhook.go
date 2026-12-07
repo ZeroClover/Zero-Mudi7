@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/redact"
 )
@@ -187,13 +188,13 @@ func (iw *InboundWebhook) loadSavedURLs() error {
 func (iw *InboundWebhook) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(authHdr, "Bearer ") && !strings.HasPrefix(authHdr, "bearer ") {
-		writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
+		common.WriteJSONError(w, http.StatusUnauthorized, "missing bearer token")
 		return
 	}
 	provided := strings.TrimSpace(authHdr[7:])
 	expected := iw.Secret()
 	if expected == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
-		writeJSONError(w, http.StatusUnauthorized, "invalid bearer token")
+		common.WriteJSONError(w, http.StatusUnauthorized, "invalid bearer token")
 		return
 	}
 
@@ -210,5 +211,5 @@ func (iw *InboundWebhook) HandleWebhook(w http.ResponseWriter, r *http.Request) 
 		go cb()
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -7,8 +7,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/router"
 )
 
@@ -85,12 +87,6 @@ func MonitorRoundTimeout(cfg MonitorConfig) (routerWaitSec int, sshDeadline time
 	routerWaitSec = maxBudget + 7
 	sshDeadline = time.Duration(routerWaitSec+5) * time.Second
 	return routerWaitSec, sshDeadline
-}
-
-// LuaDNSCodecSource returns the pure-Lua 5.1 RFC 1035 DNS codec + nixio SO_BINDTODEVICE helper.
-// Exported so live verification can pipe it directly to Mudi 7's /usr/bin/lua 5.1.5 over stdin.
-func LuaDNSCodecSource() string {
-	return luaDNSCodecAndProbeSource
 }
 
 const luaDNSCodecAndProbeSource = `
@@ -932,13 +928,44 @@ func writeProbeSubshell(sb *strings.Builder, idx int, executor string, p ProbeCo
 	sb.WriteString(") &\n")
 }
 
+var (
+	scriptCacheMu sync.RWMutex
+	scriptCache   = make(map[string]cachedProbeScript)
+)
+
+type cachedProbeScript struct {
+	script      string
+	sshDeadline time.Duration
+}
+
 // RunMonitorRound executes one batched round via BatchRunner and classifies all probes.
 func RunMonitorRound(ctx context.Context, runner BatchRunner, mon Monitor) BatchExecution {
 	if runner == nil {
 		return BatchExecution{PausedReason: PausedRouterUnreachable, Err: router.ErrNoRouterEndpoint}
 	}
-	script := BuildProbeBatchScript(mon.Config)
-	_, sshDeadline := MonitorRoundTimeout(mon.Config)
+	var script string
+	var sshDeadline time.Duration
+	if mon.ID != "" && mon.UpdatedAt != "" {
+		cacheKey := mon.ID + "|" + mon.UpdatedAt
+		scriptCacheMu.RLock()
+		cached, ok := scriptCache[cacheKey]
+		scriptCacheMu.RUnlock()
+		if ok {
+			script, sshDeadline = cached.script, cached.sshDeadline
+		} else {
+			script = BuildProbeBatchScript(mon.Config)
+			_, sshDeadline = MonitorRoundTimeout(mon.Config)
+			scriptCacheMu.Lock()
+			if len(scriptCache) > 256 {
+				scriptCache = make(map[string]cachedProbeScript)
+			}
+			scriptCache[cacheKey] = cachedProbeScript{script: script, sshDeadline: sshDeadline}
+			scriptCacheMu.Unlock()
+		}
+	} else {
+		script = BuildProbeBatchScript(mon.Config)
+		_, sshDeadline = MonitorRoundTimeout(mon.Config)
+	}
 	res, err := runner.RunProbeBatch(ctx, script, sshDeadline, router.DefaultProbeBatchOutputBytes)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -1169,28 +1196,5 @@ func classifyProbeLine(idx int, p ProbeConfig, parts []string) BatchProbeOutcome
 	}
 }
 
-func shellSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func curlConfigEscape(s string) string {
-	var sb strings.Builder
-	sb.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			sb.WriteString(`\\`)
-		case '"':
-			sb.WriteString(`\"`)
-		case '\t':
-			sb.WriteString(`\t`)
-		case '\n':
-			sb.WriteString(`\n`)
-		case '\r':
-			sb.WriteString(`\r`)
-		default:
-			sb.WriteByte(s[i])
-		}
-	}
-	return sb.String()
-}
+func shellSingleQuote(s string) string { return common.PosixQuote(s) }
+func curlConfigEscape(s string) string { return common.CurlConfigEscape(s) }

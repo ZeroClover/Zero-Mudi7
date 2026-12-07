@@ -1,21 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import { RefreshCw, ShieldAlert, X } from "lucide-react";
 import { apiFetch } from "@/lib/api";
-import {
-  formatActionType,
-  formatAuditRuleName,
-  formatAuditStatus,
-  formatErrorCode,
-  formatTriggerType,
-} from "@/lib/format";
+import { useLiveSelector } from "@/lib/liveStore";
 import type { AuditEntry, AutomationRule } from "@/lib/rules";
-import { Badge } from "@/components/ui/badge";
+import { AutomationAuditTable } from "@/components/AutomationAuditTable";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select } from "@/components/ui/input";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
-export function AutomationAuditPage({ refreshNonce }: { refreshNonce: number }) {
+export function AutomationAuditPage() {
+  const refreshNonce = useLiveSelector((s) => s.rulesNonce);
   const [logs, setLogs] = useState<AuditEntry[]>([]);
   const [rules, setRules] = useState<AutomationRule[]>([]);
   const [triggerType, setTriggerType] = useState("");
@@ -76,10 +71,7 @@ export function AutomationAuditPage({ refreshNonce }: { refreshNonce: number }) 
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300">
-          <ShieldAlert className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
-        </div>
+        <AlertBanner icon={<ShieldAlert className="h-4 w-4 shrink-0" />}>{error}</AlertBanner>
       )}
 
       <Card>
@@ -165,94 +157,12 @@ export function AutomationAuditPage({ refreshNonce }: { refreshNonce: number }) 
 
       <Card>
         <CardContent className="pt-6">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Time</TableHead>
-                <TableHead>Trigger</TableHead>
-                <TableHead>Rule</TableHead>
-                <TableHead>Action</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Duration</TableHead>
-                <TableHead>Code / Bytes</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {loading && logs.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={7} className="text-slate-500">
-                    Loading audit log...
-                  </TableCell>
-                </TableRow>
-              ) : logs.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={7} className="text-slate-500">
-                    No matching execution audit records found.
-                  </TableCell>
-                </TableRow>
-              ) : (
-                logs.map((l) => {
-                  const metricParts: string[] = [];
-                  if (l.exit_code !== undefined) metricParts.push(`Exit ${l.exit_code}`);
-                  if (l.http_status !== undefined) metricParts.push(`HTTP ${l.http_status}`);
-                  if (l.stdout_bytes > 0 || l.stderr_bytes > 0) {
-                    metricParts.push(`Out ${l.stdout_bytes} B / Err ${l.stderr_bytes} B`);
-                  }
-                  const showErrBadge = Boolean(l.error_code && l.error_code !== l.status);
-                  return (
-                    <TableRow key={l.id}>
-                      <TableCell className="whitespace-nowrap font-mono text-xs text-slate-500 dark:text-slate-400">
-                        {new Date(l.created_at).toLocaleString()}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex flex-col gap-0.5">
-                          <Badge variant="outline" className="w-fit">
-                            {formatTriggerType(l.trigger_type)}
-                          </Badge>
-                          {l.trigger_ref && (
-                            <span className="max-w-[140px] truncate font-mono text-[10px] text-slate-400 dark:text-slate-500">
-                              {l.trigger_ref}
-                            </span>
-                          )}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-xs font-medium">{formatAuditRuleName(l.rule_name)}</TableCell>
-                      <TableCell className="text-xs">
-                        {formatActionType(l.action_type)}
-                        {l.action_index >= 0 && (
-                          <span className="ml-1 font-mono text-[10px] text-slate-400">#{l.action_index + 1}</span>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge
-                            variant={
-                              l.status === "success"
-                                ? "success"
-                                : l.status === "failed" || l.status === "blocked"
-                                  ? "destructive"
-                                  : "warning"
-                            }
-                          >
-                            {formatAuditStatus(l.status)}
-                          </Badge>
-                          {showErrBadge && (
-                            <Badge variant="secondary" className="font-mono text-[10px]">
-                              {formatErrorCode(l.error_code)}
-                            </Badge>
-                          )}
-                        </div>
-                      </TableCell>
-                      <TableCell className="whitespace-nowrap font-mono text-xs">{l.duration_ms} ms</TableCell>
-                      <TableCell className="font-mono text-xs">
-                        {metricParts.length > 0 ? metricParts.join(" • ") : "—"}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })
-              )}
-            </TableBody>
-          </Table>
+          <AutomationAuditTable
+            logs={logs}
+            loading={loading}
+            detailed
+            emptyText="No matching execution audit records found."
+          />
         </CardContent>
       </Card>
     </div>

@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Info } from "lucide-react";
+import { useFlipUpward, usePopoverDismiss } from "@/lib/ui";
 import { cn } from "@/lib/utils";
 
 interface HelpPopoverProps {
@@ -17,13 +18,13 @@ export function HelpPopover({
 }: HelpPopoverProps) {
   const [hovered, setHovered] = useState(false);
   const [pinned, setPinned] = useState(false);
-  const [openUpward, setOpenUpward] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
   const tooltipId = useId();
 
   const open = hovered || pinned;
+  const openUpward = useFlipUpward(open, buttonRef, 140);
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current !== null) {
@@ -34,35 +35,12 @@ export function HelpPopover({
 
   useEffect(() => clearCloseTimer, []);
 
-  useEffect(() => {
-    if (!open || !buttonRef.current) return;
-    const rect = buttonRef.current.getBoundingClientRect();
-    const spaceBelow = window.innerHeight - rect.bottom;
-    setOpenUpward(spaceBelow < 140 && rect.top > spaceBelow);
-  }, [open]);
+  const closeAll = useCallback(() => {
+    setPinned(false);
+    setHovered(false);
+  }, []);
 
-  useEffect(() => {
-    if (!pinned) return;
-    const handlePointerDown = (ev: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
-        setPinned(false);
-        setHovered(false);
-      }
-    };
-    const handleEscape = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setPinned(false);
-        setHovered(false);
-        buttonRef.current?.focus();
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleEscape);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleEscape);
-    };
-  }, [pinned]);
+  usePopoverDismiss(pinned, containerRef, closeAll, buttonRef);
 
   const handleMouseEnter = () => {
     clearCloseTimer();
@@ -71,9 +49,7 @@ export function HelpPopover({
 
   const handleMouseLeave = () => {
     clearCloseTimer();
-    closeTimerRef.current = window.setTimeout(() => {
-      setHovered(false);
-    }, 120);
+    closeTimerRef.current = window.setTimeout(() => setHovered(false), 120);
   };
 
   return (

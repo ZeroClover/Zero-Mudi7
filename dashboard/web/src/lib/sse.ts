@@ -1,18 +1,29 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 
 export type SSEStatus = "connecting" | "connected" | "disconnected";
+
+const EVENT_TYPES = [
+  "router.status",
+  "cellular.updated",
+  "cellular.switch",
+  "sms.updated",
+  "automation.executed",
+  "monitor.updated",
+] as const;
 
 export function useEventStream(
   enabled: boolean,
   onEvent: (eventType: string, data: unknown) => void,
+  onStatusChange?: (status: SSEStatus) => void,
 ) {
-  const [status, setStatus] = useState<SSEStatus>("disconnected");
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
+  const onStatusRef = useRef(onStatusChange);
+  onStatusRef.current = onStatusChange;
 
   useEffect(() => {
     if (!enabled) {
-      setStatus("disconnected");
+      onStatusRef.current?.("disconnected");
       return;
     }
 
@@ -21,40 +32,29 @@ export function useEventStream(
     let attempt = 0;
     let cancelled = false;
 
-    const eventTypes = [
-      "connected",
-      "router.status",
-      "cellular.updated",
-      "cellular.switch",
-      "sms.updated",
-      "automation.executed",
-      "monitor.updated",
-    ];
-
     const connect = () => {
       if (cancelled) return;
-      setStatus("connecting");
+      onStatusRef.current?.("connecting");
       es = new EventSource("/api/events");
 
       es.addEventListener("connected", () => {
         attempt = 0;
-        setStatus("connected");
+        onStatusRef.current?.("connected");
       });
 
-      for (const evt of eventTypes) {
-        if (evt === "connected") continue;
+      for (const evt of EVENT_TYPES) {
         es.addEventListener(evt, (e) => {
+          const raw = (e as MessageEvent).data;
           try {
-            const parsed = JSON.parse((e as MessageEvent).data);
-            onEventRef.current(evt, parsed);
+            onEventRef.current(evt, JSON.parse(raw));
           } catch {
-            onEventRef.current(evt, (e as MessageEvent).data);
+            onEventRef.current(evt, raw);
           }
         });
       }
 
       es.onerror = () => {
-        setStatus("disconnected");
+        onStatusRef.current?.("disconnected");
         es?.close();
         es = null;
         if (cancelled) return;
@@ -72,6 +72,4 @@ export function useEventStream(
       es?.close();
     };
   }, [enabled]);
-
-  return status;
 }

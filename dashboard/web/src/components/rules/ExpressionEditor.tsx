@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -42,8 +42,10 @@ import {
   type TriggerSource,
 } from "@/lib/rules";
 import type { NetworkMonitorView } from "@/lib/monitors";
+import { useCopyFeedback, useFlipUpward, usePopoverDismiss } from "@/lib/ui";
 import type { InboundWebhookView, OutboundWebhookView } from "@/lib/webhooks";
 import { cn } from "@/lib/utils";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { HelpPopover } from "@/components/ui/help-popover";
@@ -60,35 +62,11 @@ function TransformPicker({
   onChange: (next: TransformName) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [openUpward, setOpenUpward] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    if (buttonRef.current) {
-      const rect = buttonRef.current.getBoundingClientRect();
-      const spaceBelow = window.innerHeight - rect.bottom;
-      setOpenUpward(spaceBelow < 220 && rect.top > spaceBelow);
-    }
-    const handlePointerDown = (ev: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleEscape = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setOpen(false);
-        buttonRef.current?.focus();
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleEscape);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleEscape);
-    };
-  }, [open]);
+  const close = useCallback(() => setOpen(false), []);
+  usePopoverDismiss(open, containerRef, close, buttonRef);
+  const openUpward = useFlipUpward(open, buttonRef, 220);
 
   const active = value !== "";
 
@@ -300,7 +278,8 @@ export function ExpressionEditor({
   onSwitchToVisual,
   onSwitchToRaw,
 }: ExpressionEditorProps) {
-  const [copied, setCopied] = useState(false);
+  const { copiedKey, copy } = useCopyFeedback(1600);
+  const copied = copiedKey === "expr";
   const rawTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [rawCursorPos, setRawCursorPos] = useState<number>(expression.length);
 
@@ -325,15 +304,23 @@ export function ExpressionEditor({
     [ruleCtx, dynamicSources],
   );
 
+  const availableFieldMap = useMemo(
+    () => new Map(availableFields.map((f) => [f.name, f])),
+    [availableFields],
+  );
+
   const allowedContextRawOps = useMemo(
-    () => getAllowedRawOperatorsForContext(ruleCtx, dynamicSources),
-    [ruleCtx, dynamicSources],
+    () => (editorMode === "raw" ? getAllowedRawOperatorsForContext(ruleCtx, dynamicSources) : new Set<string>()),
+    [editorMode, ruleCtx, dynamicSources],
   );
 
   const clampedCursorPos = Math.min(rawCursorPos, expression.length);
   const cursorOperand = useMemo(
-    () => resolveRawCursorOperand(expression.slice(0, clampedCursorPos), ruleCtx, dynamicSources),
-    [expression, clampedCursorPos, ruleCtx, dynamicSources],
+    () =>
+      editorMode === "raw"
+        ? resolveRawCursorOperand(expression.slice(0, clampedCursorPos), ruleCtx, dynamicSources)
+        : ({ status: "none" } as const),
+    [editorMode, expression, clampedCursorPos, ruleCtx, dynamicSources],
   );
 
   const visibleRawComparisonChips = useMemo(
@@ -363,15 +350,8 @@ export function ExpressionEditor({
     [dnf],
   );
 
-  const copyExpression = async () => {
-    if (!expression) return;
-    try {
-      await navigator.clipboard.writeText(expression);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Clipboard unavailable in insecure context
-    }
+  const copyExpression = () => {
+    if (expression) void copy(expression, "expr");
   };
 
   const insertAtCursor = (snippet: string) => {
@@ -552,16 +532,16 @@ export function ExpressionEditor({
                         {/* AND rows within the same group */}
                         <div>
                           {grp.leaves.map((lf, lIdx) => {
-                            const fieldDef = getFieldDef(lf.field, dynamicSources);
-                            const effType = getEffectiveLeafType(lf, dynamicSources);
+                            const fieldDef = availableFieldMap.get(lf.field) ?? getFieldDef(lf.field, dynamicSources);
+                            const effType = getEffectiveLeafType(lf, dynamicSources, fieldDef);
                             const isBool = effType === "Bool";
                             const isIn = lf.operator === "in";
                             const isRegex = lf.operator === "matches";
                             const hasNextInGroup = lIdx < grp.leaves.length - 1;
                             const isLastRowOverall = isLastGroup && !hasNextInGroup;
 
-                            const opChoices = getOperatorsForLeaf(lf, dynamicSources);
-                            const opKey = getLeafOperatorKey(lf, dynamicSources);
+                            const opChoices = getOperatorsForLeaf(lf, dynamicSources, fieldDef);
+                            const opKey = getLeafOperatorKey(lf, dynamicSources, fieldDef);
                             const opOptions: RuleSelectOption[] = opChoices.map((c) => ({
                               value: c.key,
                               label: c.label,
@@ -961,16 +941,17 @@ export function ExpressionEditor({
           /* Raw Wirefilter Expression Editor */
           <div className="space-y-3">
             {!isDNF && !diagError && (
-              <div className="flex items-start gap-2.5 rounded-lg border border-amber-200/90 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200">
-                <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                <div>
-                  <span className="font-medium">Raw-only expression structure or 64-bit integer literal.</span> This
-                  expression is valid and editable here without data loss, but switching back to the Visual Builder
-                  requires DNF structure (<code className="font-mono">OR</code> of{" "}
-                  <code className="font-mono">AND</code> conditions, or <code className="font-mono">true</code>) with
-                  safe integers (±9,007,199,254,740,991).
-                </div>
-              </div>
+              <AlertBanner
+                variant="warning"
+                icon={<Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />}
+                className="items-start gap-2.5 px-3.5"
+              >
+                <span className="font-medium">Raw-only expression structure or 64-bit integer literal.</span> This
+                expression is valid and editable here without data loss, but switching back to the Visual Builder
+                requires DNF structure (<code className="font-mono">OR</code> of{" "}
+                <code className="font-mono">AND</code> conditions, or <code className="font-mono">true</code>) with
+                safe integers (±9,007,199,254,740,991).
+              </AlertBanner>
             )}
 
             <div className="space-y-1.5">
@@ -1173,21 +1154,19 @@ export function ExpressionEditor({
 
         {/* Inline Diagnostic Banner */}
         {diagError && (
-          <div className="rounded-lg border border-red-200 bg-red-50/90 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/35 dark:text-red-300">
-            <div className="flex items-start gap-2">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
-              <div className="min-w-0 flex-1">
-                <div className="font-medium">
-                  Syntax / Type Error
-                  {diagError.end > diagError.start
-                    ? ` [${utf8ByteOffsetToUtf16Index(expression, diagError.start)}:${utf8ByteOffsetToUtf16Index(expression, diagError.end)}]`
-                    : ""}
-                </div>
-                <div className="mt-0.5 text-red-700/90 dark:text-red-300/90">{diagError.message}</div>
-                {renderDiagnosticSnippet(diagError)}
-              </div>
+          <AlertBanner
+            icon={<AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />}
+            className="items-start px-3.5"
+          >
+            <div className="font-medium">
+              Syntax / Type Error
+              {diagError.end > diagError.start
+                ? ` [${utf8ByteOffsetToUtf16Index(expression, diagError.start)}:${utf8ByteOffsetToUtf16Index(expression, diagError.end)}]`
+                : ""}
             </div>
-          </div>
+            <div className="mt-0.5 text-red-700/90 dark:text-red-300/90">{diagError.message}</div>
+            {renderDiagnosticSnippet(diagError)}
+          </AlertBanner>
         )}
       </CardContent>
     </Card>

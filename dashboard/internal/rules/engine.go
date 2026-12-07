@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -222,7 +223,7 @@ func (e *Engine) EvaluateInbound(ctx context.Context, msg sms.Message) {
 		}()
 	}
 
-	allRules, err := e.store.ListRules()
+	allRules, err := e.store.ListCompiledRules()
 	if err != nil {
 		if e.logger != nil {
 			e.logger.Warn("failed to load automation rules", "sms_id", msg.ID, "error", err)
@@ -230,12 +231,13 @@ func (e *Engine) EvaluateInbound(ctx context.Context, msg sms.Message) {
 		return
 	}
 
-	for _, rule := range allRules {
-		if !rule.Enabled || rule.Kind != dsl.KindTrigger || rule.TriggerSource != dsl.TriggerSourceInboundSMS {
+	for i := range allRules {
+		cr := &allRules[i]
+		if !cr.Rule.Enabled || cr.Rule.Kind != dsl.KindTrigger || cr.Rule.TriggerSource != dsl.TriggerSourceInboundSMS {
 			continue
 		}
-		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeInboundSMS, msg.ID, msg.ID, &msg, nil, nil, "", time.Time{})
-		if matched && rule.StopOnMatch {
+		matched := e.evaluateAndExecuteRule(ctx, cr, TriggerTypeInboundSMS, msg.ID, msg.ID, &msg, nil, nil, "", time.Time{})
+		if matched && cr.Rule.StopOnMatch {
 			break
 		}
 	}
@@ -243,7 +245,7 @@ func (e *Engine) EvaluateInbound(ctx context.Context, msg sms.Message) {
 
 // OnInboundWebhook evaluates enabled inbound_webhook trigger rules matching an authenticated external webhook event.
 func (e *Engine) OnInboundWebhook(ctx context.Context, whEv webhooks.InboundWebhookEvent) {
-	allRules, err := e.store.ListRules()
+	allRules, err := e.store.ListCompiledRules()
 	if err != nil {
 		if e.logger != nil {
 			e.logger.Warn("failed to load automation rules for inbound webhook", "webhook_rule_id", whEv.RuleID, "event_id", whEv.EventID, "error", err)
@@ -251,15 +253,16 @@ func (e *Engine) OnInboundWebhook(ctx context.Context, whEv webhooks.InboundWebh
 		return
 	}
 	triggerRef := whEv.RuleID + ":" + whEv.EventID
-	for _, rule := range allRules {
-		if !rule.Enabled || rule.Kind != dsl.KindTrigger || rule.TriggerSource != dsl.TriggerSourceInboundWebhook {
+	for i := range allRules {
+		cr := &allRules[i]
+		if !cr.Rule.Enabled || cr.Rule.Kind != dsl.KindTrigger || cr.Rule.TriggerSource != dsl.TriggerSourceInboundWebhook {
 			continue
 		}
-		if rule.InboundWebhookID != "" && rule.InboundWebhookID != whEv.WebhookID {
+		if cr.Rule.InboundWebhookID != "" && cr.Rule.InboundWebhookID != whEv.WebhookID {
 			continue
 		}
-		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeInboundWebhook, triggerRef, "", nil, &whEv, nil, "", time.Time{})
-		if matched && rule.StopOnMatch {
+		matched := e.evaluateAndExecuteRule(ctx, cr, TriggerTypeInboundWebhook, triggerRef, "", nil, &whEv, nil, "", time.Time{})
+		if matched && cr.Rule.StopOnMatch {
 			break
 		}
 	}
@@ -267,7 +270,7 @@ func (e *Engine) OnInboundWebhook(ctx context.Context, whEv webhooks.InboundWebh
 
 // OnNetworkMonitor evaluates enabled network_monitor trigger rules matching a delivered MonitorEvent in priority order.
 func (e *Engine) OnNetworkMonitor(ctx context.Context, monEv monitors.MonitorEvent) {
-	allRules, err := e.store.ListRules()
+	allRules, err := e.store.ListCompiledRules()
 	if err != nil {
 		if e.logger != nil {
 			e.logger.Warn("failed to load automation rules for network monitor", "monitor_rule_id", monEv.RuleID, "event_id", monEv.EventID, "error", err)
@@ -278,15 +281,16 @@ func (e *Engine) OnNetworkMonitor(ctx context.Context, monEv monitors.MonitorEve
 	if monEv.RuleID != "" {
 		triggerRef = monEv.RuleID + ":" + monEv.EventID
 	}
-	for _, rule := range allRules {
-		if !rule.Enabled || rule.Kind != dsl.KindTrigger || rule.TriggerSource != dsl.TriggerSourceNetworkMonitor {
+	for i := range allRules {
+		cr := &allRules[i]
+		if !cr.Rule.Enabled || cr.Rule.Kind != dsl.KindTrigger || cr.Rule.TriggerSource != dsl.TriggerSourceNetworkMonitor {
 			continue
 		}
-		if rule.NetworkMonitorID != "" && rule.NetworkMonitorID != monEv.MonitorID {
+		if cr.Rule.NetworkMonitorID != "" && cr.Rule.NetworkMonitorID != monEv.MonitorID {
 			continue
 		}
-		matched := e.evaluateAndExecuteRule(ctx, rule, TriggerTypeNetworkMonitor, triggerRef, "", nil, nil, &monEv, "", time.Time{})
-		if matched && rule.StopOnMatch {
+		matched := e.evaluateAndExecuteRule(ctx, cr, TriggerTypeNetworkMonitor, triggerRef, "", nil, nil, &monEv, "", time.Time{})
+		if matched && cr.Rule.StopOnMatch {
 			break
 		}
 	}
@@ -294,20 +298,20 @@ func (e *Engine) OnNetworkMonitor(ctx context.Context, monEv monitors.MonitorEve
 
 // EvaluateScheduled runs a single enabled Scheduled rule on its scheduled tick.
 func (e *Engine) EvaluateScheduled(ctx context.Context, ruleID, cronExpr string, firedAt time.Time) {
-	rule, err := e.store.GetRule(ruleID)
-	if err != nil || rule == nil || !rule.Enabled || rule.Kind != dsl.KindSchedule {
+	cr, err := e.store.GetCompiledRule(ruleID)
+	if err != nil || cr == nil || !cr.Rule.Enabled || cr.Rule.Kind != dsl.KindSchedule {
 		return
 	}
 	if cronExpr == "" {
-		cronExpr = rule.CronExpression
+		cronExpr = cr.Rule.CronExpression
 	}
 	triggerRef := firedAt.Format(time.RFC3339)
-	e.evaluateAndExecuteRule(ctx, *rule, TriggerTypeSchedule, triggerRef, "", nil, nil, nil, cronExpr, firedAt)
+	e.evaluateAndExecuteRule(ctx, cr, TriggerTypeSchedule, triggerRef, "", nil, nil, nil, cronExpr, firedAt)
 }
 
 func (e *Engine) evaluateAndExecuteRule(
 	ctx context.Context,
-	rule Rule,
+	cr *CompiledRule,
 	triggerType string,
 	triggerRef string,
 	smsID string,
@@ -317,34 +321,29 @@ func (e *Engine) evaluateAndExecuteRule(
 	cronExpr string,
 	firedAt time.Time,
 ) bool {
-	ast, diag := dsl.ParseForContext(rule.Expression, dsl.ParseContext{
-		Kind:                 rule.Kind,
-		TriggerSource:        rule.TriggerSource,
-		SkipOutboundIDLookup: true,
-	})
-	if diag != nil {
-		e.warnInvalidStoredRuleOnce(rule, triggerType, diag)
+	rule := cr.Rule
+	if cr.Diag != nil || cr.AST == nil {
+		e.warnInvalidStoredRuleOnce(rule, triggerType, cr.Diag)
 		return false
 	}
 
-	execID := uuid.NewString()
-	needsCellular := e.ruleRequiresCellular(rule, ast)
+	needsCellular := e.compiledRuleRequiresCellular(cr)
 
 	var snap cellular.Snapshot
 	if needsCellular && e.cellular != nil {
 		fresh, fErr := e.cellular.EnsureFresh(ctx, e.snapshotAge)
 		if fErr != nil || fresh == nil || !fresh.Available {
-			e.recordRuleEvalFailure(execID, triggerType, triggerRef, smsID, rule, "cellular_snapshot_unavailable")
+			e.recordRuleEvalFailure(uuid.NewString(), triggerType, triggerRef, smsID, rule, "cellular_snapshot_unavailable")
 			return false
 		}
 		snap = *fresh
 
 		// Check eSIM requirement: cellular.esim.available OR (cellular.slot2.sim_available when Slot 2 is in eSIM mode)
-		if dsl.ReferencesESIM(ast) || (dsl.ReferencesSlot2SIM(ast) && isSlot2ESIMMode(snap)) {
+		if cr.RefsESIM || (cr.RefsSlot2SIM && isSlot2ESIMMode(snap)) {
 			if !isSlot2ESIMMode(snap) || !esimFresh(snap.ESIM, e.esimMaxAge) {
 				esimSt, esimErr := e.cellular.RefreshESIM(ctx)
 				if esimErr != nil || esimSt == nil {
-					e.recordRuleEvalFailure(execID, triggerType, triggerRef, smsID, rule, "esim_status_unavailable")
+					e.recordRuleEvalFailure(uuid.NewString(), triggerType, triggerRef, smsID, rule, "esim_status_unavailable")
 					return false
 				}
 				snap.ESIM = esimSt
@@ -359,16 +358,19 @@ func (e *Engine) evaluateAndExecuteRule(
 	}
 
 	evalCtx, ev := buildContextForTrigger(triggerType, smsMsg, whEv, monEv, cronExpr, firedAt, snap, nil)
-	evalCtx.ProbeExec = e.buildLiveProbeExecutor(ctx, ev)
+	if cr.HasProbes {
+		evalCtx.ProbeExec = e.buildLiveProbeExecutor(ctx, ev)
+	}
 
-	res := dsl.Eval(ast, evalCtx, rule.Expression)
-	if !res.Matched {
+	matched, captures := dsl.EvalFast(cr.AST, evalCtx, cr.HasProbes)
+	if !matched {
 		if e.logger != nil {
 			e.logger.Debug("automation rule did not match", "rule_id", rule.ID, "trigger_type", triggerType, "trigger_ref", triggerRef, "matched", false)
 		}
 		return false
 	}
-	ev.Captures = res.Captures
+	execID := uuid.NewString()
+	ev.Captures = captures
 
 	if !e.allowRateLimit(rule.ID, rule.RateLimitCount, rule.RateLimitWindowSeconds) {
 		_ = e.store.InsertAudit(AuditEntry{
@@ -506,22 +508,19 @@ func (e *Engine) recordRuleEvalFailure(execID, triggerType, triggerRef, smsID st
 	}
 }
 
-func (e *Engine) ruleRequiresCellular(rule Rule, ast dsl.Node) bool {
-	if dsl.ReferencesCellular(ast) {
+func (e *Engine) compiledRuleRequiresCellular(cr *CompiledRule) bool {
+	if cr.RefsCellular {
 		return true
 	}
-	for _, a := range rule.Actions {
+	for _, a := range cr.Rule.Actions {
 		if e.actionRequiresCellular(a) {
 			return true
 		}
 	}
-	// Check referenced active-probe Outbound Webhooks' URL and body_template for {{cellular.*}}
 	if e.webhooks != nil {
-		for _, rid := range dsl.ReferencedOutboundRuleIDs(ast) {
-			if dw, err := e.webhooks.GetOutboundDecryptedByRuleID(rid); err == nil && dw != nil {
-				if TemplateReferencesCellular(dw.Secret.URL) || TemplateReferencesCellular(dw.Config.BodyTemplate) {
-					return true
-				}
+		for _, rid := range cr.OutboundRuleIDs {
+			if e.webhooks.OutboundReferencesCellularByRuleID(rid) {
+				return true
 			}
 		}
 	}
@@ -537,10 +536,8 @@ func (e *Engine) actionRequiresCellular(act ActionConfig) bool {
 			return false
 		}
 		for _, id := range act.WebhookIDs {
-			if dw, err := e.webhooks.GetOutboundDecrypted(id); err == nil && dw != nil {
-				if TemplateReferencesCellular(dw.Secret.URL) || TemplateReferencesCellular(dw.Config.BodyTemplate) {
-					return true
-				}
+			if e.webhooks.OutboundReferencesCellularByID(id) {
+				return true
 			}
 		}
 	}
@@ -1107,7 +1104,7 @@ func (e *Engine) previewAction(idx int, act ActionConfig, incomingSlot int, snap
 			p.Status = "skipped_target_unregistered"
 			p.Detail = "target SIM slot is empty or unregistered"
 		} else {
-			p.Detail = "would switch active data to Slot " + itoa(target)
+			p.Detail = "would switch active data to Slot " + strconv.Itoa(target)
 		}
 
 	case "exec_shell":
@@ -1465,14 +1462,4 @@ func resolveSwitchTargetSlot(target string, activeSlot int) int {
 		}
 		return 1
 	}
-}
-
-func itoa(v int) string {
-	if v == 1 {
-		return "1"
-	}
-	if v == 2 {
-		return "2"
-	}
-	return "0"
 }

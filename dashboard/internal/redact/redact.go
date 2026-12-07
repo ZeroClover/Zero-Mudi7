@@ -57,8 +57,10 @@ var (
 
 // Redactor tracks dynamic runtime secrets and unconditionally scrubs secrets and PII from logs and diagnostics.
 type Redactor struct {
-	mu      sync.RWMutex
-	secrets []string
+	mu       sync.RWMutex
+	seen     map[string]struct{}
+	secrets  []string
+	replacer *strings.Replacer
 }
 
 // NewRedactor creates a Redactor initialized with any non-empty baseline secrets.
@@ -69,18 +71,32 @@ func NewRedactor(initialSecrets ...string) *Redactor {
 }
 
 // AddSecrets registers sensitive strings (passwords, keys, tokens, full URLs) for scrubbing.
-// Uses copy-on-write slice replacement so concurrent ScrubString readers never race on the backing array.
+// Fast-paths under RLock with zero allocations when all values are already registered.
 func (r *Redactor) AddSecrets(vals ...string) {
 	if r == nil || len(vals) == 0 {
 		return
 	}
+	r.mu.RLock()
+	hasNew := false
+	for _, v := range vals {
+		v = strings.TrimSpace(v)
+		if len(v) < 4 {
+			continue
+		}
+		if _, ok := r.seen[v]; !ok {
+			hasNew = true
+			break
+		}
+	}
+	r.mu.RUnlock()
+	if !hasNew {
+		return
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	seen := make(map[string]struct{}, len(r.secrets)+len(vals))
-	for _, s := range r.secrets {
-		if s != "" {
-			seen[s] = struct{}{}
-		}
+	if r.seen == nil {
+		r.seen = make(map[string]struct{}, len(vals))
 	}
 	var added []string
 	for _, v := range vals {
@@ -88,8 +104,8 @@ func (r *Redactor) AddSecrets(vals ...string) {
 		if len(v) < 4 {
 			continue
 		}
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
+		if _, ok := r.seen[v]; !ok {
+			r.seen[v] = struct{}{}
 			added = append(added, v)
 		}
 	}
@@ -100,9 +116,17 @@ func (r *Redactor) AddSecrets(vals ...string) {
 	next = append(next, r.secrets...)
 	next = append(next, added...)
 	sort.Slice(next, func(i, j int) bool {
-		return len(next[i]) > len(next[j])
+		if len(next[i]) != len(next[j]) {
+			return len(next[i]) > len(next[j])
+		}
+		return next[i] < next[j]
 	})
+	pairs := make([]string, 0, len(next)*2)
+	for _, sec := range next {
+		pairs = append(pairs, sec, "[REDACTED]")
+	}
 	r.secrets = next
+	r.replacer = strings.NewReplacer(pairs...)
 }
 
 // ScrubString replaces registered secrets, PII patterns, and token-bearing URLs in arbitrary text.
@@ -112,20 +136,66 @@ func (r *Redactor) ScrubString(s string) string {
 	}
 	if r != nil {
 		r.mu.RLock()
-		secrets := r.secrets
+		rep := r.replacer
 		r.mu.RUnlock()
-		for _, sec := range secrets {
-			if strings.Contains(s, sec) {
-				s = strings.ReplaceAll(s, sec, "[REDACTED]")
-			}
+		if rep != nil {
+			s = rep.Replace(s)
 		}
 	}
-	s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
-	s = reURLWithSecret.ReplaceAllStringFunc(s, scrubURL)
-	s = reEIDHex.ReplaceAllString(s, "[REDACTED_EID]")
-	s = reLongDigits.ReplaceAllString(s, "[REDACTED_ID]")
-	s = rePlusPhone.ReplaceAllString(s, "[REDACTED_PHONE]")
+	if containsFoldASCII(s, "bearer") {
+		s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
+	}
+	if strings.Contains(s, "://") {
+		s = reURLWithSecret.ReplaceAllStringFunc(s, scrubURL)
+	}
+	if len(s) >= 32 && strings.Contains(s, "89") {
+		s = reEIDHex.ReplaceAllString(s, "[REDACTED_EID]")
+	}
+	if hasDigitRun(s, 15) {
+		s = reLongDigits.ReplaceAllString(s, "[REDACTED_ID]")
+	}
+	if strings.IndexByte(s, '+') >= 0 {
+		s = rePlusPhone.ReplaceAllString(s, "[REDACTED_PHONE]")
+	}
 	return s
+}
+
+func containsFoldASCII(s, needle string) bool {
+	if len(s) < len(needle) {
+		return false
+	}
+	for i := 0; i <= len(s)-len(needle); i++ {
+		match := true
+		for j := 0; j < len(needle); j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDigitRun(s string, minRun int) bool {
+	run := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			run++
+			if run >= minRun {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
 }
 
 func scrubURL(raw string) string {

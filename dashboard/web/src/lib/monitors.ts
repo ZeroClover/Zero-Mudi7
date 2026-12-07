@@ -23,24 +23,10 @@ export interface ProbeConfig {
   port?: number;
 }
 
-export interface ProbeInput {
-  type: ProbeType;
-  name?: string;
+export type ProbeInput = Omit<ProbeConfig, "max_latency_ms" | "timeout_sec"> & {
   max_latency_ms?: number;
   timeout_sec?: number;
-  url?: string;
-  method?: "GET" | "HEAD";
-  expected_statuses?: number[];
-  query_name?: string;
-  record_type?: "A" | "AAAA";
-  server?: string;
-  transport?: "udp" | "tcp";
-  target?: string;
-  count?: number;
-  max_loss_pct?: number;
-  host?: string;
-  port?: number;
-}
+};
 
 export interface MonitorConfig {
   executor: MonitorExecutor;

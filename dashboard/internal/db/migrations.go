@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
 const appMetaSchema = `
@@ -148,7 +150,7 @@ CREATE TABLE IF NOT EXISTS network_monitors (
 
 var (
 	reNonAlnumRun = regexp.MustCompile(`[^a-z0-9]+`)
-	reValidRuleID = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9_]*[a-z0-9])?$`)
+	reValidRuleID = common.ReRuleID
 )
 
 func ensureAppMeta(sqlDB *sql.DB) error {

@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/router"
 )
 
@@ -122,7 +123,7 @@ func isSafeLocationID(id string) bool {
 }
 
 func shellSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return common.PosixQuote(s)
 }
 
 // findFailoverLocationID extracts the modem-level failover location_id (e.g. "bcpu_p0133_v2c7c")
@@ -371,102 +372,7 @@ func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest
 			return false, nil
 		},
 		func(ok bool, errMsg string) {
-			superseded := errMsg == "switch_superseded"
-			c.Invalidate()
-			var (
-				snap    *Snapshot
-				pollErr error
-			)
-			c.mu.Lock()
-			c.switchEpoch++
-			prePollSeq := c.snapSeq
-			c.mu.Unlock()
-			if ok && !superseded {
-				snap, pollErr = c.pollFast(context.Background(), false)
-			}
-			observedSlot := 0
-			if ok && !superseded {
-				if pollErr == nil && snap != nil && (snap.CurrentSimSlot == 1 || snap.CurrentSimSlot == 2) {
-					observedSlot = snap.CurrentSimSlot
-				} else {
-					observedSlot = req.TargetSlot
-				}
-			}
-			bearerReady := ok && !superseded && pollErr == nil && isBearerReady(snap)
-
-			c.mu.Lock()
-			if c.switchReconnecting > 0 {
-				c.switchReconnecting--
-			}
-			if ok && !superseded && !bearerReady && c.snapSeq > prePollSeq && c.snapshot != nil &&
-				(observedSlot == 0 || c.snapshot.CurrentSimSlot == observedSlot) && isBearerReady(c.snapshot) {
-				bearerReady = true
-			}
-			if ok && !superseded && observedSlot > 0 {
-				c.lastSlot = observedSlot
-			}
-			if !superseded {
-				c.lastBearerReady = bearerReady
-			}
-			c.mu.Unlock()
-
-			c.notifySwitchLifecycle(SwitchLifecycleEvent{
-				Phase:       "completed",
-				Kind:        router.SwitchKindManual,
-				Slot:        observedSlot,
-				PrevSlot:    prevSlot,
-				BearerReady: bearerReady,
-				OK:          ok,
-				Superseded:  superseded,
-			})
-
-			c.mu.Lock()
-			if c.switchInFlight > 0 {
-				c.switchInFlight--
-			}
-			emitCatchupBearer := false
-			catchupSlot := 0
-			if ok && !superseded && c.switchInFlight == 0 && !c.lastBearerReady && c.snapSeq > prePollSeq &&
-				c.lastSlot != 0 && c.snapshot != nil && c.snapshot.CurrentSimSlot == c.lastSlot && isBearerReady(c.snapshot) {
-				c.lastBearerReady = true
-				emitCatchupBearer = true
-				catchupSlot = c.lastSlot
-			}
-			c.mu.Unlock()
-			if emitCatchupBearer {
-				c.notifySwitchLifecycle(SwitchLifecycleEvent{
-					Phase:       "bearer_ready",
-					Kind:        "poll_fast",
-					Slot:        catchupSlot,
-					PrevSlot:    prevSlot,
-					BearerReady: true,
-					OK:          true,
-				})
-			}
-
-			outcome := SwitchOutcome{
-				OK:         ok,
-				Superseded: superseded,
-				DurationMS: time.Since(startedAt).Milliseconds(),
-				ErrMsg:     errMsg,
-			}
-			if superseded {
-				outcome.ErrorCode = "switch_superseded"
-			} else if !ok {
-				outcome.ErrorCode = "switch_timeout"
-			}
-			if !superseded && emitManualAudit && auditHook != nil {
-				auditHook(router.SwitchKindManual, req.TargetSlot, 0, outcome)
-			}
-			if c.broker != nil && !superseded {
-				c.broker.Publish("cellular.switch", map[string]any{
-					"kind":        router.SwitchKindManual,
-					"target_slot": req.TargetSlot,
-					"ok":          ok,
-					"error":       errMsg,
-				})
-			}
-			doneCh <- outcome
+			doneCh <- c.finalizeSwitch(ok, errMsg, router.SwitchKindManual, prevSlot, req.TargetSlot, 0, req.TargetSlot, startedAt, emitManualAudit, auditHook, nil)
 		},
 	)
 	return doneCh, nil
@@ -586,109 +492,140 @@ func (c *Collector) SetSlotType(ctx context.Context, req SlotTypeRequest) error 
 			return false, nil
 		},
 		func(ok bool, errMsg string) {
-			superseded := errMsg == "switch_superseded"
-			c.Invalidate()
-			var (
-				snap    *Snapshot
-				pollErr error
-			)
-			c.mu.Lock()
-			c.switchEpoch++
-			prePollSeq := c.snapSeq
-			c.mu.Unlock()
-			if ok && !superseded {
-				snap, pollErr = c.pollFast(context.Background(), false)
+			c.finalizeSwitch(ok, errMsg, router.SwitchKindSlotType, prevSlot, 2, req.Type, 0, startedAt, true, auditHook, func() {
 				if req.Type == 1 {
 					_, _ = c.RefreshESIM(context.Background())
-				} else {
-					c.mu.Lock()
-					c.esim = nil
-					if c.snapshot != nil {
-						next := cloneSnapshotLocked(c.snapshot, 24)
-						next.ESIM = nil
-						c.snapshot = &next
-					}
-					c.mu.Unlock()
+					return
 				}
-			}
-			observedSlot := 0
-			if ok && !superseded && pollErr == nil && snap != nil && (snap.CurrentSimSlot == 1 || snap.CurrentSimSlot == 2) {
-				observedSlot = snap.CurrentSimSlot
-			}
-			bearerReady := ok && !superseded && pollErr == nil && isBearerReady(snap)
-
-			c.mu.Lock()
-			if c.switchReconnecting > 0 {
-				c.switchReconnecting--
-			}
-			if ok && !superseded && !bearerReady && c.snapSeq > prePollSeq && c.snapshot != nil &&
-				(observedSlot == 0 || c.snapshot.CurrentSimSlot == observedSlot) && isBearerReady(c.snapshot) {
-				bearerReady = true
-			}
-			if ok && !superseded && observedSlot > 0 {
-				c.lastSlot = observedSlot
-			}
-			if !superseded {
-				c.lastBearerReady = bearerReady
-			}
-			c.mu.Unlock()
-
-			c.notifySwitchLifecycle(SwitchLifecycleEvent{
-				Phase:       "completed",
-				Kind:        router.SwitchKindSlotType,
-				Slot:        observedSlot,
-				PrevSlot:    prevSlot,
-				BearerReady: bearerReady,
-				OK:          ok,
-				Superseded:  superseded,
+				c.mu.Lock()
+				c.esim = nil
+				if c.snapshot != nil {
+					next := cloneSnapshotLocked(c.snapshot, 24)
+					next.ESIM = nil
+					c.snapshot = &next
+				}
+				c.mu.Unlock()
 			})
-
-			c.mu.Lock()
-			if c.switchInFlight > 0 {
-				c.switchInFlight--
-			}
-			emitCatchupBearer := false
-			catchupSlot := 0
-			if ok && !superseded && c.switchInFlight == 0 && !c.lastBearerReady && c.snapSeq > prePollSeq &&
-				c.lastSlot != 0 && c.snapshot != nil && c.snapshot.CurrentSimSlot == c.lastSlot && isBearerReady(c.snapshot) {
-				c.lastBearerReady = true
-				emitCatchupBearer = true
-				catchupSlot = c.lastSlot
-			}
-			c.mu.Unlock()
-			if emitCatchupBearer {
-				c.notifySwitchLifecycle(SwitchLifecycleEvent{
-					Phase:       "bearer_ready",
-					Kind:        "poll_fast",
-					Slot:        catchupSlot,
-					PrevSlot:    prevSlot,
-					BearerReady: true,
-					OK:          true,
-				})
-			}
-
-			if !superseded && auditHook != nil {
-				outcome := SwitchOutcome{
-					OK:         ok,
-					DurationMS: time.Since(startedAt).Milliseconds(),
-					ErrMsg:     errMsg,
-				}
-				if !ok {
-					outcome.ErrorCode = "switch_timeout"
-				}
-				auditHook(router.SwitchKindSlotType, 2, req.Type, outcome)
-			}
-			if c.broker != nil && !superseded {
-				c.broker.Publish("cellular.switch", map[string]any{
-					"kind":        router.SwitchKindSlotType,
-					"target_slot": 2,
-					"target_type": req.Type,
-					"ok":          ok,
-					"error":       errMsg,
-				})
-			}
 		},
 	)
 
 	return nil
+}
+
+func (c *Collector) finalizeSwitch(
+	ok bool,
+	errMsg string,
+	kind string,
+	prevSlot int,
+	targetSlot int,
+	targetType int,
+	fallbackSlot int,
+	startedAt time.Time,
+	emitAudit bool,
+	auditHook func(kind string, targetSlot int, targetType int, outcome SwitchOutcome),
+	postPoll func(),
+) SwitchOutcome {
+	superseded := errMsg == "switch_superseded"
+	c.Invalidate()
+	var (
+		snap    *Snapshot
+		pollErr error
+	)
+	c.mu.Lock()
+	c.switchEpoch++
+	prePollSeq := c.snapSeq
+	c.mu.Unlock()
+	if ok && !superseded {
+		snap, pollErr = c.pollFast(context.Background(), false)
+		if postPoll != nil {
+			postPoll()
+		}
+	}
+	observedSlot := 0
+	if ok && !superseded {
+		if pollErr == nil && snap != nil && (snap.CurrentSimSlot == 1 || snap.CurrentSimSlot == 2) {
+			observedSlot = snap.CurrentSimSlot
+		} else if fallbackSlot != 0 {
+			observedSlot = fallbackSlot
+		}
+	}
+	bearerReady := ok && !superseded && pollErr == nil && isBearerReady(snap)
+
+	c.mu.Lock()
+	if c.switchReconnecting > 0 {
+		c.switchReconnecting--
+	}
+	if ok && !superseded && !bearerReady && c.snapSeq > prePollSeq && c.snapshot != nil &&
+		(observedSlot == 0 || c.snapshot.CurrentSimSlot == observedSlot) && isBearerReady(c.snapshot) {
+		bearerReady = true
+	}
+	if ok && !superseded && observedSlot > 0 {
+		c.lastSlot = observedSlot
+	}
+	if !superseded {
+		c.lastBearerReady = bearerReady
+	}
+	c.mu.Unlock()
+
+	c.notifySwitchLifecycle(SwitchLifecycleEvent{
+		Phase:       "completed",
+		Kind:        kind,
+		Slot:        observedSlot,
+		PrevSlot:    prevSlot,
+		BearerReady: bearerReady,
+		OK:          ok,
+		Superseded:  superseded,
+	})
+
+	c.mu.Lock()
+	if c.switchInFlight > 0 {
+		c.switchInFlight--
+	}
+	emitCatchupBearer := false
+	catchupSlot := 0
+	if ok && !superseded && c.switchInFlight == 0 && !c.lastBearerReady && c.snapSeq > prePollSeq &&
+		c.lastSlot != 0 && c.snapshot != nil && c.snapshot.CurrentSimSlot == c.lastSlot && isBearerReady(c.snapshot) {
+		c.lastBearerReady = true
+		emitCatchupBearer = true
+		catchupSlot = c.lastSlot
+	}
+	c.mu.Unlock()
+	if emitCatchupBearer {
+		c.notifySwitchLifecycle(SwitchLifecycleEvent{
+			Phase:       "bearer_ready",
+			Kind:        "poll_fast",
+			Slot:        catchupSlot,
+			PrevSlot:    prevSlot,
+			BearerReady: true,
+			OK:          true,
+		})
+	}
+
+	outcome := SwitchOutcome{
+		OK:         ok,
+		Superseded: superseded,
+		DurationMS: time.Since(startedAt).Milliseconds(),
+		ErrMsg:     errMsg,
+	}
+	if superseded {
+		outcome.ErrorCode = "switch_superseded"
+	} else if !ok {
+		outcome.ErrorCode = "switch_timeout"
+	}
+	if !superseded && emitAudit && auditHook != nil {
+		auditHook(kind, targetSlot, targetType, outcome)
+	}
+	if c.broker != nil && !superseded {
+		payload := map[string]any{
+			"kind":        kind,
+			"target_slot": targetSlot,
+			"ok":          ok,
+			"error":       errMsg,
+		}
+		if kind == router.SwitchKindSlotType {
+			payload["target_type"] = targetType
+		}
+		c.broker.Publish("cellular.switch", payload)
+	}
+	return outcome
 }

@@ -13,8 +13,9 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
-import { ApiError, apiFetch } from "@/lib/api";
-import { formatAuthType } from "@/lib/format";
+import { apiFetch } from "@/lib/api";
+import { formatAuthType, formatLocalDateTime } from "@/lib/format";
+import { formatConflictMessage, parseHeadersText, useCopyFeedback } from "@/lib/ui";
 import {
   isValidRuleID,
   makeCopyRuleID,
@@ -24,6 +25,7 @@ import {
   type OutboundWebhookView,
   type WebhookReference,
 } from "@/lib/webhooks";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -50,7 +52,7 @@ export function AutomationWebhooksPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [copiedKey, setCopiedKey] = useState("");
+  const { copiedKey, copy } = useCopyFeedback(1800);
 
   // Outbound test state
   const [testResults, setTestResults] = useState<
@@ -112,15 +114,7 @@ export function AutomationWebhooksPage() {
     void loadAll();
   }, [loadAll]);
 
-  const copyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? "" : prev)), 1800);
-    } catch {
-      // Clipboard unavailable in insecure context
-    }
-  };
+  const copyText = (key: string, text: string) => void copy(text, key);
 
   // --- Outbound Webhook Handlers ---
 
@@ -198,13 +192,7 @@ export function AutomationWebhooksPage() {
 
     setOutSaving(true);
     try {
-      const headers: Record<string, string> = {};
-      for (const line of outHeadersText.split("\n")) {
-        const idx = line.indexOf(":");
-        if (idx > 0) {
-          headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
-        }
-      }
+      const headers = parseHeadersText(outHeadersText);
       const secretHeaders: Record<string, { mode: SecretMode; value: string }> = {};
       for (const sh of outSecretHeaders) {
         const k = sh.key.trim();
@@ -249,15 +237,7 @@ export function AutomationWebhooksPage() {
       setNotice("");
       await loadAll();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        const data = err.data as { error?: string; used_by?: WebhookReference[] };
-        const refs = (data.used_by || []).map((r) => r.name).join(", ");
-        setOutFormError(
-          `${data.error || err.message}${refs ? ` (Referenced by: ${refs})` : ""}`,
-        );
-      } else {
-        setOutFormError(err instanceof Error ? err.message : "Failed to save outbound webhook");
-      }
+      setOutFormError(formatConflictMessage(err, "Failed to save outbound webhook"));
     } finally {
       setOutSaving(false);
     }
@@ -286,15 +266,14 @@ export function AutomationWebhooksPage() {
       await apiFetch(`/api/automation/webhooks/outbound/${w.id}`, { method: "DELETE" });
       await loadAll();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        const data = err.data as { error?: string; used_by?: WebhookReference[] };
-        const refs = (data.used_by || [])
-          .map((r) => `${r.name} (${r.usage === "expression" ? "Expression" : "Action"})`)
-          .join(", ");
-        setError(`Cannot delete "${w.name}": referenced by ${refs || "active automation rules"}.`);
-      } else {
-        setError(err instanceof Error ? err.message : "Failed to delete outbound webhook");
-      }
+      setError(
+        formatConflictMessage(
+          err,
+          "Failed to delete outbound webhook",
+          (refs) => `Cannot delete "${w.name}": referenced by ${refs || "active automation rules"}.`,
+          (r) => `${r.name} (${r.usage === "expression" ? "Expression" : "Action"})`,
+        ),
+      );
     }
   };
 
@@ -435,13 +414,13 @@ export function AutomationWebhooksPage() {
       });
       await loadAll();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        const data = err.data as { used_by?: WebhookReference[] };
-        const refs = (data.used_by || []).map((r) => r.name).join(", ");
-        setError(`Cannot delete "${w.name}": bound as trigger by ${refs || "active automation rules"}.`);
-      } else {
-        setError(err instanceof Error ? err.message : "Failed to delete inbound webhook");
-      }
+      setError(
+        formatConflictMessage(
+          err,
+          "Failed to delete inbound webhook",
+          (refs) => `Cannot delete "${w.name}": bound as trigger by ${refs || "active automation rules"}.`,
+        ),
+      );
     }
   };
 
@@ -464,23 +443,22 @@ export function AutomationWebhooksPage() {
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300">
-          <ShieldAlert className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
-        </div>
+        <AlertBanner icon={<ShieldAlert className="h-4 w-4 shrink-0" />}>{error}</AlertBanner>
       )}
 
       {notice && (
-        <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/35 dark:text-emerald-200">
-          <span>{notice}</span>
-          <button
-            type="button"
-            className="cursor-pointer text-[11px] font-medium underline"
-            onClick={() => setNotice("")}
-          >
-            Dismiss
-          </button>
-        </div>
+        <AlertBanner variant="success">
+          <div className="flex items-center justify-between gap-2">
+            <span>{notice}</span>
+            <button
+              type="button"
+              className="cursor-pointer text-[11px] font-medium underline"
+              onClick={() => setNotice("")}
+            >
+              Dismiss
+            </button>
+          </div>
+        </AlertBanner>
       )}
 
       {/* Outbound Webhooks Section */}
@@ -738,7 +716,7 @@ export function AutomationWebhooksPage() {
 
                     {w.last_triggered_at && (
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Last triggered: <span className="font-mono">{new Date(w.last_triggered_at).toLocaleString()}</span>
+                        Last triggered: <span className="font-mono">{formatLocalDateTime(w.last_triggered_at)}</span>
                       </div>
                     )}
 

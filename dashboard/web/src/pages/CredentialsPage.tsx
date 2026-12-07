@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { Copy, KeyRound, Play, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
-import { ApiError, apiFetch } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
 import { formatCredentialType } from "@/lib/format";
+import { formatConflictMessage } from "@/lib/ui";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -189,13 +191,13 @@ export function CredentialsPage() {
       await apiFetch(`/api/credentials/${c.id}`, { method: "DELETE" });
       await load();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        const data = err.data as { used_by?: { name: string }[] };
-        const refs = (data.used_by || []).map((r) => r.name).join(", ");
-        setError(`Cannot delete "${c.name}": currently referenced by ${refs || "active consumers"}.`);
-      } else {
-        setError(err instanceof Error ? err.message : "Delete failed");
-      }
+      setError(
+        formatConflictMessage(
+          err,
+          "Delete failed",
+          (refs) => `Cannot delete "${c.name}": currently referenced by ${refs || "active consumers"}.`,
+        ),
+      );
     }
   };
 
@@ -221,10 +223,7 @@ export function CredentialsPage() {
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300">
-          <ShieldAlert className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
-        </div>
+        <AlertBanner icon={<ShieldAlert className="h-4 w-4 shrink-0" />}>{error}</AlertBanner>
       )}
 
       {loading ? (

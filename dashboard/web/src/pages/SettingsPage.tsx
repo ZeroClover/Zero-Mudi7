@@ -2,24 +2,21 @@ import { useState } from "react";
 import { AlertTriangle, CheckCircle2, Lock, Network, Shield } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { RouterSettingsPage, type RouterPoolStatus } from "./RouterSettingsPage";
+import { RouterSettingsPage } from "./RouterSettingsPage";
 
 type SettingsTab = "router" | "security";
 
 const encoder = new TextEncoder();
 
 export function SettingsPage({
-  poolStatus,
-  onRefreshStatus,
   authDisabled,
   resetEnvActive,
 }: {
-  poolStatus: RouterPoolStatus | null;
-  onRefreshStatus: () => void;
   authDisabled: boolean;
   resetEnvActive: boolean;
 }) {
@@ -132,11 +129,7 @@ export function SettingsPage({
 
       {activeTab === "router" ? (
         <div id="settings-panel-router" role="tabpanel" aria-labelledby="settings-tab-router">
-          <RouterSettingsPage
-            poolStatus={poolStatus}
-            onRefreshStatus={onRefreshStatus}
-            embedded
-          />
+          <RouterSettingsPage />
         </div>
       ) : (
         <div
@@ -161,8 +154,11 @@ export function SettingsPage({
           </div>
 
           {resetEnvActive && (
-            <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/35 dark:text-amber-200">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <AlertBanner
+              variant="warning"
+              icon={<AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />}
+              className="items-start gap-2.5"
+            >
               <div className="space-y-0.5">
                 <div className="font-semibold">Password reset override is active</div>
                 <p>
@@ -172,7 +168,7 @@ export function SettingsPage({
                   <code className="font-mono">RESET_DASHBOARD_PASSWORD</code>.
                 </p>
               </div>
-            </div>
+            </AlertBanner>
           )}
 
           <Card>
@@ -248,17 +244,16 @@ export function SettingsPage({
                     </div>
                   </div>
 
-                  {passwordError && (
-                    <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/35 dark:text-red-300">
-                      {passwordError}
-                    </div>
-                  )}
+                  {passwordError && <AlertBanner>{passwordError}</AlertBanner>}
 
                   {passwordSuccess && (
-                    <div className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/35 dark:text-emerald-300">
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                      <span>{passwordSuccess}</span>
-                    </div>
+                    <AlertBanner
+                      variant="success"
+                      icon={<CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
+                      className="items-start"
+                    >
+                      {passwordSuccess}
+                    </AlertBanner>
                   )}
 
                   <div className="flex flex-wrap items-center justify-between gap-3">

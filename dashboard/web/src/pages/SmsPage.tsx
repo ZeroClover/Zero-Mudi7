@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { formatSmsStatus } from "@/lib/format";
+import { getLiveCellularSnapshot, useLiveSelector } from "@/lib/liveStore";
 import {
   buildSimDisplayMap,
   findEarliestUnreadMessage,
@@ -42,24 +43,22 @@ import {
   type SMSMessage,
   type SimSlotDisplay,
 } from "@/lib/sms";
+import { useCopyFeedback } from "@/lib/ui";
 import { cn } from "@/lib/utils";
 import { SimBadge, SimChipIcon, SimSlotCards, SimSlotSwitcher } from "@/components/sms/SimBadge";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Textarea } from "@/components/ui/input";
-import type { CellularSnapshot } from "./CellularPage";
 
 export type { SMSMessage };
 
 const PAGE_SIZE = 500;
 
-export function SmsPage({
-  cellularSnapshot,
-  refreshNonce,
-}: {
-  cellularSnapshot?: CellularSnapshot | null;
-  refreshNonce: number;
-}) {
+export function SmsPage() {
+  const refreshNonce = useLiveSelector((s) => s.smsNonce);
+  const simNamesKey = useLiveSelector((s) => s.simNamesKey);
+
   const [messages, setMessages] = useState<SMSMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [hasMore, setHasMore] = useState(false);
@@ -76,9 +75,9 @@ export function SmsPage({
   const [selectedPeer, setSelectedPeer] = useState<string | null>(null);
   const [mobileShowThread, setMobileShowThread] = useState(false);
 
-  // Per-conversation draft & chosen SIM slot
-  const [draftsByPeer, setDraftsByPeer] = useState<Record<string, string>>({});
+  // Per-conversation chosen SIM slot & retry seed (draft text lives in ThreadComposer)
   const [slotOverridesByPeer, setSlotOverridesByPeer] = useState<Record<string, 1 | 2>>({});
+  const [retrySeed, setRetrySeed] = useState<{ peer: string; body: string; seq: number } | null>(null);
   const [sendingThread, setSendingThread] = useState(false);
   const [markingThreadRead, setMarkingThreadRead] = useState(false);
   const [hasOffscreenUnread, setHasOffscreenUnread] = useState(false);
@@ -86,9 +85,7 @@ export function SmsPage({
   // Sync & errors
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState("");
-
-  // Copy feedback
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copiedKey: copiedId, copy: copyWithFeedback } = useCopyFeedback(1500);
 
   // New Message compose dialog
   const [composeOpen, setComposeOpen] = useState(false);
@@ -107,7 +104,6 @@ export function SmsPage({
   const isMac = useMemo(() => isMacPlatform(), []);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const timelineContentRef = useRef<HTMLDivElement | null>(null);
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const bubbleNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const activeConversationRef = useRef<SMSConversation | null>(null);
   const pinnedToBottomRef = useRef(true);
@@ -116,6 +112,10 @@ export function SmsPage({
   const markingIdsRef = useRef<Set<string>>(new Set());
   const failedAutoMarkIdsRef = useRef<Set<string>>(new Set());
   const scrollRafRef = useRef<number | null>(null);
+  const loadedLimitRef = useRef(PAGE_SIZE);
+  const refreshNonceRef = useRef(refreshNonce);
+  refreshNonceRef.current = refreshNonce;
+  const lastLocalLoadAtRef = useRef(0);
   const prevScrollKeyRef = useRef<{
     peer: string | null;
     lastId: string | null;
@@ -123,11 +123,8 @@ export function SmsPage({
   }>({ peer: null, lastId: null, mobileShown: false });
 
   const setBubbleNode = useCallback((id: string, el: HTMLDivElement | null) => {
-    if (el) {
-      bubbleNodesRef.current.set(id, el);
-    } else {
-      bubbleNodesRef.current.delete(id);
-    }
+    if (el) bubbleNodesRef.current.set(id, el);
+    else bubbleNodesRef.current.delete(id);
   }, []);
 
   useEffect(() => {
@@ -135,10 +132,15 @@ export function SmsPage({
     return () => window.clearTimeout(timer);
   }, [query]);
 
+  // Reset pagination depth whenever filters change
+  useEffect(() => {
+    loadedLimitRef.current = PAGE_SIZE;
+  }, [slotFilter, dirFilter, unreadOnly, debouncedQuery]);
+
   const buildQueryParams = useCallback(
-    (offset: number) => {
+    (offset: number, limit = PAGE_SIZE) => {
       const params = new URLSearchParams();
-      params.set("limit", String(PAGE_SIZE));
+      params.set("limit", String(limit));
       params.set("offset", String(offset));
       if (slotFilter !== "all") params.set("slot", slotFilter);
       if (dirFilter !== "all") params.set("direction", dirFilter);
@@ -149,27 +151,33 @@ export function SmsPage({
     [slotFilter, dirFilter, unreadOnly, debouncedQuery],
   );
 
-  const load = useCallback(async () => {
-    try {
-      const params = buildQueryParams(0);
-      const res = await apiFetch<{ messages: SMSMessage[]; has_more?: boolean }>(
-        `/api/sms?${params.toString()}`,
-      );
-      setMessages(res.messages || []);
-      setHasMore(Boolean(res.has_more));
-      setError("");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load SMS");
-    } finally {
-      setLoading(false);
-    }
-  }, [buildQueryParams]);
+  const load = useCallback(
+    async (preserveDepth = false) => {
+      try {
+        const limit = preserveDepth ? Math.max(PAGE_SIZE, loadedLimitRef.current) : PAGE_SIZE;
+        const params = buildQueryParams(0, limit);
+        const res = await apiFetch<{ messages: SMSMessage[]; has_more?: boolean }>(
+          `/api/sms?${params.toString()}`,
+        );
+        const list = res.messages || [];
+        loadedLimitRef.current = Math.max(PAGE_SIZE, list.length);
+        setMessages(list);
+        setHasMore(Boolean(res.has_more));
+        setError("");
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to load SMS");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [buildQueryParams],
+  );
 
   const loadMore = async () => {
     if (loadingMore || !hasMore) return;
     setLoadingMore(true);
     try {
-      const params = buildQueryParams(messages.length);
+      const params = buildQueryParams(messages.length, PAGE_SIZE);
       const res = await apiFetch<{ messages: SMSMessage[]; has_more?: boolean }>(
         `/api/sms?${params.toString()}`,
       );
@@ -178,10 +186,9 @@ export function SmsPage({
         const seen = new Set(prev.map((m) => m.id));
         const merged = [...prev];
         for (const item of incoming) {
-          if (!seen.has(item.id)) {
-            merged.push(item);
-          }
+          if (!seen.has(item.id)) merged.push(item);
         }
+        loadedLimitRef.current = Math.max(PAGE_SIZE, merged.length);
         return merged;
       });
       setHasMore(Boolean(res.has_more));
@@ -193,30 +200,25 @@ export function SmsPage({
   };
 
   useEffect(() => {
-    load();
-  }, [load, refreshNonce]);
+    void load(false);
+  }, [load]);
 
-  const simMap = useMemo(
-    () => buildSimDisplayMap(cellularSnapshot, messages),
-    [cellularSnapshot, messages],
-  );
+  useEffect(() => {
+    if (refreshNonce === 0) return;
+    if (Date.now() - lastLocalLoadAtRef.current < 500) return;
+    void load(true);
+  }, [refreshNonce, load]);
+
+  const simMap = useMemo(() => {
+    void simNamesKey;
+    return buildSimDisplayMap(getLiveCellularSnapshot(), messages);
+  }, [simNamesKey, messages]);
 
   const conversations = useMemo(() => groupMessagesByPeer(messages), [messages]);
+  const totalUnread = useMemo(() => conversations.reduce((sum, c) => sum + c.unreadCount, 0), [conversations]);
 
-  const totalUnread = useMemo(
-    () => conversations.reduce((sum, c) => sum + c.unreadCount, 0),
-    [conversations],
-  );
-
-  // Keep selectedPeer valid if the currently open peer disappears from loaded conversations
-  // without auto-selecting another conversation (prevents unintentional auto-read).
   useEffect(() => {
-    if (conversations.length === 0) {
-      setSelectedPeer(null);
-      setMobileShowThread(false);
-      return;
-    }
-    if (selectedPeer && !conversations.some((c) => c.peer === selectedPeer)) {
+    if (conversations.length === 0 || (selectedPeer && !conversations.some((c) => c.peer === selectedPeer))) {
       setSelectedPeer(null);
       setMobileShowThread(false);
     }
@@ -228,62 +230,45 @@ export function SmsPage({
   }, [conversations, selectedPeer]);
   activeConversationRef.current = activeConversation;
 
-  const activeDraft = activeConversation ? draftsByPeer[activeConversation.peer] || "" : "";
   const activeSendSlot: 1 | 2 = activeConversation
     ? slotOverridesByPeer[activeConversation.peer] ?? activeConversation.latestSlot
     : 1;
 
-  const markMessagesRead = useCallback(
-    async (ids: string[], options?: { isManualAction?: boolean }) => {
-      const uniqueIds = Array.from(new Set(ids)).filter(
-        (id) => id && !markingIdsRef.current.has(id),
-      );
-      if (uniqueIds.length === 0) return;
+  const markMessagesRead = useCallback(async (ids: string[], options?: { isManualAction?: boolean }) => {
+    const uniqueIds = Array.from(new Set(ids)).filter((id) => id && !markingIdsRef.current.has(id));
+    if (uniqueIds.length === 0) return;
 
+    for (const id of uniqueIds) markingIdsRef.current.add(id);
+    if (options?.isManualAction) {
+      setMarkingThreadRead(true);
+      setError("");
+    }
+
+    try {
+      const updatedAll: SMSMessage[] = [];
+      for (let i = 0; i < uniqueIds.length; i += PAGE_SIZE) {
+        const res = await apiFetch<{ messages: SMSMessage[] }>("/api/sms/read", {
+          method: "PATCH",
+          body: JSON.stringify({ ids: uniqueIds.slice(i, i + PAGE_SIZE), is_read: true }),
+        });
+        if (res.messages?.length) updatedAll.push(...res.messages);
+      }
+      const byId = new Map(updatedAll.map((u) => [u.id, u]));
       for (const id of uniqueIds) {
-        markingIdsRef.current.add(id);
+        manuallyUnreadIdsRef.current.delete(id);
+        failedAutoMarkIdsRef.current.delete(id);
       }
-      if (options?.isManualAction) {
-        setMarkingThreadRead(true);
-        setError("");
+      setMessages((prev) => prev.map((item) => byId.get(item.id) || item));
+    } catch (e) {
+      if (!options?.isManualAction) {
+        for (const id of uniqueIds) failedAutoMarkIdsRef.current.add(id);
       }
-
-      try {
-        const updatedAll: SMSMessage[] = [];
-        for (let i = 0; i < uniqueIds.length; i += PAGE_SIZE) {
-          const chunk = uniqueIds.slice(i, i + PAGE_SIZE);
-          const res = await apiFetch<{ messages: SMSMessage[] }>("/api/sms/read", {
-            method: "PATCH",
-            body: JSON.stringify({ ids: chunk, is_read: true }),
-          });
-          if (res.messages?.length) {
-            updatedAll.push(...res.messages);
-          }
-        }
-        const byId = new Map(updatedAll.map((u) => [u.id, u]));
-        for (const id of uniqueIds) {
-          manuallyUnreadIdsRef.current.delete(id);
-          failedAutoMarkIdsRef.current.delete(id);
-        }
-        setMessages((prev) => prev.map((item) => byId.get(item.id) || item));
-      } catch (e) {
-        if (!options?.isManualAction) {
-          for (const id of uniqueIds) {
-            failedAutoMarkIdsRef.current.add(id);
-          }
-        }
-        setError(e instanceof Error ? e.message : "Failed to mark messages as read");
-      } finally {
-        for (const id of uniqueIds) {
-          markingIdsRef.current.delete(id);
-        }
-        if (options?.isManualAction) {
-          setMarkingThreadRead(false);
-        }
-      }
-    },
-    [],
-  );
+      setError(e instanceof Error ? e.message : "Failed to mark messages as read");
+    } finally {
+      for (const id of uniqueIds) markingIdsRef.current.delete(id);
+      if (options?.isManualAction) setMarkingThreadRead(false);
+    }
+  }, []);
 
   const scrollTimelineToEntryTarget = useCallback((el: HTMLDivElement, conv: SMSConversation) => {
     const earliestUnread = findEarliestUnreadMessage(conv.messages);
@@ -305,21 +290,16 @@ export function SmsPage({
   const evaluateUnreadVisibility = useCallback(() => {
     const conv = activeConversationRef.current;
     const container = timelineRef.current;
-
     if (!conv || !container) {
       setHasOffscreenUnread(false);
       return;
     }
-
     const unreadMsgs = conv.messages.filter((m) => !m.is_read);
     if (unreadMsgs.length === 0) {
       setHasOffscreenUnread(false);
       return;
     }
-
-    if (scrollReadyPeerRef.current !== conv.peer) {
-      return;
-    }
+    if (scrollReadyPeerRef.current !== conv.peer) return;
 
     const containerRect = container.getBoundingClientRect();
     if (containerRect.height <= 0 || containerRect.width <= 0) {
@@ -327,23 +307,18 @@ export function SmsPage({
       return;
     }
 
-    const pageVisible =
-      typeof document === "undefined" || document.visibilityState === "visible";
-
+    const pageVisible = typeof document === "undefined" || document.visibilityState === "visible";
     const visibleAutoMarkIds: string[] = [];
     let offscreenCount = 0;
 
     for (const m of unreadMsgs) {
-      if (markingIdsRef.current.has(m.id)) {
-        continue;
-      }
+      if (markingIdsRef.current.has(m.id)) continue;
       const node = bubbleNodesRef.current.get(m.id);
       if (!node) {
         offscreenCount++;
         continue;
       }
-      const rect = node.getBoundingClientRect();
-      if (isRectVisibleInContainer(rect, containerRect)) {
+      if (isRectVisibleInContainer(node.getBoundingClientRect(), containerRect)) {
         if (
           pageVisible &&
           !manuallyUnreadIdsRef.current.has(m.id) &&
@@ -357,22 +332,9 @@ export function SmsPage({
     }
 
     setHasOffscreenUnread(offscreenCount > 0);
-
-    if (visibleAutoMarkIds.length > 0) {
-      void markMessagesRead(visibleAutoMarkIds);
-    }
+    if (visibleAutoMarkIds.length > 0) void markMessagesRead(visibleAutoMarkIds);
   }, [markMessagesRead]);
 
-  // Auto-resize composer textarea before paint so timeline clientHeight settles first
-  useLayoutEffect(() => {
-    const el = composerRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [activeDraft, selectedPeer]);
-
-  // On entering a conversation, jump to the earliest unread message (or full bottom if all read)
-  // without scrolling outer ancestors; preserve reading position when scrolled up on new arrivals.
   useLayoutEffect(() => {
     const peer = activeConversation?.peer ?? null;
     const lastMsg = activeConversation?.latestMessage ?? null;
@@ -403,8 +365,7 @@ export function SmsPage({
       if (switchedThread || enteredMobileThread || scrollReadyPeerRef.current !== peer) {
         scrollTimelineToEntryTarget(el, activeConversation);
       } else if (newBottomMessage && lastMsg) {
-        const pageVisible =
-          typeof document === "undefined" || document.visibilityState === "visible";
+        const pageVisible = typeof document === "undefined" || document.visibilityState === "visible";
         if (lastMsg.direction === "outbound") {
           pinnedToBottomRef.current = true;
           el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
@@ -430,33 +391,28 @@ export function SmsPage({
     prevScrollKeyRef.current = { peer, lastId, mobileShown: mobileShowThread };
   }, [activeConversation, mobileShowThread, scrollTimelineToEntryTarget]);
 
-  // Evaluate visible unread messages after timeline layout settles or messages update.
   useEffect(() => {
     evaluateUnreadVisibility();
   }, [activeConversation, mobileShowThread, evaluateUnreadVisibility]);
 
-  // Re-evaluate unread visibility when returning to a hidden browser tab.
   useEffect(() => {
     const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        evaluateUnreadVisibility();
-      }
+      if (document.visibilityState === "visible") evaluateUnreadVisibility();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, [evaluateUnreadVisibility]);
 
-  // Cancel any queued scroll evaluation rAF on unmount.
-  useEffect(() => {
-    return () => {
+  useEffect(
+    () => () => {
       if (scrollRafRef.current !== null) {
         window.cancelAnimationFrame(scrollRafRef.current);
         scrollRafRef.current = null;
       }
-    };
-  }, []);
+    },
+    [],
+  );
 
-  // Keep bottom pinned when already at the bottom and re-check unread visibility on layout resize.
   useEffect(() => {
     const container = timelineRef.current;
     const content = timelineContentRef.current;
@@ -481,20 +437,31 @@ export function SmsPage({
   const hasActiveFilters =
     slotFilter !== "all" || dirFilter !== "all" || unreadOnly || query.trim() !== "";
 
-  const clearFilters = () => {
+  const clearFilters = useCallback(() => {
     setSlotFilter("all");
     setDirFilter("all");
     setUnreadOnly(false);
     setQuery("");
     setDebouncedQuery("");
-  };
+  }, []);
+
+  const reloadIfSseSilent = useCallback(
+    async (nonceBefore: number) => {
+      if (refreshNonceRef.current === nonceBefore) {
+        lastLocalLoadAtRef.current = Date.now();
+        await load(true);
+      }
+    },
+    [load],
+  );
 
   const handleSync = async () => {
     setSyncing(true);
     failedAutoMarkIdsRef.current.clear();
+    const nonceBefore = refreshNonceRef.current;
     try {
       await apiFetch("/api/sms/sync", { method: "POST" });
-      await load();
+      await reloadIfSseSilent(nonceBefore);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Sync failed");
     } finally {
@@ -502,26 +469,21 @@ export function SmsPage({
     }
   };
 
-  const openComposeDialog = () => {
+  const openComposeDialog = useCallback(() => {
+    const currentSlot = getLiveCellularSnapshot()?.current_sim_slot;
     const defaultSlot: 1 | 2 =
-      slotFilter === "1"
-        ? 1
-        : slotFilter === "2"
-          ? 2
-          : cellularSnapshot?.current_sim_slot === 2
-            ? 2
-            : 1;
+      slotFilter === "1" ? 1 : slotFilter === "2" ? 2 : currentSlot === 2 ? 2 : 1;
     setComposeSlot(defaultSlot);
     setComposeError("");
     setComposeOpen(true);
-  };
+  }, [slotFilter]);
 
-  const handleSelectConversation = (peer: string) => {
+  const handleSelectConversation = useCallback((peer: string) => {
     setSelectedPeer(peer);
     setMobileShowThread(true);
-  };
+  }, []);
 
-  const toggleRead = async (m: SMSMessage) => {
+  const toggleRead = useCallback(async (m: SMSMessage) => {
     const nextIsRead = !m.is_read;
     try {
       const updated = await apiFetch<SMSMessage>(`/api/sms/${m.id}/read`, {
@@ -539,7 +501,7 @@ export function SmsPage({
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to update read status");
     }
-  };
+  }, []);
 
   const markConversationRead = async (conv: SMSConversation) => {
     const unreadIds = conv.messages.filter((m) => !m.is_read).map((m) => m.id);
@@ -547,48 +509,40 @@ export function SmsPage({
     await markMessagesRead(unreadIds, { isManualAction: true });
   };
 
-  const handleSendInThread = async () => {
-    if (!activeConversation || !activeConversation.isDialable) return;
-    if (sendingThread || activeDraft.trim().length === 0) return;
-
-    const peer = activeConversation.peer;
-    const body = activeDraft;
-    const slot = activeSendSlot;
-
-    setSendingThread(true);
-    setError("");
-    try {
-      const created = await apiFetch<SMSMessage>("/api/sms/send", {
-        method: "POST",
-        body: JSON.stringify({
-          slot,
-          recipient: peer,
-          body,
-        }),
-      });
-      setDraftsByPeer((prev) => ({ ...prev, [peer]: "" }));
-      const needsFilterReset =
-        dirFilter === "inbound" ||
-        unreadOnly ||
-        (slotFilter !== "all" && slotFilter !== String(slot));
-      if (needsFilterReset) {
-        if (dirFilter === "inbound") setDirFilter("all");
-        if (unreadOnly) setUnreadOnly(false);
-        if (slotFilter !== "all" && slotFilter !== String(slot)) setSlotFilter("all");
+  const handleSendInThread = useCallback(
+    async (peer: string, body: string, slot: 1 | 2): Promise<boolean> => {
+      if (sendingThread || body.trim().length === 0) return false;
+      setSendingThread(true);
+      setError("");
+      const nonceBefore = refreshNonceRef.current;
+      try {
+        const created = await apiFetch<SMSMessage>("/api/sms/send", {
+          method: "POST",
+          body: JSON.stringify({ slot, recipient: peer, body }),
+        });
+        const needsFilterReset =
+          dirFilter === "inbound" ||
+          unreadOnly ||
+          (slotFilter !== "all" && slotFilter !== String(slot));
+        if (needsFilterReset) {
+          if (dirFilter === "inbound") setDirFilter("all");
+          if (unreadOnly) setUnreadOnly(false);
+          if (slotFilter !== "all" && slotFilter !== String(slot)) setSlotFilter("all");
+        }
+        setMessages((prev) => (prev.some((m) => m.id === created.id) ? prev : [created, ...prev]));
+        if (!needsFilterReset) {
+          await reloadIfSseSilent(nonceBefore);
+        }
+        return true;
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Send failed");
+        return false;
+      } finally {
+        setSendingThread(false);
       }
-      setMessages((prev) => {
-        if (prev.some((m) => m.id === created.id)) return prev;
-        return [created, ...prev];
-      });
-      if (!needsFilterReset) {
-        await load();
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Send failed");
-    } finally {
-      setSendingThread(false);
-    }
-  };
+    },
+    [sendingThread, dirFilter, unreadOnly, slotFilter, reloadIfSseSilent],
+  );
 
   const handleSendCompose = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -606,14 +560,11 @@ export function SmsPage({
     setSendingCompose(true);
     setComposeError("");
     setError("");
+    const nonceBefore = refreshNonceRef.current;
     try {
       const created = await apiFetch<SMSMessage>("/api/sms/send", {
         method: "POST",
-        body: JSON.stringify({
-          slot: composeSlot,
-          recipient,
-          body: composeBody,
-        }),
+        body: JSON.stringify({ slot: composeSlot, recipient, body: composeBody }),
       });
       setComposeOpen(false);
       setComposeRecipient("");
@@ -626,16 +577,9 @@ export function SmsPage({
         unreadOnly ||
         query.trim() !== "" ||
         (slotFilter !== "all" && slotFilter !== String(composeSlot));
-      if (needsFilterReset) {
-        clearFilters();
-      }
-      setMessages((prev) => {
-        if (prev.some((m) => m.id === created.id)) return prev;
-        return [created, ...prev];
-      });
-      if (!needsFilterReset) {
-        await load();
-      }
+      if (needsFilterReset) clearFilters();
+      setMessages((prev) => (prev.some((m) => m.id === created.id) ? prev : [created, ...prev]));
+      if (!needsFilterReset) await reloadIfSseSilent(nonceBefore);
     } catch (e) {
       setComposeError(e instanceof Error ? e.message : "Send failed");
     } finally {
@@ -647,6 +591,7 @@ export function SmsPage({
     if (!deleteTarget || deleting) return;
     setDeleting(true);
     setDeleteError("");
+    const nonceBefore = refreshNonceRef.current;
     try {
       await apiFetch(
         `/api/sms/${deleteTarget.id}?delete_spool=${deleteSpool ? "true" : "false"}`,
@@ -657,38 +602,40 @@ export function SmsPage({
       setDeleteSpool(false);
       setError("");
       setMessages((prev) => prev.filter((m) => m.id !== removedId));
-      await load();
+      await reloadIfSseSilent(nonceBefore);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : "Failed to delete SMS message";
-      setDeleteError(msg);
+      setDeleteError(e instanceof Error ? e.message : "Failed to delete SMS message");
     } finally {
       setDeleting(false);
     }
   };
 
-  const handleCopy = async (id: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedId(id);
-      window.setTimeout(() => {
-        setCopiedId((cur) => (cur === id ? null : cur));
-      }, 1500);
-    } catch {
-      // Clipboard API unavailable in non-secure contexts; fail quietly.
-    }
-  };
+  const handleCopy = useCallback(
+    (id: string, text: string) => {
+      void copyWithFeedback(text, id);
+    },
+    [copyWithFeedback],
+  );
 
-  const handleRetryFailed = (m: SMSMessage) => {
-    if (!activeConversation) return;
-    const peer = activeConversation.peer;
-    setSlotOverridesByPeer((prev) => ({ ...prev, [peer]: normalizeSlot(m.slot) }));
-    setDraftsByPeer((prev) => ({ ...prev, [peer]: m.body }));
-    window.requestAnimationFrame(() => composerRef.current?.focus());
-  };
+  const handleRetryFailed = useCallback((m: SMSMessage) => {
+    const conv = activeConversationRef.current;
+    if (!conv) return;
+    setSlotOverridesByPeer((prev) => ({ ...prev, [conv.peer]: normalizeSlot(m.slot) }));
+    setRetrySeed((prev) => ({ peer: conv.peer, body: m.body, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
+  const openDeleteDialog = useCallback((m: SMSMessage) => {
+    setDeleteError("");
+    setDeleteSpool(false);
+    setDeleteTarget(m);
+  }, []);
+
+  const handleChangeThreadSlot = useCallback((peer: string, slot: 1 | 2) => {
+    setSlotOverridesByPeer((prev) => ({ ...prev, [peer]: slot }));
+  }, []);
 
   return (
     <div className="space-y-4">
-      {/* Compact Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Messages</h1>
@@ -709,23 +656,22 @@ export function SmsPage({
       </div>
 
       {error && (
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
-          <div className="flex items-center gap-2">
-            <AlertCircle className="h-4 w-4 shrink-0" />
+        <AlertBanner icon={<AlertCircle className="h-4 w-4 shrink-0" />} className="rounded-xl">
+          <div className="flex items-center justify-between gap-3">
             <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => setError("")}
+              className="rounded p-0.5 hover:bg-red-100 dark:hover:bg-red-900/40"
+              aria-label="Dismiss error"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setError("")}
-            className="rounded p-0.5 hover:bg-red-100 dark:hover:bg-red-900/40"
-            aria-label="Dismiss error"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        </AlertBanner>
       )}
 
-      {/* Modern Master-Detail Messaging Shell */}
+      {/* Master-Detail Messaging Shell */}
       <div className="flex h-[calc(100dvh-16rem)] min-h-[420px] max-h-[860px] overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/75 dark:shadow-sm md:h-[calc(100vh-12rem)] md:min-h-[540px]">
         {/* LEFT PANE: Conversation List Sidebar */}
         <aside
@@ -734,7 +680,6 @@ export function SmsPage({
             mobileShowThread ? "hidden md:flex" : "flex",
           )}
         >
-          {/* Search & Dual-SIM Filters */}
           <div className="space-y-2.5 border-b border-slate-200/80 p-3 dark:border-slate-800/80">
             <div className="relative">
               <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400 dark:text-slate-500" />
@@ -757,7 +702,6 @@ export function SmsPage({
               )}
             </div>
 
-            {/* Dual-SIM Slot Segmented Filter */}
             <div
               role="radiogroup"
               aria-label="Filter by SIM slot"
@@ -796,7 +740,6 @@ export function SmsPage({
               })}
             </div>
 
-            {/* Unread & Direction Compact Pills */}
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
@@ -855,7 +798,6 @@ export function SmsPage({
             </div>
           </div>
 
-          {/* Scrollable Conversation List */}
           <div className="flex-1 overflow-y-auto p-2">
             {loading ? (
               <div className="flex h-40 items-center justify-center text-xs text-slate-400 dark:text-slate-500">
@@ -888,7 +830,7 @@ export function SmsPage({
                     conversation={conv}
                     selected={conv.peer === activeConversation?.peer}
                     simMap={simMap}
-                    onSelect={() => handleSelectConversation(conv.peer)}
+                    onSelect={handleSelectConversation}
                   />
                 ))}
 
@@ -943,7 +885,6 @@ export function SmsPage({
             </div>
           ) : (
             <>
-              {/* Thread Header */}
               <div className="flex items-center justify-between gap-3 border-b border-slate-200/90 bg-white/95 px-4 py-3 backdrop-blur dark:border-slate-800 dark:bg-slate-900/80 sm:px-5">
                 <div className="flex min-w-0 items-center gap-3">
                   <Button
@@ -958,7 +899,7 @@ export function SmsPage({
                   >
                     <ArrowLeft className="h-4 w-4" />
                   </Button>
-                  <PeerAvatar peer={activeConversation.peer} size="md" />
+                  <PeerAvatar peer={activeConversation.peer} />
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <h2
@@ -1037,13 +978,11 @@ export function SmsPage({
                 </div>
               </div>
 
-              {/* Bubble Message Timeline */}
               <div
                 ref={timelineRef}
                 onScroll={(e) => {
                   const el = e.currentTarget;
-                  pinnedToBottomRef.current =
-                    el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+                  pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
                   failedAutoMarkIdsRef.current.clear();
                   if (scrollRafRef.current === null) {
                     scrollRafRef.current = window.requestAnimationFrame(() => {
@@ -1063,8 +1002,7 @@ export function SmsPage({
                     const currDay = getCalendarDayKey(currDate);
                     const prevDay = prev ? getCalendarDayKey(prevDate) : null;
                     const showDateDivider = idx === 0 || currDay !== prevDay;
-                    const sameSideAsPrev =
-                      !showDateDivider && prev !== null && prev.direction === m.direction;
+                    const sameSideAsPrev = !showDateDivider && prev !== null && prev.direction === m.direction;
 
                     return (
                       <div key={m.id}>
@@ -1076,25 +1014,20 @@ export function SmsPage({
                           </div>
                         )}
                         <MessageBubble
-                          bubbleRef={(node) => setBubbleNode(m.id, node)}
+                          onMountNode={setBubbleNode}
                           message={m}
                           simName={resolveMessageSimName(m, simMap)}
                           compactTop={!showDateDivider && sameSideAsPrev}
                           copied={copiedId === m.id}
-                          onCopy={() => handleCopy(m.id, m.body)}
-                          onToggleRead={() => toggleRead(m)}
-                          onRetry={
+                          canRetry={
                             m.direction === "outbound" &&
                             m.status === "failed" &&
                             activeConversation.isDialable
-                              ? () => handleRetryFailed(m)
-                              : undefined
                           }
-                          onDelete={() => {
-                            setDeleteError("");
-                            setDeleteSpool(false);
-                            setDeleteTarget(m);
-                          }}
+                          onCopy={handleCopy}
+                          onToggleRead={toggleRead}
+                          onRetry={handleRetryFailed}
+                          onDelete={openDeleteDialog}
                         />
                       </div>
                     );
@@ -1102,100 +1035,18 @@ export function SmsPage({
                 </div>
               </div>
 
-              {/* Bottom Inline Composer */}
-              <div className="border-t border-slate-200/90 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900/90 sm:px-5">
-                {activeConversation.isDialable ? (
-                  <div className="mx-auto max-w-3xl">
-                    <div className="rounded-2xl border border-slate-300/90 bg-slate-50/70 transition-all focus-within:border-blue-500 focus-within:bg-white focus-within:ring-2 focus-within:ring-blue-500/20 dark:border-slate-700/90 dark:bg-slate-950/75 dark:focus-within:border-blue-500 dark:focus-within:bg-slate-950">
-                      <textarea
-                        ref={composerRef}
-                        value={activeDraft}
-                        onChange={(e) =>
-                          setDraftsByPeer((prev) => ({
-                            ...prev,
-                            [activeConversation.peer]: e.target.value,
-                          }))
-                        }
-                        onKeyDown={(e) => {
-                          if (isSendShortcut(e, isMac)) {
-                            e.preventDefault();
-                            void handleSendInThread();
-                          }
-                        }}
-                        rows={1}
-                        disabled={sendingThread}
-                        placeholder={`Text message via SIM ${activeSendSlot}${simMap[activeSendSlot].name ? ` (${simMap[activeSendSlot].name})` : ""}...`}
-                        data-testid="thread-composer-input"
-                        className="max-h-40 min-h-[42px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:opacity-50 dark:text-slate-100 dark:placeholder:text-slate-500"
-                      />
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-1 pb-2">
-                        <div className="flex items-center gap-2">
-                          <SimSlotSwitcher
-                            value={activeSendSlot}
-                            onChange={(slot) =>
-                              setSlotOverridesByPeer((prev) => ({
-                                ...prev,
-                                [activeConversation.peer]: slot,
-                              }))
-                            }
-                            simMap={simMap}
-                            disabled={sendingThread}
-                          />
-                          {simMap[activeSendSlot].registered === false && (
-                            <span className="hidden text-[11px] font-medium text-amber-700 dark:text-amber-300 lg:inline">
-                              SIM {activeSendSlot} not registered
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-2.5">
-                          <span
-                            className="hidden items-center gap-1 text-[11px] text-slate-400 dark:text-slate-500 sm:inline-flex"
-                            data-testid="send-shortcut-hint"
-                          >
-                            <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-sans text-[10px] font-medium text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
-                              {isMac ? "⌘" : "Ctrl"}
-                            </kbd>
-                            <span>+</span>
-                            <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-sans text-[10px] font-medium text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
-                              Enter
-                            </kbd>
-                          </span>
-                          <Button
-                            type="button"
-                            size="sm"
-                            onClick={() => void handleSendInThread()}
-                            disabled={sendingThread || activeDraft.trim().length === 0}
-                            data-testid="thread-send-btn"
-                            className="h-8 rounded-xl px-3.5 text-xs"
-                          >
-                            <Send className="h-3.5 w-3.5" />
-                            {sendingThread ? "Sending..." : "Send"}
-                          </Button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/90 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
-                    <div className="flex items-center gap-2">
-                      <Info className="h-4 w-4 shrink-0 text-slate-400" />
-                      <span>
-                        Replies are unavailable for non-numeric sender IDs (
-                        <strong className="font-medium text-slate-800 dark:text-slate-200">
-                          {activeConversation.peer}
-                        </strong>
-                        ).
-                      </span>
-                    </div>
-                    <Button variant="outline" size="sm" onClick={openComposeDialog}>
-                      <SquarePen className="h-3.5 w-3.5" />
-                      New Message
-                    </Button>
-                  </div>
-                )}
-              </div>
+              <ThreadComposer
+                peer={activeConversation.peer}
+                isDialable={activeConversation.isDialable}
+                sendSlot={activeSendSlot}
+                simMap={simMap}
+                isMac={isMac}
+                sending={sendingThread}
+                retrySeed={retrySeed}
+                onChangeSlot={handleChangeThreadSlot}
+                onSend={handleSendInThread}
+                onOpenCompose={openComposeDialog}
+              />
             </>
           )}
         </section>
@@ -1212,11 +1063,7 @@ export function SmsPage({
         description="Outbound messages are staged atomically on /etc/spool/sms without interrupting active cellular data."
       >
         <form onSubmit={handleSendCompose} className="space-y-4">
-          {composeError && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
-              {composeError}
-            </div>
-          )}
+          {composeError && <AlertBanner className="px-3 py-2">{composeError}</AlertBanner>}
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -1283,9 +1130,7 @@ export function SmsPage({
               </Button>
               <Button
                 type="submit"
-                disabled={
-                  sendingCompose || !composeRecipient.trim() || composeBody.trim().length === 0
-                }
+                disabled={sendingCompose || !composeRecipient.trim() || composeBody.trim().length === 0}
                 data-testid="compose-send-btn"
               >
                 <Send className="h-3.5 w-3.5" />
@@ -1309,19 +1154,11 @@ export function SmsPage({
         description="Local soft-delete retains a tombstone so the message will not reappear or re-trigger rules."
       >
         <div className="space-y-4 text-xs">
-          {deleteError && (
-            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
-              {deleteError}
-            </div>
-          )}
+          {deleteError && <AlertBanner className="rounded-md px-3 py-2">{deleteError}</AlertBanner>}
           {deleteTarget && (
             <div className="rounded-lg border border-slate-200/80 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
               <div className="mb-1.5 flex items-center justify-between gap-2">
-                <SimBadge
-                  slot={deleteTarget.slot}
-                  name={resolveMessageSimName(deleteTarget, simMap)}
-                  compact
-                />
+                <SimBadge slot={deleteTarget.slot} name={resolveMessageSimName(deleteTarget, simMap)} compact />
                 <span className="font-mono text-[11px] text-slate-400">
                   {formatFullTimestamp(deleteTarget)}
                 </span>
@@ -1362,27 +1199,170 @@ export function SmsPage({
   );
 }
 
-function PeerAvatar({ peer, size = "md" }: { peer: string; size?: "sm" | "md" }) {
+const ThreadComposer = memo(function ThreadComposer({
+  peer,
+  isDialable,
+  sendSlot,
+  simMap,
+  isMac,
+  sending,
+  retrySeed,
+  onChangeSlot,
+  onSend,
+  onOpenCompose,
+}: {
+  peer: string;
+  isDialable: boolean;
+  sendSlot: 1 | 2;
+  simMap: Record<1 | 2, SimSlotDisplay>;
+  isMac: boolean;
+  sending: boolean;
+  retrySeed: { peer: string; body: string; seq: number } | null;
+  onChangeSlot: (peer: string, slot: 1 | 2) => void;
+  onSend: (peer: string, body: string, slot: 1 | 2) => Promise<boolean>;
+  onOpenCompose: () => void;
+}) {
+  const draftsRef = useRef<Record<string, string>>({});
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const expandedRef = useRef(false);
+  const [draft, setDraft] = useState(() => draftsRef.current[peer] || "");
+
+  useEffect(() => {
+    setDraft(draftsRef.current[peer] || "");
+  }, [peer]);
+
+  useEffect(() => {
+    if (retrySeed && retrySeed.peer === peer) {
+      draftsRef.current[peer] = retrySeed.body;
+      setDraft(retrySeed.body);
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+  }, [retrySeed, peer]);
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const mayWrap = draft.includes("\n") || draft.length > 48;
+    if (!mayWrap && !expandedRef.current) return;
+    el.style.height = "auto";
+    const nextH = Math.min(el.scrollHeight, 160);
+    el.style.height = `${nextH}px`;
+    expandedRef.current = nextH > 46;
+  }, [draft, peer]);
+
+  const submit = async () => {
+    if (sending || draft.trim().length === 0) return;
+    const ok = await onSend(peer, draft, sendSlot);
+    if (ok) {
+      draftsRef.current[peer] = "";
+      setDraft("");
+    }
+  };
+
+  return (
+    <div className="border-t border-slate-200/90 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900/90 sm:px-5">
+      {isDialable ? (
+        <div className="mx-auto max-w-3xl">
+          <div className="rounded-2xl border border-slate-300/90 bg-slate-50/70 transition-all focus-within:border-blue-500 focus-within:bg-white focus-within:ring-2 focus-within:ring-blue-500/20 dark:border-slate-700/90 dark:bg-slate-950/75 dark:focus-within:border-blue-500 dark:focus-within:bg-slate-950">
+            <textarea
+              ref={textareaRef}
+              value={draft}
+              onChange={(e) => {
+                const v = e.target.value;
+                draftsRef.current[peer] = v;
+                setDraft(v);
+              }}
+              onKeyDown={(e) => {
+                if (isSendShortcut(e, isMac)) {
+                  e.preventDefault();
+                  void submit();
+                }
+              }}
+              rows={1}
+              disabled={sending}
+              placeholder={`Text message via SIM ${sendSlot}${simMap[sendSlot].name ? ` (${simMap[sendSlot].name})` : ""}...`}
+              data-testid="thread-composer-input"
+              className="max-h-40 min-h-[42px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:opacity-50 dark:text-slate-100 dark:placeholder:text-slate-500"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-1 pb-2">
+              <div className="flex items-center gap-2">
+                <SimSlotSwitcher
+                  value={sendSlot}
+                  onChange={(slot) => onChangeSlot(peer, slot)}
+                  simMap={simMap}
+                  disabled={sending}
+                />
+                {simMap[sendSlot].registered === false && (
+                  <span className="hidden text-[11px] font-medium text-amber-700 dark:text-amber-300 lg:inline">
+                    SIM {sendSlot} not registered
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <span
+                  className="hidden items-center gap-1 text-[11px] text-slate-400 dark:text-slate-500 sm:inline-flex"
+                  data-testid="send-shortcut-hint"
+                >
+                  <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-sans text-[10px] font-medium text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
+                    {isMac ? "⌘" : "Ctrl"}
+                  </kbd>
+                  <span>+</span>
+                  <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-sans text-[10px] font-medium text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
+                    Enter
+                  </kbd>
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void submit()}
+                  disabled={sending || draft.trim().length === 0}
+                  data-testid="thread-send-btn"
+                  className="h-8 rounded-xl px-3.5 text-xs"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  {sending ? "Sending..." : "Send"}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/90 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+          <div className="flex items-center gap-2">
+            <Info className="h-4 w-4 shrink-0 text-slate-400" />
+            <span>
+              Replies are unavailable for non-numeric sender IDs (
+              <strong className="font-medium text-slate-800 dark:text-slate-200">{peer}</strong>).
+            </span>
+          </div>
+          <Button variant="outline" size="sm" onClick={onOpenCompose}>
+            <SquarePen className="h-3.5 w-3.5" />
+            New Message
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+});
+
+const PeerAvatar = memo(function PeerAvatar({ peer }: { peer: string }) {
   const meta = getPeerAvatarMeta(peer);
   return (
     <div
       className={cn(
-        "flex shrink-0 items-center justify-center rounded-full font-semibold select-none",
-        size === "sm" ? "h-9 w-9 text-xs" : "h-10 w-10 text-xs",
+        "flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-semibold select-none",
         meta.toneClass,
       )}
       aria-hidden="true"
     >
-      {meta.kind === "initials" ? (
-        <span>{meta.label}</span>
-      ) : (
-        <UserRound className={size === "sm" ? "h-4 w-4" : "h-[18px] w-[18px]"} />
-      )}
+      {meta.kind === "initials" ? <span>{meta.label}</span> : <UserRound className="h-[18px] w-[18px]" />}
     </div>
   );
-}
+});
 
-function ConversationListItem({
+const ConversationListItem = memo(function ConversationListItem({
   conversation,
   selected,
   simMap,
@@ -1391,7 +1371,7 @@ function ConversationListItem({
   conversation: SMSConversation;
   selected: boolean;
   simMap: Record<1 | 2, SimSlotDisplay>;
-  onSelect: () => void;
+  onSelect: (peer: string) => void;
 }) {
   const last = conversation.latestMessage;
   const hasUnread = conversation.unreadCount > 0;
@@ -1402,7 +1382,7 @@ function ConversationListItem({
       type="button"
       role="option"
       aria-selected={selected}
-      onClick={onSelect}
+      onClick={() => onSelect(conversation.peer)}
       data-testid={`conversation-item-${conversation.peer}`}
       className={cn(
         "group relative flex w-full cursor-pointer items-start gap-3 rounded-xl px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500",
@@ -1411,9 +1391,8 @@ function ConversationListItem({
           : "hover:bg-slate-200/55 dark:hover:bg-slate-800/60",
       )}
     >
-      {/* Avatar with Unread Dot */}
       <div className="relative mt-0.5 shrink-0">
-        <PeerAvatar peer={conversation.peer} size="md" />
+        <PeerAvatar peer={conversation.peer} />
         {hasUnread && (
           <span
             className="absolute -top-0.5 -left-0.5 h-2.5 w-2.5 rounded-full bg-blue-600 ring-2 ring-white dark:bg-blue-500 dark:ring-slate-950"
@@ -1422,7 +1401,6 @@ function ConversationListItem({
         )}
       </div>
 
-      {/* Peer Name, Preview, Timestamp, SIM Badges */}
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline justify-between gap-2">
           <span
@@ -1479,32 +1457,72 @@ function ConversationListItem({
       </div>
     </button>
   );
-}
+});
 
-function MessageBubble({
-  bubbleRef,
+const MessageBubble = memo(function MessageBubble({
+  onMountNode,
   message,
   simName,
   compactTop,
   copied,
+  canRetry,
   onCopy,
   onToggleRead,
   onRetry,
   onDelete,
 }: {
-  bubbleRef?: (el: HTMLDivElement | null) => void;
+  onMountNode: (id: string, el: HTMLDivElement | null) => void;
   message: SMSMessage;
   simName: string;
   compactTop: boolean;
   copied: boolean;
-  onCopy: () => void;
-  onToggleRead: () => void;
-  onRetry?: () => void;
-  onDelete: () => void;
+  canRetry: boolean;
+  onCopy: (id: string, body: string) => void;
+  onToggleRead: (m: SMSMessage) => void;
+  onRetry: (m: SMSMessage) => void;
+  onDelete: (m: SMSMessage) => void;
 }) {
+  const bubbleRef = useCallback(
+    (el: HTMLDivElement | null) => onMountNode(message.id, el),
+    [onMountNode, message.id],
+  );
   const isOutbound = message.direction === "outbound";
   const isFailed = isOutbound && message.status === "failed";
   const isUnread = !isOutbound && !message.is_read;
+
+  const actionsBar = (
+    <div className="flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
+      {canRetry && (
+        <button
+          type="button"
+          onClick={() => onRetry(message)}
+          title="Load failed message into composer to retry"
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+        >
+          <RotateCcw className="h-3 w-3" />
+          Retry
+        </button>
+      )}
+      <BubbleIconAction
+        onClick={() => onCopy(message.id, message.body)}
+        title={copied ? "Copied" : "Copy message"}
+        active={copied}
+      >
+        {copied ? <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" /> : <Copy className="h-3 w-3" />}
+      </BubbleIconAction>
+      {!isOutbound && (
+        <BubbleIconAction
+          onClick={() => onToggleRead(message)}
+          title={message.is_read ? "Mark as unread" : "Mark as read"}
+        >
+          {message.is_read ? <Mail className="h-3 w-3" /> : <MailOpen className="h-3 w-3" />}
+        </BubbleIconAction>
+      )}
+      <BubbleIconAction onClick={() => onDelete(message)} title="Delete message" destructive>
+        <Trash2 className="h-3 w-3" />
+      </BubbleIconAction>
+    </div>
+  );
 
   return (
     <div
@@ -1518,7 +1536,6 @@ function MessageBubble({
       )}
       data-testid={`sms-bubble-${message.direction}`}
     >
-      {/* Bubble Body */}
       <div
         className={cn(
           "max-w-[85%] rounded-2xl px-3.5 py-2.5 sm:max-w-[74%]",
@@ -1537,49 +1554,19 @@ function MessageBubble({
         <div
           className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed"
           data-testid="sms-body"
-        >{message.body}</div>
+        >
+          {message.body}
+        </div>
       </div>
 
-      {/* Per-Message Metadata Row: SIM Badge, Timestamp, Status, Actions */}
       <div
         className={cn(
           "mt-1 flex max-w-[90%] flex-wrap items-center gap-1.5 px-1 text-[11px] text-slate-500 dark:text-slate-400",
           isOutbound ? "justify-end" : "justify-start",
         )}
       >
-        {!isOutbound && (
-          <SimBadge slot={message.slot} name={simName} data-testid="bubble-sim-badge" />
-        )}
-
-        {isOutbound && (
-          <div className="flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-            {onRetry && (
-              <button
-                type="button"
-                onClick={onRetry}
-                title="Load failed message into composer to retry"
-                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
-              >
-                <RotateCcw className="h-3 w-3" />
-                Retry
-              </button>
-            )}
-            <BubbleIconAction
-              onClick={onCopy}
-              title={copied ? "Copied" : "Copy message"}
-              active={copied}
-            >
-              {copied ? <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" /> : <Copy className="h-3 w-3" />}
-            </BubbleIconAction>
-            <BubbleIconAction
-              onClick={onDelete}
-              title="Delete message"
-              destructive
-            >
-              <Trash2 className="h-3 w-3" />
-            </BubbleIconAction>
-          </div>
-        )}
+        {!isOutbound && <SimBadge slot={message.slot} name={simName} data-testid="bubble-sim-badge" />}
+        {isOutbound && actionsBar}
 
         <span title={formatFullTimestamp(message)} className="tabular-nums">
           {formatBubbleTime(message)}
@@ -1593,39 +1580,12 @@ function MessageBubble({
         )}
 
         {isOutbound && <DeliveryStatus status={message.status} />}
-
-        {isOutbound && (
-          <SimBadge slot={message.slot} name={simName} data-testid="bubble-sim-badge" />
-        )}
-
-        {!isOutbound && (
-          <div className="flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-            <BubbleIconAction
-              onClick={onCopy}
-              title={copied ? "Copied" : "Copy message"}
-              active={copied}
-            >
-              {copied ? <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" /> : <Copy className="h-3 w-3" />}
-            </BubbleIconAction>
-            <BubbleIconAction
-              onClick={onToggleRead}
-              title={message.is_read ? "Mark as unread" : "Mark as read"}
-            >
-              {message.is_read ? <Mail className="h-3 w-3" /> : <MailOpen className="h-3 w-3" />}
-            </BubbleIconAction>
-            <BubbleIconAction
-              onClick={onDelete}
-              title="Delete message"
-              destructive
-            >
-              <Trash2 className="h-3 w-3" />
-            </BubbleIconAction>
-          </div>
-        )}
+        {isOutbound && <SimBadge slot={message.slot} name={simName} data-testid="bubble-sim-badge" />}
+        {!isOutbound && actionsBar}
       </div>
     </div>
   );
-}
+});
 
 function DeliveryStatus({ status }: { status: string }) {
   const label = formatSmsStatus(status);

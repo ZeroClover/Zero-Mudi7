@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronsUpDown, Search } from "lucide-react";
+import { useFlipUpward, usePopoverDismiss } from "@/lib/ui";
 import { cn } from "@/lib/utils";
 
 export interface RuleSelectOption {
@@ -18,8 +19,6 @@ interface RuleSelectProps {
   searchable?: boolean;
   searchPlaceholder?: string;
   disabled?: boolean;
-  compact?: boolean;
-  showSublabelInTrigger?: boolean;
   ariaLabel?: string;
   className?: string;
   menuClassName?: string;
@@ -33,8 +32,6 @@ export function RuleSelect({
   searchable = false,
   searchPlaceholder = "Search…",
   disabled = false,
-  compact = false,
-  showSublabelInTrigger = false,
   ariaLabel,
   className,
   menuClassName,
@@ -42,7 +39,6 @@ export function RuleSelect({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(-1);
-  const [openUpward, setOpenUpward] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -76,26 +72,9 @@ export function RuleSelect({
     return groups;
   }, [filtered]);
 
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (ev: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleEscape = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleEscape);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleEscape);
-    };
-  }, [open]);
+  const closeMenu = useCallback(() => setOpen(false), []);
+  usePopoverDismiss(open, containerRef, closeMenu, triggerRef);
+  const openUpward = useFlipUpward(open, triggerRef, 280);
 
   useEffect(() => {
     if (!open) {
@@ -105,13 +84,6 @@ export function RuleSelect({
     }
     const selIdx = filtered.findIndex((o) => o.value === value);
     setActiveIndex(selIdx >= 0 ? selIdx : 0);
-
-    if (triggerRef.current) {
-      const rect = triggerRef.current.getBoundingClientRect();
-      const spaceBelow = window.innerHeight - rect.bottom;
-      setOpenUpward(spaceBelow < 280 && rect.top > spaceBelow);
-    }
-
     if (searchable) {
       requestAnimationFrame(() => searchRef.current?.focus());
     }
@@ -157,8 +129,7 @@ export function RuleSelect({
         aria-label={ariaLabel}
         onClick={() => !disabled && setOpen((v) => !v)}
         className={cn(
-          "flex h-9 w-full items-center justify-between gap-2 rounded-lg border text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/80",
-          compact ? "px-2.5 text-xs" : "px-3 text-[13px]",
+          "flex h-9 w-full items-center justify-between gap-2 rounded-lg border px-3 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/80",
           disabled
             ? "cursor-not-allowed border-slate-200/80 bg-slate-50 text-slate-400 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-500"
             : open
@@ -168,14 +139,7 @@ export function RuleSelect({
       >
         <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate">
           {selected ? (
-            <>
-              <span className="truncate font-normal">{selected.label}</span>
-              {showSublabelInTrigger && selected.sublabel && (
-                <span className="hidden truncate font-mono text-[11px] text-slate-400 xl:inline dark:text-slate-500">
-                  {selected.sublabel}
-                </span>
-              )}
-            </>
+            <span className="truncate font-normal">{selected.label}</span>
           ) : (
             <span className="truncate text-slate-400 dark:text-slate-500">{placeholder}</span>
           )}

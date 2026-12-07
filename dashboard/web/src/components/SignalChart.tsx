@@ -1,3 +1,5 @@
+import { memo, useMemo } from "react";
+
 export interface SignalSample {
   timestamp: string;
   rsrp: number | null;
@@ -6,27 +8,39 @@ export interface SignalSample {
   rssi: number | null;
 }
 
-export function SignalChart({ samples, title }: { samples: SignalSample[]; title: string }) {
-  const width = 560;
-  const height = 140;
-  const pad = 24;
+const WIDTH = 560;
+const HEIGHT = 140;
+const PAD = 24;
 
-  const buildPath = (vals: (number | null)[], minV: number, maxV: number) => {
-    const pts: string[] = [];
-    const n = Math.max(1, vals.length - 1);
-    vals.forEach((v, idx) => {
-      if (v === null || Number.isNaN(v)) return;
-      const x = pad + (idx / n) * (width - pad * 2);
-      const clamped = Math.max(minV, Math.min(maxV, v));
-      const y = height - pad - ((clamped - minV) / (maxV - minV)) * (height - pad * 2);
-      pts.push(`${pts.length === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`);
-    });
-    return pts.join(" ");
-  };
+function buildPath(samples: SignalSample[], pick: (s: SignalSample) => number | null, minV: number, maxV: number) {
+  const pts: string[] = [];
+  const n = Math.max(1, samples.length - 1);
+  for (let idx = 0; idx < samples.length; idx++) {
+    const v = pick(samples[idx]);
+    if (v === null || Number.isNaN(v)) continue;
+    const x = PAD + (idx / n) * (WIDTH - PAD * 2);
+    const clamped = Math.max(minV, Math.min(maxV, v));
+    const y = HEIGHT - PAD - ((clamped - minV) / (maxV - minV)) * (HEIGHT - PAD * 2);
+    pts.push(`${pts.length === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`);
+  }
+  return pts.join(" ");
+}
 
-  const rsrpPath = buildPath(samples.map((s) => s.rsrp), -130, -50);
-  const sinrPath = buildPath(samples.map((s) => s.sinr), -10, 35);
-  const rsrqPath = buildPath(samples.map((s) => s.rsrq), -25, -3);
+export const SignalChart = memo(function SignalChart({
+  samples,
+  title,
+}: {
+  samples: SignalSample[];
+  title: string;
+}) {
+  const { rsrpPath, sinrPath, rsrqPath } = useMemo(
+    () => ({
+      rsrpPath: buildPath(samples, (s) => s.rsrp, -130, -50),
+      sinrPath: buildPath(samples, (s) => s.sinr, -10, 35),
+      rsrqPath: buildPath(samples, (s) => s.rsrq, -25, -3),
+    }),
+    [samples],
+  );
 
   const latest = samples[samples.length - 1];
 
@@ -45,10 +59,10 @@ export function SignalChart({ samples, title }: { samples: SignalSample[]; title
           Waiting for signal samples...
         </div>
       ) : (
-        <svg viewBox={`0 0 ${width} ${height}`} className="h-32 w-full overflow-visible">
-          <line x1={pad} y1={pad} x2={width - pad} y2={pad} stroke="var(--chart-grid)" strokeDasharray="3 3" />
-          <line x1={pad} y1={height / 2} x2={width - pad} y2={height / 2} stroke="var(--chart-grid)" strokeDasharray="3 3" />
-          <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="var(--chart-baseline)" />
+        <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} className="h-32 w-full overflow-visible">
+          <line x1={PAD} y1={PAD} x2={WIDTH - PAD} y2={PAD} stroke="var(--chart-grid)" strokeDasharray="3 3" />
+          <line x1={PAD} y1={HEIGHT / 2} x2={WIDTH - PAD} y2={HEIGHT / 2} stroke="var(--chart-grid)" strokeDasharray="3 3" />
+          <line x1={PAD} y1={HEIGHT - PAD} x2={WIDTH - PAD} y2={HEIGHT - PAD} stroke="var(--chart-baseline)" />
           {rsrpPath && <path d={rsrpPath} fill="none" stroke="var(--chart-rsrp)" strokeWidth="2" />}
           {sinrPath && <path d={sinrPath} fill="none" stroke="var(--chart-sinr)" strokeWidth="2" />}
           {rsrqPath && <path d={rsrqPath} fill="none" stroke="var(--chart-rsrq)" strokeWidth="1.5" strokeDasharray="4 2" />}
@@ -56,4 +70,4 @@ export function SignalChart({ samples, title }: { samples: SignalSample[]; title
       )}
     </div>
   );
-}
+});

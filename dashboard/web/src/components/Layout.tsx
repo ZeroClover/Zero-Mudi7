@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { NavLink } from "react-router-dom";
 import {
   Activity,
@@ -10,7 +11,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatSSEStatus } from "@/lib/format";
-import type { SSEStatus } from "@/lib/sse";
+import { useLiveSelector } from "@/lib/liveStore";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
@@ -18,10 +19,6 @@ import { apiFetch } from "@/lib/api";
 
 interface LayoutProps {
   children: React.ReactNode;
-  sseStatus: SSEStatus;
-  routerConnected: boolean;
-  activePathName?: string;
-  isFallbackPath?: boolean;
   authDisabled: boolean;
   onLoggedOut: () => void;
 }
@@ -34,15 +31,28 @@ const navItems = [
   { to: "/settings", label: "Settings", icon: Settings },
 ];
 
-export function Layout({
-  children,
-  sseStatus,
-  routerConnected,
-  activePathName,
-  isFallbackPath,
-  authDisabled,
-  onLoggedOut,
-}: LayoutProps) {
+const HeaderStatusBadges = memo(function HeaderStatusBadges() {
+  const sseStatus = useLiveSelector((s) => s.sseStatus);
+  const poolStatus = useLiveSelector((s) => s.poolStatus);
+  const routerConnected = !!poolStatus?.connected;
+  const activePathName = poolStatus?.active_credential_name;
+  const isFallbackPath = poolStatus?.is_fallback_path;
+
+  return (
+    <>
+      <Badge variant={routerConnected ? (isFallbackPath ? "warning" : "success") : "destructive"}>
+        {routerConnected
+          ? `Router: ${activePathName || "Connected"}${isFallbackPath ? " (Fallback)" : ""}`
+          : "Router: Disconnected"}
+      </Badge>
+      <Badge variant={sseStatus === "connected" ? "default" : "secondary"}>
+        SSE: {formatSSEStatus(sseStatus)}
+      </Badge>
+    </>
+  );
+});
+
+export function Layout({ children, authDisabled, onLoggedOut }: LayoutProps) {
   const handleLogout = async () => {
     await apiFetch("/api/auth/logout", { method: "POST" });
     onLoggedOut();
@@ -83,14 +93,7 @@ export function Layout({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <Badge variant={routerConnected ? (isFallbackPath ? "warning" : "success") : "destructive"}>
-              {routerConnected
-                ? `Router: ${activePathName || "Connected"}${isFallbackPath ? " (Fallback)" : ""}`
-                : "Router: Disconnected"}
-            </Badge>
-            <Badge variant={sseStatus === "connected" ? "default" : "secondary"}>
-              SSE: {formatSSEStatus(sseStatus)}
-            </Badge>
+            <HeaderStatusBadges />
             <ThemeSwitcher />
             {!authDisabled && (
               <Button variant="ghost" size="sm" onClick={handleLogout}>

@@ -58,8 +58,25 @@ func Open(dataDir string, vault *crypto.Vault) (*sql.DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
+	if err := ensureRuntimeIndexes(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("ensure runtime indexes: %w", err)
+	}
 
 	return sqlDB, nil
+}
+
+func ensureRuntimeIndexes(sqlDB *sql.DB) error {
+	_, err := sqlDB.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_sms_active_order
+			ON sms_messages(received_at DESC, created_at DESC, id DESC)
+			WHERE deleted_at IS NULL;
+		CREATE INDEX IF NOT EXISTS idx_audit_rule_created
+			ON automation_audit_logs(rule_id, created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_audit_status_created
+			ON automation_audit_logs(status, created_at DESC);
+	`)
+	return err
 }
 
 func verifyOrInitCanary(sqlDB *sql.DB, vault *crypto.Vault) error {

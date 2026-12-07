@@ -7,6 +7,7 @@ import {
   formatDryRunStatus,
   formatSchedulePreset,
 } from "@/lib/format";
+import { getLiveCellularSnapshot, useLiveSelector } from "@/lib/liveStore";
 import type { NetworkMonitorView } from "@/lib/monitors";
 import {
   DEFAULT_DNF,
@@ -15,7 +16,6 @@ import {
   makeDefaultDNFForContext,
   makeDefaultExpressionForContext,
   utf8ByteOffsetToUtf16Index,
-  type ActionConfig,
   type AutomationRule,
   type CronValidateResult,
   type DNFModel,
@@ -25,16 +25,17 @@ import {
   type SchedulePreset,
   type TriggerSource,
 } from "@/lib/rules";
+import { moveArrayItem, parseHeadersText } from "@/lib/ui";
 import type { InboundWebhookView, OutboundWebhookView } from "@/lib/webhooks";
 import { ExpressionCode } from "@/components/rules/ExpressionCode";
-import { RuleEditor } from "@/components/rules/RuleEditor";
+import { RuleEditor, type RuleDraft } from "@/components/rules/RuleEditor";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Select, Textarea } from "@/components/ui/input";
 import { Switch } from "@/components/ui/table";
-import type { CellularSnapshot } from "./CellularPage";
 import type { CredentialView } from "./CredentialsPage";
 import type { SMSMessage } from "./SmsPage";
 
@@ -51,15 +52,31 @@ function makeRawValidationKey(kind: RuleKind, triggerSource: TriggerSource, expr
   return `${kind}:${effectiveSource}:${expr}`;
 }
 
-export function RulesPage({
-  cellularSnapshot,
-  refreshNonce,
-  monitorsRefreshNonce,
-}: {
-  cellularSnapshot: CellularSnapshot | null;
-  refreshNonce: number;
-  monitorsRefreshNonce?: number;
-}) {
+function makeEmptyDraft(): RuleDraft {
+  return {
+    editingId: "",
+    editingPriority: 0,
+    name: "",
+    enabled: true,
+    kind: "trigger",
+    triggerSource: "inbound_sms",
+    inboundWebhookId: "",
+    networkMonitorId: "",
+    schedulePreset: "hourly",
+    cronExpression: "0 * * * *",
+    stopOnMatch: false,
+    rateLimitCount: "5",
+    rateLimitTouched: false,
+    rateLimitWindow: "300",
+    actions: [],
+  };
+}
+
+export function RulesPage() {
+  const monitorsRefreshNonce = useLiveSelector((s) => s.monitorsCrudNonce);
+  const simNamesKey = useLiveSelector((s) => s.simNamesKey);
+  const stockFailoverEnabled = useLiveSelector((s) => s.failoverEnabled);
+
   const [rules, setRules] = useState<AutomationRule[]>([]);
   const [creds, setCreds] = useState<CredentialView[]>([]);
   const [outboundWebhooks, setOutboundWebhooks] = useState<OutboundWebhookView[]>([]);
@@ -70,23 +87,9 @@ export function RulesPage({
 
   // Rule Editor View State
   const [editorOpen, setEditorOpen] = useState(false);
-  const [editingId, setEditingId] = useState("");
-  const [editingPriority, setEditingPriority] = useState<number>(0);
-  const [ruleName, setRuleName] = useState("");
-  const [ruleEnabled, setRuleEnabled] = useState(true);
-  const [ruleKind, setRuleKind] = useState<RuleKind>("trigger");
-  const [triggerSource, setTriggerSource] = useState<TriggerSource>("inbound_sms");
-  const [inboundWebhookId, setInboundWebhookId] = useState("");
-  const [networkMonitorId, setNetworkMonitorId] = useState("");
-  const [schedulePreset, setSchedulePreset] = useState<SchedulePreset>("hourly");
-  const [cronExpression, setCronExpression] = useState("0 * * * *");
+  const [draft, setDraft] = useState<RuleDraft>(makeEmptyDraft);
   const [cronPreview, setCronPreview] = useState<CronValidateResult | null>(null);
   const [cronValidating, setCronValidating] = useState(false);
-
-  const [stopOnMatch, setStopOnMatch] = useState(false);
-  const [rateLimitCount, setRateLimitCount] = useState("5");
-  const [rateLimitTouched, setRateLimitTouched] = useState(false);
-  const [rateLimitWindow, setRateLimitWindow] = useState("300");
 
   // Expression Editor (Visual DNF <-> Raw)
   const [editorMode, setEditorMode] = useState<"visual" | "raw">("visual");
@@ -96,15 +99,39 @@ export function RulesPage({
   const [diagError, setDiagError] = useState<DiagnosticError | null>(null);
   const [validatedRawKey, setValidatedRawKey] = useState<string | null>(null);
   const [saveError, setSaveError] = useState("");
-  const [actions, setActions] = useState<ActionConfig[]>([]);
   const [saving, setSaving] = useState(false);
 
-  // Race-safe debounced parse & cron validation refs
+  // Race-safe debounced parse, cron, and dry-run SMS search refs
   const parseSeqRef = useRef(0);
   const cronSeqRef = useRef(0);
+  const drySmsSeqRef = useRef(0);
   const dnfTimerRef = useRef<number | null>(null);
   const rawTimerRef = useRef<number | null>(null);
   const cronTimerRef = useRef<number | null>(null);
+  const drySmsTimerRef = useRef<number | null>(null);
+  const drySmsLoadedRef = useRef(false);
+
+  const {
+    editingId,
+    editingPriority,
+    name: ruleName,
+    enabled: ruleEnabled,
+    kind: ruleKind,
+    triggerSource,
+    inboundWebhookId,
+    networkMonitorId,
+    schedulePreset,
+    cronExpression,
+    stopOnMatch,
+    rateLimitCount,
+    rateLimitTouched,
+    rateLimitWindow,
+    actions,
+  } = draft;
+
+  const patchDraft = useCallback((patch: Partial<RuleDraft>) => {
+    setDraft((prev) => ({ ...prev, ...patch }));
+  }, []);
 
   // Dry-Run Simulator Modal
   const [dryRunOpen, setDryRunOpen] = useState(false);
@@ -145,17 +172,11 @@ export function RulesPage({
   const [dryError, setDryError] = useState("");
 
   const clearTimers = useCallback(() => {
-    if (dnfTimerRef.current !== null) {
-      window.clearTimeout(dnfTimerRef.current);
-      dnfTimerRef.current = null;
-    }
-    if (rawTimerRef.current !== null) {
-      window.clearTimeout(rawTimerRef.current);
-      rawTimerRef.current = null;
-    }
-    if (cronTimerRef.current !== null) {
-      window.clearTimeout(cronTimerRef.current);
-      cronTimerRef.current = null;
+    for (const ref of [dnfTimerRef, rawTimerRef, cronTimerRef, drySmsTimerRef]) {
+      if (ref.current !== null) {
+        window.clearTimeout(ref.current);
+        ref.current = null;
+      }
     }
   }, []);
 
@@ -200,46 +221,39 @@ export function RulesPage({
   }, [editorOpen, ruleKind, schedulePreset, effectiveCron, validateCronNow]);
 
   const loadDryRunMessages = useCallback(async (q: string, offset = 0, append = false) => {
-    if (append) {
-      setDrySmsLoadingMore(true);
-    }
+    const seq = ++drySmsSeqRef.current;
+    if (append) setDrySmsLoadingMore(true);
     try {
       const qs = new URLSearchParams({ direction: "inbound", limit: "200", offset: String(offset) });
-      if (q.trim()) {
-        qs.set("q", q.trim());
-      }
+      if (q.trim()) qs.set("q", q.trim());
       const sRes = await apiFetch<{ messages: SMSMessage[]; has_more?: boolean }>(`/api/sms?${qs.toString()}`);
+      if (seq !== drySmsSeqRef.current) return;
       const page = sRes.messages || [];
       setRecentSMS((prev) => (append ? [...prev, ...page] : page));
       setDrySmsHasMore(Boolean(sRes.has_more));
       setDrySmsOffset(offset);
+      drySmsLoadedRef.current = true;
     } catch {
       // Leave current list intact if background search transiently fails
     } finally {
-      if (append) {
-        setDrySmsLoadingMore(false);
-      }
+      if (append && seq === drySmsSeqRef.current) setDrySmsLoadingMore(false);
     }
   }, []);
 
   const loadAll = useCallback(async () => {
     try {
-      const [rRes, cRes, outRes, inRes, monRes, sRes] = await Promise.all([
+      const [rRes, cRes, outRes, inRes, monRes] = await Promise.all([
         apiFetch<{ rules: AutomationRule[] }>("/api/rules"),
         apiFetch<{ credentials: CredentialView[] }>("/api/credentials"),
         apiFetch<{ webhooks: OutboundWebhookView[] }>("/api/automation/webhooks/outbound"),
         apiFetch<{ webhooks: InboundWebhookView[] }>("/api/automation/webhooks/inbound"),
         apiFetch<{ monitors: NetworkMonitorView[] }>("/api/automation/monitors"),
-        apiFetch<{ messages: SMSMessage[]; has_more?: boolean }>("/api/sms?direction=inbound&limit=200&offset=0"),
       ]);
       setRules(rRes.rules || []);
       setCreds((cRes.credentials || []).filter((c) => c.type === "ssh"));
       setOutboundWebhooks(outRes.webhooks || []);
       setInboundWebhooks(inRes.webhooks || []);
       setMonitors(monRes.monitors || []);
-      setRecentSMS(sRes.messages || []);
-      setDrySmsHasMore(Boolean(sRes.has_more));
-      setDrySmsOffset(0);
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load automation rules");
@@ -248,7 +262,7 @@ export function RulesPage({
 
   useEffect(() => {
     void loadAll();
-  }, [loadAll, refreshNonce]);
+  }, [loadAll]);
 
   useEffect(() => {
     if (!monitorsRefreshNonce) return;
@@ -430,16 +444,36 @@ export function RulesPage({
   };
 
   const adaptActionsForContext = (nextKind: RuleKind, nextSource: TriggerSource) => {
-    const willBeInboundSMS = nextKind === "trigger" && nextSource === "inbound_sms";
-    if (!willBeInboundSMS) {
-      setActions((prev) =>
-        prev.map((a) => {
-          if (a.type !== "send_sms") return a;
-          const nextSlot = a.slot_mode === "same_as_incoming" ? "active_data_slot" : a.slot_mode;
-          const nextRecipient = a.recipient === "{{sms.sender}}" ? "" : a.recipient;
-          return { ...a, slot_mode: nextSlot, recipient: nextRecipient };
-        }),
-      );
+    if (nextKind === "trigger" && nextSource === "inbound_sms") return;
+    setDraft((prev) => ({
+      ...prev,
+      actions: prev.actions.map((a) =>
+        a.type !== "send_sms"
+          ? a
+          : {
+              ...a,
+              slot_mode: a.slot_mode === "same_as_incoming" ? "active_data_slot" : a.slot_mode,
+              recipient: a.recipient === "{{sms.sender}}" ? "" : a.recipient,
+            },
+      ),
+    }));
+  };
+
+  const syncAfterContextChange = (
+    prevCtx: { kind: RuleKind; triggerSource: TriggerSource },
+    nextCtx: { kind: RuleKind; triggerSource: TriggerSource },
+  ) => {
+    const prevDefaultExpr = makeDefaultExpressionForContext(prevCtx);
+    if (!editingId && expression.trim() === prevDefaultExpr) {
+      const nextDNF = makeDefaultDNFForContext(nextCtx);
+      setDnf(nextDNF);
+      setExpression(makeDefaultExpressionForContext(nextCtx));
+      setIsDNF(true);
+      void syncFromDNFNow(nextDNF, nextCtx);
+    } else if (editorMode === "visual") {
+      void syncFromDNFNow(dnf, nextCtx);
+    } else {
+      void validateRawExpression(expression, nextCtx);
     }
   };
 
@@ -447,81 +481,38 @@ export function RulesPage({
     if (nextKind === ruleKind) return;
     clearTimers();
     const nextSource: TriggerSource = nextKind === "schedule" ? "" : triggerSource || "inbound_sms";
-    setRuleKind(nextKind);
-    setTriggerSource(nextSource);
+    patchDraft({
+      kind: nextKind,
+      triggerSource: nextSource,
+      ...(!editingId && !rateLimitTouched ? { rateLimitCount: nextKind === "schedule" ? "0" : "5" } : {}),
+    });
     setDiagError(null);
     setValidatedRawKey(null);
     setSaveError("");
-
-    // Switch new-rule default rate limit cleanly between Triggered (5) and Scheduled (0) unless user edited it
-    if (!editingId && !rateLimitTouched) {
-      setRateLimitCount(nextKind === "schedule" ? "0" : "5");
-    }
-
     adaptActionsForContext(nextKind, nextSource);
-
-    // If still using a pristine default expression, swap to a valid context default; otherwise re-validate
-    const prevDefaultExpr = makeDefaultExpressionForContext({ kind: ruleKind, triggerSource });
-    if (!editingId && expression.trim() === prevDefaultExpr) {
-      const nextDNF = makeDefaultDNFForContext({ kind: nextKind, triggerSource: nextSource });
-      setDnf(nextDNF);
-      setExpression(makeDefaultExpressionForContext({ kind: nextKind, triggerSource: nextSource }));
-      setIsDNF(true);
-      void syncFromDNFNow(nextDNF, { kind: nextKind, triggerSource: nextSource });
-    } else if (editorMode === "visual") {
-      void syncFromDNFNow(dnf, { kind: nextKind, triggerSource: nextSource });
-    } else {
-      void validateRawExpression(expression, { kind: nextKind, triggerSource: nextSource });
-    }
+    syncAfterContextChange({ kind: ruleKind, triggerSource }, { kind: nextKind, triggerSource: nextSource });
   };
 
   const handleTriggerSourceChange = (nextSource: TriggerSource) => {
     if (nextSource === triggerSource) return;
     clearTimers();
-    setTriggerSource(nextSource);
+    patchDraft({
+      triggerSource: nextSource,
+      ...(nextSource !== "inbound_webhook" ? { inboundWebhookId: "" } : {}),
+      ...(nextSource !== "network_monitor" ? { networkMonitorId: "" } : {}),
+    });
     setDiagError(null);
     setValidatedRawKey(null);
     setSaveError("");
-    if (nextSource !== "inbound_webhook") {
-      setInboundWebhookId("");
-    }
-    if (nextSource !== "network_monitor") {
-      setNetworkMonitorId("");
-    }
     adaptActionsForContext("trigger", nextSource);
-
-    const prevDefaultExpr = makeDefaultExpressionForContext({ kind: "trigger", triggerSource });
-    if (!editingId && expression.trim() === prevDefaultExpr) {
-      const nextDNF = makeDefaultDNFForContext({ kind: "trigger", triggerSource: nextSource });
-      setDnf(nextDNF);
-      setExpression(makeDefaultExpressionForContext({ kind: "trigger", triggerSource: nextSource }));
-      setIsDNF(true);
-      void syncFromDNFNow(nextDNF, { kind: "trigger", triggerSource: nextSource });
-    } else if (editorMode === "visual") {
-      void syncFromDNFNow(dnf, { kind: "trigger", triggerSource: nextSource });
-    } else {
-      void validateRawExpression(expression, { kind: "trigger", triggerSource: nextSource });
-    }
+    syncAfterContextChange({ kind: "trigger", triggerSource }, { kind: "trigger", triggerSource: nextSource });
   };
 
   const openNewRule = () => {
     clearTimers();
     parseSeqRef.current += 1;
-    setEditingId("");
-    setEditingPriority(0);
-    setRuleName("");
-    setRuleEnabled(true);
-    setRuleKind("trigger");
-    setTriggerSource("inbound_sms");
-    setInboundWebhookId("");
-    setNetworkMonitorId("");
-    setSchedulePreset("hourly");
-    setCronExpression("0 * * * *");
+    setDraft(makeEmptyDraft());
     setCronPreview(null);
-    setStopOnMatch(false);
-    setRateLimitCount("5");
-    setRateLimitTouched(false);
-    setRateLimitWindow("300");
     setDnf(structuredClone(DEFAULT_DNF));
     setExpression("sms.slot eq 1");
     setIsDNF(true);
@@ -529,7 +520,6 @@ export function RulesPage({
     setDiagError(null);
     setValidatedRawKey(null);
     setSaveError("");
-    setActions([]);
     setEditorOpen(true);
   };
 
@@ -551,24 +541,25 @@ export function RulesPage({
         ? "custom"
         : "hourly";
 
-    setEditingId(r.id);
-    setEditingPriority(r.priority || 0);
-    setRuleName(r.name);
-    setRuleEnabled(r.enabled);
-    setRuleKind(k);
-    setTriggerSource(ts);
-    setInboundWebhookId(r.inbound_webhook_id || "");
-    setNetworkMonitorId(r.network_monitor_id || "");
-    setSchedulePreset(preset);
-    setCronExpression(r.cron_expression || (preset !== "custom" ? SCHEDULE_PRESET_CRON[preset] : ""));
+    setDraft({
+      editingId: r.id,
+      editingPriority: r.priority || 0,
+      name: r.name,
+      enabled: r.enabled,
+      kind: k,
+      triggerSource: ts,
+      inboundWebhookId: r.inbound_webhook_id || "",
+      networkMonitorId: r.network_monitor_id || "",
+      schedulePreset: preset,
+      cronExpression: r.cron_expression || (preset !== "custom" ? SCHEDULE_PRESET_CRON[preset] : ""),
+      stopOnMatch: r.stop_on_match,
+      rateLimitCount: String(r.rate_limit_count),
+      rateLimitTouched: true,
+      rateLimitWindow: String(r.rate_limit_window_seconds || 300),
+      actions: r.actions.length > 0 ? structuredClone(r.actions) : [{ type: "exec_shell", target: "router", script: "" }],
+    });
     setCronPreview(null);
-    setStopOnMatch(r.stop_on_match);
-    // Preserve exact stored integer including explicit 0!
-    setRateLimitCount(String(r.rate_limit_count));
-    setRateLimitTouched(true);
-    setRateLimitWindow(String(r.rate_limit_window_seconds || 300));
     setExpression(r.expression);
-    setActions(r.actions.length > 0 ? structuredClone(r.actions) : [{ type: "exec_shell", target: "router", script: "" }]);
     setDiagError(null);
     setValidatedRawKey(null);
     setSaveError("");
@@ -686,8 +677,7 @@ export function RulesPage({
         setEditorOpen(false);
       } else {
         if (!editingId && saved?.id) {
-          setEditingId(saved.id);
-          setEditingPriority(saved.priority);
+          patchDraft({ editingId: saved.id, editingPriority: saved.priority });
         }
         setSaveError(
           "Previous revision was saved while you continued editing; save again to apply your latest changes.",
@@ -735,13 +725,14 @@ export function RulesPage({
     setDryResult(null);
     setDryError("");
     setDryRunOpen(true);
+    if (ruleKind === "trigger" && triggerSource === "inbound_sms" && !drySmsLoadedRef.current) {
+      void loadDryRunMessages(drySmsSearch, 0, false);
+    }
   };
 
   const moveRule = async (idx: number, delta: -1 | 1) => {
-    const target = idx + delta;
-    if (target < 0 || target >= rules.length) return;
-    const next = [...rules];
-    [next[idx], next[target]] = [next[target], next[idx]];
+    const next = moveArrayItem(rules, idx, delta);
+    if (!next) return;
     try {
       setError("");
       await apiFetch("/api/rules/reorder", {
@@ -818,19 +809,12 @@ export function RulesPage({
         };
       }
     } else if (ruleKind === "trigger" && triggerSource === "inbound_webhook") {
-      const headers: Record<string, string> = {};
-      for (const line of dryWhHeadersText.split("\n")) {
-        const idx = line.indexOf(":");
-        if (idx > 0) {
-          headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
-        }
-      }
       payload.webhook_sample = {
         rule_id: inboundWebhookId === "" ? dryWhRuleId.trim() : undefined,
         method: dryWhMethod,
         content_type: dryWhContentType,
         query: dryWhQuery,
-        headers,
+        headers: parseHeadersText(dryWhHeadersText),
         body: dryWhBody,
       };
     } else if (ruleKind === "trigger" && triggerSource === "network_monitor") {
@@ -862,19 +846,22 @@ export function RulesPage({
     }
   };
 
-  const emptyMSISDN = (cellularSnapshot?.slots || []).some((sl) => sl.iccid && !sl.msisdn);
-  const simNames = useMemo(() => {
+  const { emptyMSISDN, simNames } = useMemo(() => {
+    void simNamesKey;
+    const slots = getLiveCellularSnapshot()?.slots || [];
     const seen = new Set<string>();
     const names: string[] = [];
-    for (const sl of cellularSnapshot?.slots || []) {
+    let hasEmpty = false;
+    for (const sl of slots) {
+      if (sl.iccid && !sl.msisdn) hasEmpty = true;
       const n = (sl.friendly_name || "").trim();
       if (n && !seen.has(n)) {
         seen.add(n);
         names.push(n);
       }
     }
-    return names;
-  }, [cellularSnapshot]);
+    return { emptyMSISDN: hasEmpty, simNames: names };
+  }, [simNamesKey]);
   const inboundById = useMemo(
     () => new Map(inboundWebhooks.map((w) => [w.id, w])),
     [inboundWebhooks],
@@ -891,20 +878,9 @@ export function RulesPage({
     <div className="space-y-6">
       {editorOpen ? (
         <RuleEditor
-          editingId={editingId}
-          ruleName={ruleName}
-          ruleEnabled={ruleEnabled}
-          ruleKind={ruleKind}
-          triggerSource={triggerSource}
-          inboundWebhookId={inboundWebhookId}
-          networkMonitorId={networkMonitorId}
-          schedulePreset={schedulePreset}
-          cronExpression={cronExpression}
+          draft={draft}
           cronPreview={cronPreview}
           cronValidating={cronValidating}
-          stopOnMatch={stopOnMatch}
-          rateLimitCount={rateLimitCount}
-          rateLimitWindow={rateLimitWindow}
           editorMode={editorMode}
           dnf={dnf}
           expression={expression}
@@ -912,34 +888,21 @@ export function RulesPage({
           diagError={diagError}
           rawInvalid={rawInvalid}
           saveError={saveError}
-          actions={actions}
           saving={saving}
           emptyMSISDN={emptyMSISDN}
           sshCreds={creds}
           outboundWebhooks={outboundWebhooks}
           inboundWebhooks={inboundWebhooks}
           monitors={monitors}
-          stockFailoverEnabled={Boolean(cellularSnapshot?.failover?.enable_switch)}
+          stockFailoverEnabled={stockFailoverEnabled}
           simNames={simNames}
-          onChangeRuleName={setRuleName}
-          onChangeRuleEnabled={setRuleEnabled}
+          onPatchDraft={patchDraft}
           onChangeRuleKind={handleRuleKindChange}
           onChangeTriggerSource={handleTriggerSourceChange}
-          onChangeInboundWebhookId={setInboundWebhookId}
-          onChangeNetworkMonitorId={setNetworkMonitorId}
-          onChangeSchedulePreset={setSchedulePreset}
-          onChangeCronExpression={setCronExpression}
-          onChangeStopOnMatch={setStopOnMatch}
-          onChangeRateLimitCount={(v) => {
-            setRateLimitTouched(true);
-            setRateLimitCount(v);
-          }}
-          onChangeRateLimitWindow={setRateLimitWindow}
           onUpdateDNF={handleUpdateDNF}
           onChangeExpression={handleChangeRawExpression}
           onSwitchToVisual={switchToVisual}
           onSwitchToRaw={switchToRaw}
-          onChangeActions={setActions}
           onOpenDryRun={openDryRun}
           onCancel={() => {
             clearTimers();
@@ -962,11 +925,7 @@ export function RulesPage({
             </Button>
           </div>
 
-          {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
-              {error}
-            </div>
-          )}
+          {error && <AlertBanner>{error}</AlertBanner>}
 
           {/* Priority-ordered Rules List */}
           <Card>
@@ -1116,7 +1075,11 @@ export function RulesPage({
                     onChange={(e) => {
                       const q = e.target.value;
                       setDrySmsSearch(q);
-                      void loadDryRunMessages(q, 0, false);
+                      if (drySmsTimerRef.current !== null) window.clearTimeout(drySmsTimerRef.current);
+                      drySmsTimerRef.current = window.setTimeout(() => {
+                        drySmsTimerRef.current = null;
+                        void loadDryRunMessages(q, 0, false);
+                      }, 200);
                     }}
                     placeholder="Filter inbox SMS by sender, SIM, or keyword..."
                   />
@@ -1424,11 +1387,7 @@ export function RulesPage({
             Run Simulation
           </Button>
 
-          {dryError && (
-            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/35 dark:text-red-300">
-              {dryError}
-            </div>
-          )}
+          {dryError && <AlertBanner className="rounded-md px-3 py-2">{dryError}</AlertBanner>}
 
           {dryResult && (
             <div className="space-y-3 rounded-md border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">

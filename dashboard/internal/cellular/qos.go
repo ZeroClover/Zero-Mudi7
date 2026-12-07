@@ -278,28 +278,12 @@ func formatKbpsAMBR(kbps int64) string {
 }
 
 func formatTS24501AMBR(unit int, val int64) string {
-	switch unit {
-	case 1:
-		return fmt.Sprintf("%d Kbps", val)
-	case 2:
-		return fmt.Sprintf("%d Kbps", val*4)
-	case 3:
-		return fmt.Sprintf("%d Kbps", val*16)
-	case 4:
-		return fmt.Sprintf("%d Kbps", val*64)
-	case 5:
-		return fmt.Sprintf("%d Kbps", val*256)
-	case 6:
-		return fmt.Sprintf("%d Mbps", val)
-	case 7:
-		return fmt.Sprintf("%d Mbps", val*4)
-	case 8:
-		return fmt.Sprintf("%d Mbps", val*16)
-	case 9:
-		return fmt.Sprintf("%d Mbps", val*64)
-	case 10:
-		return fmt.Sprintf("%d Mbps", val*256)
-	case 11:
+	switch {
+	case unit >= 1 && unit <= 5:
+		return fmt.Sprintf("%d Kbps", val<<(2*(unit-1)))
+	case unit >= 6 && unit <= 10:
+		return fmt.Sprintf("%d Mbps", val<<(2*(unit-6)))
+	case unit == 11:
 		return fmt.Sprintf("%d Gbps", val)
 	default:
 		return fmt.Sprintf("%d (unit %d)", val, unit)

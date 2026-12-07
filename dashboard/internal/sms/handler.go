@@ -1,11 +1,12 @@
 package sms
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
 // Handler exposes HTTP REST endpoints for dual-slot SMS listing, reading, sending, and deletion.
@@ -50,14 +51,14 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		Offset:    offset,
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	hasMore := len(items) > limit
 	if hasMore {
 		items = items[:limit]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	common.WriteJSON(w, http.StatusOK, map[string]any{
 		"messages": items,
 		"has_more": hasMore,
 		"offset":   offset,
@@ -67,28 +68,28 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleSync(w http.ResponseWriter, r *http.Request) {
 	if err := h.syncer.SyncOnce(r.Context()); err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		common.WriteJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request) {
 	var req SendRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 64*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	msg, err := h.sender.Send(r.Context(), req)
 	if err != nil {
+		status := http.StatusBadGateway
 		if errors.Is(err, ErrInvalidRecipient) {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
+			status = http.StatusBadRequest
 		}
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		common.WriteJSONError(w, status, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, msg)
+	common.WriteJSON(w, http.StatusCreated, msg)
 }
 
 func (h *Handler) handleMarkReadBatch(w http.ResponseWriter, r *http.Request) {
@@ -96,40 +97,36 @@ func (h *Handler) handleMarkReadBatch(w http.ResponseWriter, r *http.Request) {
 		IDs    []string `json:"ids"`
 		IsRead bool     `json:"is_read"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 64*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	if len(req.IDs) == 0 || len(req.IDs) > 500 {
-		writeJSONError(w, http.StatusBadRequest, "ids must contain between 1 and 500 message IDs")
+		common.WriteJSONError(w, http.StatusBadRequest, "ids must contain between 1 and 500 message IDs")
 		return
 	}
 	updated, err := h.store.MarkReadBatch(req.IDs, req.IsRead)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": updated})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"messages": updated})
 }
 
 func (h *Handler) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IsRead bool `json:"is_read"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 4096); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	msg, err := h.store.MarkRead(r.PathValue("id"), req.IsRead)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeNotFoundOr500(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, msg)
+	common.WriteJSON(w, http.StatusOK, msg)
 }
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -137,29 +134,25 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	msg, err := h.store.Get(id)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeNotFoundOr500(w, err)
 		return
 	}
 	if msg.DeletedAt != "" {
-		writeJSONError(w, http.StatusNotFound, ErrNotFound.Error())
+		common.WriteJSONError(w, http.StatusNotFound, ErrNotFound.Error())
 		return
 	}
 	deletedSpool := false
 	if deleteSpool && h.syncer != nil && !isLegacyGhostMessage(msg) {
 		shared, sharedErr := h.store.HasOtherActiveWithBasename(id, msg.Direction, msg.SpoolBasename)
 		if sharedErr != nil {
-			writeJSONError(w, http.StatusInternalServerError, sharedErr.Error())
+			common.WriteJSONError(w, http.StatusInternalServerError, sharedErr.Error())
 			return
 		}
 		if !shared {
 			var spoolErr error
 			deletedSpool, spoolErr = h.syncer.DeleteFromRouterSpool(r.Context(), msg.SpoolDir, msg.SpoolBasename)
 			if spoolErr != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]any{
+				common.WriteJSON(w, http.StatusBadGateway, map[string]any{
 					"error":         spoolErr.Error(),
 					"deleted_spool": false,
 				})
@@ -168,28 +161,22 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, err := h.store.SoftDelete(id); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeNotFoundOr500(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted_spool": deletedSpool})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted_spool": deletedSpool})
+}
+
+func (h *Handler) writeNotFoundOr500(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrNotFound) {
+		common.WriteJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 }
 
 // isLegacyGhostMessage identifies pre-fix inbound ghost rows with both empty sender and empty
 // body; such rows must never trigger physical spool removal on the router.
 func isLegacyGhostMessage(m *Message) bool {
 	return m.Direction == "inbound" && strings.TrimSpace(m.Sender) == "" && strings.TrimSpace(m.Body) == ""
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

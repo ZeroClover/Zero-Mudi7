@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
 const (
@@ -48,7 +49,7 @@ var (
 	ErrConflict   = errors.New("network monitor conflict")
 	ErrValidation = errors.New("network monitor validation failed")
 
-	ReRuleID = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9_]*[a-z0-9])?$`)
+	ReRuleID = common.ReRuleID
 )
 
 // ValidationError carries a human-readable 400 validation failure message.
@@ -290,12 +291,21 @@ type MonitorEvent struct {
 
 // ValidateRuleID validates monitor rule_id format.
 func ValidateRuleID(ruleID string) error {
-	if len(ruleID) < 1 || len(ruleID) > 64 || !ReRuleID.MatchString(ruleID) {
-		return &ValidationError{
-			Message: "rule_id must be 1–64 characters containing only lowercase letters, digits, and underscores without leading or trailing underscores",
-		}
+	if !common.ValidRuleID(ruleID) {
+		return &ValidationError{Message: common.RuleIDErrorMessage}
 	}
 	return nil
+}
+
+func optIntInRange(p *int, def, min, max int, label string) (int, error) {
+	v := def
+	if p != nil {
+		v = *p
+	}
+	if v < min || v > max {
+		return 0, &ValidationError{Message: fmt.Sprintf("%s must be between %d and %d", label, min, max)}
+	}
+	return v, nil
 }
 
 // NormalizeAndValidateSave validates a Monitor SaveRequest (for persistence) or draft test.
@@ -343,36 +353,21 @@ func NormalizeAndValidateSave(req SaveRequest, isDraftTest bool) (name, ruleID s
 		return "", "", false, MonitorConfig{}, &ValidationError{Message: fmt.Sprintf("policy must be %q or %q", PolicyAnyPass, PolicyAllPass)}
 	}
 
-	intervalSec := 10
-	if req.IntervalSec != nil {
-		intervalSec = *req.IntervalSec
+	intervalSec, err := optIntInRange(req.IntervalSec, 10, 5, 300, "interval_sec")
+	if err != nil {
+		return "", "", false, MonitorConfig{}, err
 	}
-	if intervalSec < 5 || intervalSec > 300 {
-		return "", "", false, MonitorConfig{}, &ValidationError{Message: "interval_sec must be between 5 and 300"}
+	failThresh, err := optIntInRange(req.FailThreshold, 3, 1, 20, "fail_threshold")
+	if err != nil {
+		return "", "", false, MonitorConfig{}, err
 	}
-
-	failThresh := 3
-	if req.FailThreshold != nil {
-		failThresh = *req.FailThreshold
+	recoverThresh, err := optIntInRange(req.RecoverThreshold, 2, 1, 20, "recover_threshold")
+	if err != nil {
+		return "", "", false, MonitorConfig{}, err
 	}
-	if failThresh < 1 || failThresh > 20 {
-		return "", "", false, MonitorConfig{}, &ValidationError{Message: "fail_threshold must be between 1 and 20"}
-	}
-
-	recoverThresh := 2
-	if req.RecoverThreshold != nil {
-		recoverThresh = *req.RecoverThreshold
-	}
-	if recoverThresh < 1 || recoverThresh > 20 {
-		return "", "", false, MonitorConfig{}, &ValidationError{Message: "recover_threshold must be between 1 and 20"}
-	}
-
-	graceSec := 15
-	if req.PostSwitchGraceSec != nil {
-		graceSec = *req.PostSwitchGraceSec
-	}
-	if graceSec < 0 || graceSec > 180 {
-		return "", "", false, MonitorConfig{}, &ValidationError{Message: "post_switch_grace_sec must be between 0 and 180"}
+	graceSec, err := optIntInRange(req.PostSwitchGraceSec, 15, 0, 180, "post_switch_grace_sec")
+	if err != nil {
+		return "", "", false, MonitorConfig{}, err
 	}
 
 	repeatSec := 0
@@ -417,12 +412,9 @@ func normalizeAndValidateProbe(idx int, in ProbeInput, executor string) (ProbeCo
 	if len([]rune(pname)) > 64 || hasControlChar(pname) {
 		return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d: name must be at most 64 non-control characters", idx+1)}
 	}
-	maxLat := 0
-	if in.MaxLatencyMS != nil {
-		maxLat = *in.MaxLatencyMS
-	}
-	if maxLat < 0 || maxLat > 60000 {
-		return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d: max_latency_ms must be between 0 and 60000", idx+1)}
+	maxLat, err := optIntInRange(in.MaxLatencyMS, 0, 0, 60000, fmt.Sprintf("probe %d: max_latency_ms", idx+1))
+	if err != nil {
+		return ProbeConfig{}, err
 	}
 
 	switch ptype {
@@ -457,12 +449,9 @@ func normalizeAndValidateProbe(idx int, in ProbeInput, executor string) (ProbeCo
 			seen[code] = struct{}{}
 			normStatuses = append(normStatuses, code)
 		}
-		timeoutSec := 5
-		if in.TimeoutSec != nil {
-			timeoutSec = *in.TimeoutSec
-		}
-		if timeoutSec < 1 || timeoutSec > 15 {
-			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (http): timeout_sec must be between 1 and 15", idx+1)}
+		timeoutSec, err := optIntInRange(in.TimeoutSec, 5, 1, 15, fmt.Sprintf("probe %d (http): timeout_sec", idx+1))
+		if err != nil {
+			return ProbeConfig{}, err
 		}
 		return ProbeConfig{
 			Type:             ProbeTypeHTTP,
@@ -509,12 +498,9 @@ func normalizeAndValidateProbe(idx int, in ProbeInput, executor string) (ProbeCo
 		if transport != "udp" && transport != "tcp" {
 			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (dns): transport must be udp or tcp", idx+1)}
 		}
-		timeoutSec := 3
-		if in.TimeoutSec != nil {
-			timeoutSec = *in.TimeoutSec
-		}
-		if timeoutSec < 1 || timeoutSec > 10 {
-			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (dns): timeout_sec must be between 1 and 10", idx+1)}
+		timeoutSec, err := optIntInRange(in.TimeoutSec, 3, 1, 10, fmt.Sprintf("probe %d (dns): timeout_sec", idx+1))
+		if err != nil {
+			return ProbeConfig{}, err
 		}
 		return ProbeConfig{
 			Type:          ProbeTypeDNS,
@@ -532,26 +518,17 @@ func normalizeAndValidateProbe(idx int, in ProbeInput, executor string) (ProbeCo
 		if !IsValidIPLiteral(target) && !IsValidHostname(target) {
 			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (icmp): target must be a valid IP literal or RFC 1035 hostname", idx+1)}
 		}
-		count := 3
-		if in.Count != nil {
-			count = *in.Count
+		count, err := optIntInRange(in.Count, 3, 1, 5, fmt.Sprintf("probe %d (icmp): count", idx+1))
+		if err != nil {
+			return ProbeConfig{}, err
 		}
-		if count < 1 || count > 5 {
-			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (icmp): count must be between 1 and 5", idx+1)}
+		timeoutSec, err := optIntInRange(in.TimeoutSec, 2, 1, 10, fmt.Sprintf("probe %d (icmp): timeout_sec", idx+1))
+		if err != nil {
+			return ProbeConfig{}, err
 		}
-		timeoutSec := 2
-		if in.TimeoutSec != nil {
-			timeoutSec = *in.TimeoutSec
-		}
-		if timeoutSec < 1 || timeoutSec > 10 {
-			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (icmp): timeout_sec must be between 1 and 10", idx+1)}
-		}
-		maxLoss := 99
-		if in.MaxLossPct != nil {
-			maxLoss = *in.MaxLossPct
-		}
-		if maxLoss < 0 || maxLoss > 99 {
-			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (icmp): max_loss_pct must be between 0 and 99", idx+1)}
+		maxLoss, err := optIntInRange(in.MaxLossPct, 99, 0, 99, fmt.Sprintf("probe %d (icmp): max_loss_pct", idx+1))
+		if err != nil {
+			return ProbeConfig{}, err
 		}
 		return ProbeConfig{
 			Type:           ProbeTypeICMP,
@@ -571,16 +548,13 @@ func normalizeAndValidateProbe(idx int, in ProbeInput, executor string) (ProbeCo
 		if in.Port == nil {
 			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (tcp): port is required (1..65535)", idx+1)}
 		}
-		port := *in.Port
-		if port < 1 || port > 65535 {
-			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (tcp): port must be between 1 and 65535", idx+1)}
+		port, err := optIntInRange(in.Port, 0, 1, 65535, fmt.Sprintf("probe %d (tcp): port", idx+1))
+		if err != nil {
+			return ProbeConfig{}, err
 		}
-		timeoutSec := 3
-		if in.TimeoutSec != nil {
-			timeoutSec = *in.TimeoutSec
-		}
-		if timeoutSec < 1 || timeoutSec > 10 {
-			return ProbeConfig{}, &ValidationError{Message: fmt.Sprintf("probe %d (tcp): timeout_sec must be between 1 and 10", idx+1)}
+		timeoutSec, err := optIntInRange(in.TimeoutSec, 3, 1, 10, fmt.Sprintf("probe %d (tcp): timeout_sec", idx+1))
+		if err != nil {
+			return ProbeConfig{}, err
 		}
 		return ProbeConfig{
 			Type:          ProbeTypeTCP,

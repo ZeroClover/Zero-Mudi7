@@ -229,6 +229,20 @@ func (c *Collector) LiveSnapshot(maxAge time.Duration) (Snapshot, bool) {
 	return cloneSnapshotLocked(c.snapshot, 24), true
 }
 
+// SlotNames returns a lightweight map of slot number to SIM friendly name without cloning signal history.
+func (c *Collector) SlotNames() map[int]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.snapshot == nil || len(c.snapshot.Slots) == 0 {
+		return nil
+	}
+	out := make(map[int]string, len(c.snapshot.Slots))
+	for _, sl := range c.snapshot.Slots {
+		out[sl.Slot] = sl.FriendlyName
+	}
+	return out
+}
+
 // CurrentSnapshot returns a copy of the latest cached snapshot (with optional gNB bit override) without blocking on SSH.
 func (c *Collector) CurrentSnapshot(gnbBits int) Snapshot {
 	if gnbBits < 22 || gnbBits > 32 {
@@ -340,7 +354,8 @@ func (c *Collector) pollFast(ctx context.Context, emitExternal bool) (*Snapshot,
 	}
 
 	rawOut := string(out)
-	snap, err := ParseFastBatch(rawOut, 24, time.Now().UTC())
+	sections := splitSections(rawOut)
+	snap, err := parseFastBatchSections(sections, 24, time.Now().UTC())
 	if err != nil {
 		c.mu.Lock()
 		if c.switchEpoch == startSwitchEpoch && c.bearerEpoch == startBearerEpoch && c.snapSeq == startSnapSeq {
@@ -349,12 +364,13 @@ func (c *Collector) pollFast(ctx context.Context, emitExternal bool) (*Snapshot,
 		c.mu.Unlock()
 		return nil, err
 	}
-	discoveredLocID := findFailoverLocationID(splitSections(rawOut)["MODEM_CONFIG"])
+	discoveredLocID := findFailoverLocationID(sections["MODEM_CONFIG"])
 
 	c.registerSensitiveStrings(snap)
 
 	var needSlowQoS bool
 	var needESIM bool
+	connectorReconnecting := emitExternal && c.connector != nil && c.connector.Status().SwitchStatus.State == router.SwitchReconnecting
 
 	c.mu.Lock()
 	// Discard any poll whose SSH read began before a SIM switch started or reconnected
@@ -434,8 +450,7 @@ func (c *Collector) pollFast(ctx context.Context, emitExternal bool) (*Snapshot,
 	prevBearerReady := c.lastBearerReady
 	bearerReadyNow := isBearerReady(snap)
 	inFlight := c.switchInFlight
-	suppressedExternal := emitExternal &&
-		(inFlight > 0 || (c.connector != nil && c.connector.Status().SwitchStatus.State == router.SwitchReconnecting))
+	suppressedExternal := emitExternal && (inFlight > 0 || connectorReconnecting)
 	if !suppressedExternal {
 		c.lastSlot = snap.CurrentSimSlot
 		c.lastBearerReady = bearerReadyNow
@@ -514,7 +529,10 @@ func (c *Collector) registerSensitiveStrings(snap *Snapshot) {
 
 // ParseFastBatch parses the delimited ubus batch output into a normalized Snapshot.
 func ParseFastBatch(raw string, gnbBits int, now time.Time) (*Snapshot, error) {
-	sections := splitSections(raw)
+	return parseFastBatchSections(splitSections(raw), gnbBits, now)
+}
+
+func parseFastBatchSections(sections map[string]string, gnbBits int, now time.Time) (*Snapshot, error) {
 
 	var modemInfo struct {
 		Modems []struct {

@@ -1,10 +1,10 @@
 package credentials
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/redact"
 )
 
@@ -33,98 +33,72 @@ func (h *Handler) Register(apiMux *http.ServeMux) {
 func (h *Handler) handleList(w http.ResponseWriter, _ *http.Request) {
 	items, err := h.svc.List()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"credentials": items})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"credentials": items})
 }
 
 func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
 	item, err := h.svc.Get(r.PathValue("id"))
-	if err != nil {
-		h.writeSvcError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, item)
+	h.writeResult(w, http.StatusOK, item, err)
 }
 
 func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 	var req SaveRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 256*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	created, err := h.svc.Create(req)
-	if err != nil {
-		h.writeSvcError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, created)
+	h.writeResult(w, http.StatusCreated, created, err)
 }
 
 func (h *Handler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	var req SaveRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 256*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	updated, err := h.svc.Update(r.PathValue("id"), req)
-	if err != nil {
-		h.writeSvcError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeResult(w, http.StatusOK, updated, err)
 }
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
-	if err := h.svc.Delete(r.PathValue("id")); err != nil {
-		h.writeSvcError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	h.writeResult(w, http.StatusOK, map[string]any{"ok": true}, h.svc.Delete(r.PathValue("id")))
 }
 
 func (h *Handler) handleResetHostKey(w http.ResponseWriter, r *http.Request) {
 	updated, err := h.svc.ResetHostKey(r.PathValue("id"))
-	if err != nil {
-		h.writeSvcError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeResult(w, http.StatusOK, updated, err)
 }
 
 func (h *Handler) handleTest(w http.ResponseWriter, r *http.Request) {
 	res, err := TestCredential(r.Context(), h.svc, h.redactor, r.PathValue("id"))
+	h.writeResult(w, http.StatusOK, res, err)
+}
+
+func (h *Handler) writeResult(w http.ResponseWriter, status int, payload any, err error) {
 	if err != nil {
 		h.writeSvcError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	common.WriteJSON(w, status, payload)
 }
 
 func (h *Handler) writeSvcError(w http.ResponseWriter, err error) {
 	var conflictErr *ConflictError
 	switch {
 	case errors.Is(err, ErrNotFound):
-		writeJSONError(w, http.StatusNotFound, err.Error())
+		common.WriteJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrValidation):
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		common.WriteJSONError(w, http.StatusBadRequest, err.Error())
 	case errors.As(err, &conflictErr):
-		writeJSON(w, http.StatusConflict, map[string]any{
+		common.WriteJSON(w, http.StatusConflict, map[string]any{
 			"error":   conflictErr.Error(),
 			"used_by": conflictErr.UsedBy,
 		})
 	default:
-		writeJSONError(w, http.StatusInternalServerError, h.redactor.ScrubString(err.Error()))
+		common.WriteJSONError(w, http.StatusInternalServerError, h.redactor.ScrubString(err.Error()))
 	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

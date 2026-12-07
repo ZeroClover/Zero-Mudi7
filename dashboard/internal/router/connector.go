@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/credentials"
 	"zero-mudi7/dashboard/internal/events"
 	"zero-mudi7/dashboard/internal/redact"
@@ -195,7 +197,6 @@ type Connector struct {
 
 	connectMu  sync.Mutex
 	onTopology func()
-	probeNowCh chan struct{}
 	closed     atomic.Bool
 
 	// Optional overrides for active HTTP probe timings/command (zero values use production defaults).
@@ -243,7 +244,6 @@ func NewConnector(
 		logger:      logger,
 		cfg:         cfg,
 		switchState: SwitchStatus{State: SwitchIdle},
-		probeNowCh:  make(chan struct{}, 1),
 	}
 	if err := c.reloadFromDB(); err != nil {
 		return nil, err
@@ -305,7 +305,7 @@ func (c *Connector) reloadFromDB() error {
 		}
 		ep.Enabled = enabledInt != 0
 		var sshCfg credentials.SSHConfig
-		if err := parseJSON(cfgJSON, &sshCfg); err == nil {
+		if err := json.Unmarshal([]byte(cfgJSON), &sshCfg); err == nil {
 			ep.Host = sshCfg.Host
 			ep.Port = sshCfg.Port
 			ep.Username = sshCfg.Username
@@ -541,17 +541,7 @@ func (c *Connector) probeLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			c.ProbeAll(ctx)
-		case <-c.probeNowCh:
-			c.ProbeAll(ctx)
 		}
-	}
-}
-
-// TriggerProbe wakes the background probe loop immediately.
-func (c *Connector) TriggerProbe() {
-	select {
-	case c.probeNowCh <- struct{}{}:
-	default:
 	}
 }
 
@@ -580,30 +570,49 @@ func (c *Connector) ProbeAll(ctx context.Context) {
 		}
 	}
 
-	var promoteCandidate *EndpointStatus
+	type probeResult struct {
+		ep  EndpointStatus
+		rtt int64
+		err error
+	}
+	results := make([]probeResult, len(eps))
+	var wg sync.WaitGroup
 	for i := range eps {
-		if ctx.Err() != nil {
-			return
-		}
-		ep := eps[i]
-		probeCtx, cancel := context.WithTimeout(ctx, c.cfg.DialTimeout)
-		rtt, err := c.probeEndpoint(probeCtx, ep.CredentialID)
-		cancel()
+		wg.Add(1)
+		go func(idx int, ep EndpointStatus) {
+			defer wg.Done()
+			if ctx.Err() != nil {
+				results[idx] = probeResult{ep: ep, err: ctx.Err()}
+				return
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, c.cfg.DialTimeout)
+			rtt, err := c.probeEndpoint(probeCtx, ep.CredentialID)
+			cancel()
+			results[idx] = probeResult{ep: ep, rtt: rtt, err: err}
+		}(i, eps[i])
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return
+	}
 
-		c.stateMu.Lock()
+	var promoteCandidate *EndpointStatus
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	c.stateMu.Lock()
+	for _, pr := range results {
 		for _, target := range c.endpoints {
-			if target.ID == ep.ID {
-				target.LastProbedAt = time.Now().UTC().Format(time.RFC3339)
-				if err != nil {
+			if target.ID == pr.ep.ID {
+				target.LastProbedAt = nowStr
+				if pr.err != nil {
 					target.HealthStatus = HealthUnhealthy
 					target.ConsecutiveHealthyCount = 0
-					target.LastError = c.scrub(err.Error())
+					target.LastError = c.scrub(pr.err.Error())
 					target.RTTMS = nil
 				} else {
 					target.HealthStatus = HealthHealthy
 					target.ConsecutiveHealthyCount++
 					target.LastError = ""
-					rttCopy := rtt
+					rttCopy := pr.rtt
 					target.RTTMS = &rttCopy
 					if (activeID == "" || target.Priority < activePriority) &&
 						target.ConsecutiveHealthyCount >= c.cfg.FailbackThreshold &&
@@ -615,8 +624,8 @@ func (c *Connector) ProbeAll(ctx context.Context) {
 				break
 			}
 		}
-		c.stateMu.Unlock()
 	}
+	c.stateMu.Unlock()
 
 	if promoteCandidate != nil && promoteCandidate.ID != activeID {
 		dialCtx, cancel := context.WithTimeout(ctx, c.cfg.DialTimeout)
@@ -1023,9 +1032,8 @@ func (c *Connector) OpenShellSession(ctx context.Context, interpCmd string, stdi
 		}
 	}
 
-	var outBuf, errBuf cappedBuffer
-	outBuf.limit = maxOutputBytes
-	errBuf.limit = maxOutputBytes
+	outBuf := common.NewCappedBuffer(maxOutputBytes)
+	errBuf := common.NewCappedBuffer(maxOutputBytes)
 
 	sess, setupErr := startSessionWithContext(ctx, mc.client, func() {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -1035,8 +1043,8 @@ func (c *Connector) OpenShellSession(ctx context.Context, interpCmd string, stdi
 		if stdin != nil {
 			s.Stdin = stdin
 		}
-		s.Stdout = &outBuf
-		s.Stderr = &errBuf
+		s.Stdout = outBuf
+		s.Stderr = errBuf
 	}, interpCmd)
 	epID := mc.endpointID
 	if setupErr != nil {
@@ -1363,40 +1371,4 @@ func (l *lockedBuffer) Bytes() []byte {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]byte(nil), l.buf.Bytes()...)
-}
-
-type cappedBuffer struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
-	totalSeen int
-}
-
-func (w *cappedBuffer) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.totalSeen += len(p)
-	if w.limit <= 0 {
-		w.buf.Write(p)
-		return len(p), nil
-	}
-	rem := w.limit - w.buf.Len()
-	if rem > 0 {
-		if len(p) <= rem {
-			w.buf.Write(p)
-		} else {
-			w.buf.Write(p[:rem])
-		}
-	}
-	return len(p), nil
-}
-
-func (w *cappedBuffer) Snapshot() ([]byte, int) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return append([]byte(nil), w.buf.Bytes()...), w.totalSeen
-}
-
-func parseJSON(s string, dst any) error {
-	return bytesUnmarshal([]byte(s), dst)
 }

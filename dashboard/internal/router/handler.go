@@ -2,11 +2,11 @@ package router
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/credentials"
 	"zero-mudi7/dashboard/internal/redact"
 )
@@ -47,35 +47,35 @@ func (h *Handler) Register(apiMux *http.ServeMux) {
 }
 
 func (h *Handler) handleStatus(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, h.connector.Status())
+	common.WriteJSON(w, http.StatusOK, h.connector.Status())
 }
 
 func (h *Handler) handleSetEndpoints(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Endpoints []EndpointInput `json:"endpoints"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 64*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	st, err := h.connector.SetEndpoints(r.Context(), req.Endpoints)
 	if err != nil {
 		switch {
 		case errors.Is(err, credentials.ErrNotFound):
-			writeJSONError(w, http.StatusNotFound, err.Error())
+			common.WriteJSONError(w, http.StatusNotFound, err.Error())
 		case errors.Is(err, credentials.ErrValidation):
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			common.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		default:
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	common.WriteJSON(w, http.StatusOK, st)
 }
 
 func (h *Handler) handleProbe(w http.ResponseWriter, r *http.Request) {
 	h.connector.ProbeAll(r.Context())
-	writeJSON(w, http.StatusOK, h.connector.Status())
+	common.WriteJSON(w, http.StatusOK, h.connector.Status())
 }
 
 func (h *Handler) handleGetWebhook(w http.ResponseWriter, _ *http.Request) {
@@ -83,7 +83,7 @@ func (h *Handler) handleGetWebhook(w http.ResponseWriter, _ *http.Request) {
 	if urls == nil {
 		urls = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	common.WriteJSON(w, http.StatusOK, map[string]any{
 		"secret": h.webhook.Secret(),
 		"urls":   urls,
 	})
@@ -92,12 +92,10 @@ func (h *Handler) handleGetWebhook(w http.ResponseWriter, _ *http.Request) {
 func (h *Handler) handleRotateWebhook(w http.ResponseWriter, _ *http.Request) {
 	sec, err := h.webhook.Rotate()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		common.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"secret": sec,
-	})
+	common.WriteJSON(w, http.StatusOK, map[string]any{"secret": sec})
 }
 
 func (h *Handler) handleWebhookStatus(w http.ResponseWriter, r *http.Request) {
@@ -105,10 +103,10 @@ func (h *Handler) handleWebhookStatus(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	st, err := h.hooks.Inspect(ctx)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		common.WriteJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	common.WriteJSON(w, http.StatusOK, st)
 }
 
 func hookTimeoutForURLs(urlCount int) time.Duration {
@@ -126,8 +124,8 @@ func (h *Handler) handleCheckWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		URLs []string `json:"urls"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 64*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), hookTimeoutForURLs(len(req.URLs)))
@@ -137,15 +135,15 @@ func (h *Handler) handleCheckWebhook(w http.ResponseWriter, r *http.Request) {
 		h.writeHookError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, report)
+	common.WriteJSON(w, http.StatusOK, report)
 }
 
 func (h *Handler) handleDeployWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		URLs []string `json:"urls"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 64*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), hookTimeoutForURLs(len(req.URLs)))
@@ -155,7 +153,7 @@ func (h *Handler) handleDeployWebhook(w http.ResponseWriter, r *http.Request) {
 		h.writeHookError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	common.WriteJSON(w, http.StatusOK, st)
 }
 
 func (h *Handler) handleRestoreWebhook(w http.ResponseWriter, r *http.Request) {
@@ -166,7 +164,7 @@ func (h *Handler) handleRestoreWebhook(w http.ResponseWriter, r *http.Request) {
 		h.writeHookError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	common.WriteJSON(w, http.StatusOK, st)
 }
 
 func (h *Handler) writeHookError(w http.ResponseWriter, err error) {
@@ -175,29 +173,19 @@ func (h *Handler) writeHookError(w http.ResponseWriter, err error) {
 	var reachErr *HookReachabilityError
 	switch {
 	case errors.As(err, &valErr):
-		writeJSONError(w, http.StatusBadRequest, valErr.Error())
+		common.WriteJSONError(w, http.StatusBadRequest, valErr.Error())
 	case errors.As(err, &stateErr):
-		writeJSON(w, http.StatusConflict, map[string]any{
+		common.WriteJSON(w, http.StatusConflict, map[string]any{
 			"error":  stateErr.Error(),
 			"status": stateErr.Status,
 		})
 	case errors.As(err, &reachErr):
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+		common.WriteJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"error":        reachErr.Error(),
 			"reachability": reachErr.Reachability,
 			"status":       reachErr.Status,
 		})
 	default:
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		common.WriteJSONError(w, http.StatusBadGateway, err.Error())
 	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

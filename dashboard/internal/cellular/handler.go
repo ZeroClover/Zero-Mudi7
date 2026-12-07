@@ -2,9 +2,11 @@ package cellular
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strconv"
+	"sync"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
 // Handler exposes HTTP REST endpoints for cellular telemetry and confirmation-gated controls.
@@ -32,38 +34,48 @@ func (h *Handler) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 			gnbBits = parsed
 		}
 	}
-	writeJSON(w, http.StatusOK, h.collector.CurrentSnapshot(gnbBits))
+	common.WriteJSON(w, http.StatusOK, h.collector.CurrentSnapshot(gnbBits))
 }
 
 func (h *Handler) handleRefresh(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.collector.PollFast(r.Context()); err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+	snap, err := h.collector.PollFast(r.Context())
+	if err != nil {
+		common.WriteJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	var wg sync.WaitGroup
 	if h.collector.scheduler != nil {
-		_ = h.collector.scheduler.TriggerSlowCoalesced(r.Context(), func(sctx context.Context) error {
-			_, err := h.collector.PollSlowQoS(sctx)
-			return err
-		})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = h.collector.scheduler.TriggerSlowCoalesced(r.Context(), func(sctx context.Context) error {
+				_, err := h.collector.PollSlowQoS(sctx)
+				return err
+			})
+		}()
 	}
-	snap := h.collector.CurrentSnapshot(24)
-	if snap.Failover != nil && snap.Failover.ESim2Enable {
-		_, _ = h.collector.RefreshESIM(r.Context())
+	if snap != nil && snap.Failover != nil && snap.Failover.ESim2Enable {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = h.collector.RefreshESIM(r.Context())
+		}()
 	}
-	writeJSON(w, http.StatusOK, h.collector.CurrentSnapshot(24))
+	wg.Wait()
+	common.WriteJSON(w, http.StatusOK, h.collector.CurrentSnapshot(24))
 }
 
 func (h *Handler) handleSwitchSIM(w http.ResponseWriter, r *http.Request) {
 	var req SwitchSIMRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 16*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	if err := h.collector.SwitchDataSIM(r.Context(), req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		common.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	common.WriteJSON(w, http.StatusAccepted, map[string]any{
 		"ok":          true,
 		"target_slot": req.TargetSlot,
 		"state":       "reconnecting_after_switch",
@@ -72,28 +84,18 @@ func (h *Handler) handleSwitchSIM(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleSlotType(w http.ResponseWriter, r *http.Request) {
 	var req SlotTypeRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
+	if err := common.DecodeJSON(w, r, &req, 16*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 	if err := h.collector.SetSlotType(r.Context(), req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		common.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	common.WriteJSON(w, http.StatusAccepted, map[string]any{
 		"ok":          true,
 		"slot":        req.Slot,
 		"target_type": req.Type,
 		"state":       "reconnecting_after_switch",
 	})
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

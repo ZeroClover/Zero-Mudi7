@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/redact"
 )
@@ -37,16 +38,25 @@ type Service struct {
 	refLookup        RefLookup
 	onInboundTrigger func(ctx context.Context, ev InboundWebhookEvent)
 	baseCtx          context.Context
+
+	outMetaMu       sync.RWMutex
+	outMetaLoaded   bool
+	outCellByID     map[string]bool
+	outCellByRuleID map[string]bool
+	outRuleByID     map[string]string
 }
 
 // NewService constructs a Webhooks Service and registers all stored webhook secrets with the redactor.
 func NewService(sqlDB *sql.DB, vault *crypto.Vault, redactor *redact.Redactor) *Service {
 	svc := &Service{
-		db:       sqlDB,
-		vault:    vault,
-		redactor: redactor,
-		refMu:    &sync.Mutex{},
-		baseCtx:  context.Background(),
+		db:              sqlDB,
+		vault:           vault,
+		redactor:        redactor,
+		refMu:           &sync.Mutex{},
+		baseCtx:         context.Background(),
+		outCellByID:     make(map[string]bool),
+		outCellByRuleID: make(map[string]bool),
+		outRuleByID:     make(map[string]string),
 	}
 	svc.registerExistingSecrets()
 	return svc
@@ -110,23 +120,148 @@ func (s *Service) getInboundCallback() (func(ctx context.Context, ev InboundWebh
 	return s.onInboundTrigger, s.baseCtx
 }
 
+func outboundTemplateReferencesCellular(urlStr, bodyTemplate string) bool {
+	check := func(s string) bool {
+		if !strings.Contains(s, "cellular.") {
+			return false
+		}
+		for _, tok := range ReTemplateToken.FindAllString(s, -1) {
+			inner := strings.TrimSpace(tok[2 : len(tok)-2])
+			if strings.HasPrefix(inner, "cellular.") {
+				return true
+			}
+		}
+		return false
+	}
+	return check(urlStr) || check(bodyTemplate)
+}
+
+func (s *Service) setOutboundCellularCache(id, ruleID string, cfgJSON string, pt []byte) {
+	var cfg OutboundConfig
+	_ = json.Unmarshal([]byte(cfgJSON), &cfg)
+	var sec OutboundSecret
+	_ = json.Unmarshal(pt, &sec)
+	refs := outboundTemplateReferencesCellular(sec.URL, cfg.BodyTemplate)
+	s.outMetaMu.Lock()
+	if oldRuleID, ok := s.outRuleByID[id]; ok && oldRuleID != ruleID {
+		delete(s.outCellByRuleID, oldRuleID)
+	}
+	s.outRuleByID[id] = ruleID
+	s.outCellByID[id] = refs
+	s.outCellByRuleID[ruleID] = refs
+	s.outMetaMu.Unlock()
+}
+
+func (s *Service) deleteOutboundCellularCache(id string) {
+	s.outMetaMu.Lock()
+	if oldRuleID, ok := s.outRuleByID[id]; ok {
+		delete(s.outCellByRuleID, oldRuleID)
+		delete(s.outRuleByID, id)
+	}
+	delete(s.outCellByID, id)
+	s.outMetaMu.Unlock()
+}
+
+func (s *Service) loadOutboundMeta(registerSecrets bool) {
+	if s.db == nil || s.vault == nil {
+		return
+	}
+	rows, err := s.db.Query(`SELECT id, rule_id, config_json, secret_ciphertext FROM outbound_webhooks`)
+	if err != nil {
+		return
+	}
+	defer func() { _ = rows.Close() }()
+	byID := make(map[string]bool)
+	byRule := make(map[string]bool)
+	ruleByID := make(map[string]string)
+	for rows.Next() {
+		var id, rid, cfgStr string
+		var ct []byte
+		if rows.Scan(&id, &rid, &cfgStr, &ct) != nil {
+			continue
+		}
+		pt, err := s.vault.Decrypt(ct)
+		if err != nil {
+			continue
+		}
+		if registerSecrets {
+			s.registerOutboundPlaintext(pt)
+		}
+		var cfg OutboundConfig
+		_ = json.Unmarshal([]byte(cfgStr), &cfg)
+		var sec OutboundSecret
+		_ = json.Unmarshal(pt, &sec)
+		refs := outboundTemplateReferencesCellular(sec.URL, cfg.BodyTemplate)
+		byID[id], byRule[rid], ruleByID[id] = refs, refs, rid
+	}
+	s.outMetaMu.Lock()
+	s.outCellByID, s.outCellByRuleID, s.outRuleByID, s.outMetaLoaded = byID, byRule, ruleByID, true
+	s.outMetaMu.Unlock()
+}
+
+func (s *Service) ensureOutboundMetaLoaded() {
+	s.outMetaMu.RLock()
+	loaded := s.outMetaLoaded
+	s.outMetaMu.RUnlock()
+	if !loaded {
+		s.loadOutboundMeta(false)
+	}
+}
+
+// OutboundReferencesCellularByID reports whether an outbound webhook's URL or body template references {{cellular.*}} without decrypting on the hot path.
+func (s *Service) OutboundReferencesCellularByID(id string) bool {
+	s.ensureOutboundMetaLoaded()
+	s.outMetaMu.RLock()
+	v := s.outCellByID[id]
+	s.outMetaMu.RUnlock()
+	return v
+}
+
+// OutboundReferencesCellularByRuleID reports whether an outbound webhook's URL or body template references {{cellular.*}} without decrypting on the hot path.
+func (s *Service) OutboundReferencesCellularByRuleID(ruleID string) bool {
+	s.ensureOutboundMetaLoaded()
+	s.outMetaMu.RLock()
+	v := s.outCellByRuleID[ruleID]
+	s.outMetaMu.RUnlock()
+	return v
+}
+
+// OverviewCounts returns outbound and inbound webhook inventory totals via lightweight SQL COUNT queries.
+func (s *Service) OverviewCounts() (outbound, inbound, inboundEnabled int, err error) {
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM outbound_webhooks`).Scan(&outbound); err != nil {
+		return 0, 0, 0, err
+	}
+	var enNull sql.NullInt64
+	if err = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN enabled != 0 THEN 1 ELSE 0 END), 0) FROM inbound_webhooks`).Scan(&inbound, &enNull); err != nil {
+		return 0, 0, 0, err
+	}
+	return outbound, inbound, int(enNull.Int64), nil
+}
+
+func (s *Service) rowExists(query, id string) (bool, error) {
+	var x int
+	err := s.db.QueryRow(query, id).Scan(&x)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// OutboundExists reports whether an outbound webhook UUID exists without computing references.
+func (s *Service) OutboundExists(id string) (bool, error) {
+	return s.rowExists(`SELECT 1 FROM outbound_webhooks WHERE id = ?`, id)
+}
+
+// InboundExists reports whether an inbound webhook UUID exists without computing references.
+func (s *Service) InboundExists(id string) (bool, error) {
+	return s.rowExists(`SELECT 1 FROM inbound_webhooks WHERE id = ?`, id)
+}
+
 func (s *Service) registerExistingSecrets() {
+	s.loadOutboundMeta(true)
 	if s.db == nil || s.vault == nil || s.redactor == nil {
 		return
 	}
-	outRows, err := s.db.Query(`SELECT secret_ciphertext FROM outbound_webhooks`)
-	if err == nil {
-		for outRows.Next() {
-			var ct []byte
-			if outRows.Scan(&ct) == nil {
-				if pt, err := s.vault.Decrypt(ct); err == nil {
-					s.registerOutboundPlaintext(pt)
-				}
-			}
-		}
-		_ = outRows.Close()
-	}
-
 	inRows, err := s.db.Query(`SELECT secret_ciphertext FROM inbound_webhooks`)
 	if err == nil {
 		for inRows.Next() {
@@ -156,6 +291,25 @@ func (s *Service) registerOutboundPlaintext(pt []byte) {
 
 // --- Outbound Webhooks ---
 
+func scanOutboundView(r common.RowScanner) (OutboundWebhookView, error) {
+	var v OutboundWebhookView
+	var cfgStr, metaStr string
+	if err := r.Scan(&v.ID, &v.Name, &v.RuleID, &cfgStr, &metaStr, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		return v, err
+	}
+	if err := json.Unmarshal([]byte(cfgStr), &v.Config); err != nil {
+		return v, fmt.Errorf("unmarshal outbound config for %s: %w", v.ID, err)
+	}
+	if v.Config.Headers == nil {
+		v.Config.Headers = map[string]string{}
+	}
+	if err := json.Unmarshal([]byte(metaStr), &v.SecretMeta); err != nil {
+		return v, fmt.Errorf("unmarshal outbound secret_meta for %s: %w", v.ID, err)
+	}
+	v.UsedBy = []Reference{}
+	return v, nil
+}
+
 // ListOutbound returns all Outbound Webhooks with write-only secret metadata and rule references.
 func (s *Service) ListOutbound() ([]OutboundWebhookView, error) {
 	var actionRefs, exprRefs map[string][]Reference
@@ -179,19 +333,9 @@ func (s *Service) ListOutbound() ([]OutboundWebhookView, error) {
 
 	out := []OutboundWebhookView{}
 	for rows.Next() {
-		var v OutboundWebhookView
-		var cfgStr, metaStr string
-		if err := rows.Scan(&v.ID, &v.Name, &v.RuleID, &cfgStr, &metaStr, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		v, err := scanOutboundView(rows)
+		if err != nil {
 			return nil, err
-		}
-		if err := json.Unmarshal([]byte(cfgStr), &v.Config); err != nil {
-			return nil, fmt.Errorf("unmarshal outbound config for %s: %w", v.ID, err)
-		}
-		if v.Config.Headers == nil {
-			v.Config.Headers = map[string]string{}
-		}
-		if err := json.Unmarshal([]byte(metaStr), &v.SecretMeta); err != nil {
-			return nil, fmt.Errorf("unmarshal outbound secret_meta for %s: %w", v.ID, err)
 		}
 		v.UsedBy = mergeOutboundRefs(actionRefs[v.ID], exprRefs[v.RuleID])
 		out = append(out, v)
@@ -219,28 +363,16 @@ func (s *Service) ListOutboundRuleIDs() (map[string]struct{}, error) {
 
 // GetOutbound returns a single write-only OutboundWebhookView by ID.
 func (s *Service) GetOutbound(id string) (*OutboundWebhookView, error) {
-	var v OutboundWebhookView
-	var cfgStr, metaStr string
-	err := s.db.QueryRow(`
+	v, err := scanOutboundView(s.db.QueryRow(`
 		SELECT id, name, rule_id, config_json, secret_meta_json, created_at, updated_at
 		FROM outbound_webhooks WHERE id = ?
-	`, id).Scan(&v.ID, &v.Name, &v.RuleID, &cfgStr, &metaStr, &v.CreatedAt, &v.UpdatedAt)
+	`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal([]byte(cfgStr), &v.Config); err != nil {
-		return nil, err
-	}
-	if v.Config.Headers == nil {
-		v.Config.Headers = map[string]string{}
-	}
-	if err := json.Unmarshal([]byte(metaStr), &v.SecretMeta); err != nil {
-		return nil, err
-	}
-	v.UsedBy = []Reference{}
 	if lookup := s.getRefLookup(); lookup != nil {
 		actionRefs, exprRefs, err := lookup.OutboundReferences()
 		if err != nil {
@@ -341,6 +473,7 @@ func (s *Service) CreateOutbound(req OutboundSaveRequest) (*OutboundWebhookView,
 	}
 
 	s.registerOutboundPlaintext(ptBytes)
+	s.setOutboundCellularCache(id, ruleID, cfgJSON, ptBytes)
 	return s.GetOutbound(id)
 }
 
@@ -396,6 +529,7 @@ func (s *Service) UpdateOutbound(id string, req OutboundSaveRequest) (*OutboundW
 	}
 
 	s.registerOutboundPlaintext(ptBytes)
+	s.setOutboundCellularCache(id, ruleID, cfgJSON, ptBytes)
 	return s.GetOutbound(id)
 }
 
@@ -422,6 +556,7 @@ func (s *Service) DeleteOutbound(id string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
+	s.deleteOutboundCellularCache(id)
 	return nil
 }
 
@@ -646,6 +781,19 @@ func (s *Service) materializeOutbound(req OutboundSaveRequest, src *DecryptedOut
 
 // --- Inbound Webhooks ---
 
+func scanInboundView(r common.RowScanner) (InboundWebhookView, error) {
+	var v InboundWebhookView
+	var enabledInt int
+	if err := r.Scan(&v.ID, &v.Name, &v.RuleID, &enabledInt, &v.LastTriggeredAt, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		return v, err
+	}
+	v.Enabled = enabledInt != 0
+	v.HasToken = true
+	v.EndpointPath = "/api/webhooks/inbound/" + v.RuleID
+	v.UsedBy = []Reference{}
+	return v, nil
+}
+
 // ListInbound returns all Inbound Webhooks without plaintext Bearer tokens.
 func (s *Service) ListInbound() ([]InboundWebhookView, error) {
 	var refsMap map[string][]Reference
@@ -669,18 +817,12 @@ func (s *Service) ListInbound() ([]InboundWebhookView, error) {
 
 	out := []InboundWebhookView{}
 	for rows.Next() {
-		var v InboundWebhookView
-		var enabledInt int
-		if err := rows.Scan(&v.ID, &v.Name, &v.RuleID, &enabledInt, &v.LastTriggeredAt, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		v, err := scanInboundView(rows)
+		if err != nil {
 			return nil, err
 		}
-		v.Enabled = enabledInt != 0
-		v.HasToken = true
-		v.EndpointPath = "/api/webhooks/inbound/" + v.RuleID
 		if refs := refsMap[v.ID]; refs != nil {
 			v.UsedBy = refs
-		} else {
-			v.UsedBy = []Reference{}
 		}
 		out = append(out, v)
 	}
@@ -689,22 +831,16 @@ func (s *Service) ListInbound() ([]InboundWebhookView, error) {
 
 // GetInbound returns a single token-omitted InboundWebhookView by ID.
 func (s *Service) GetInbound(id string) (*InboundWebhookView, error) {
-	var v InboundWebhookView
-	var enabledInt int
-	err := s.db.QueryRow(`
+	v, err := scanInboundView(s.db.QueryRow(`
 		SELECT id, name, rule_id, enabled, last_triggered_at, created_at, updated_at
 		FROM inbound_webhooks WHERE id = ?
-	`, id).Scan(&v.ID, &v.Name, &v.RuleID, &enabledInt, &v.LastTriggeredAt, &v.CreatedAt, &v.UpdatedAt)
+	`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	v.Enabled = enabledInt != 0
-	v.HasToken = true
-	v.EndpointPath = "/api/webhooks/inbound/" + v.RuleID
-	v.UsedBy = []Reference{}
 	if lookup := s.getRefLookup(); lookup != nil {
 		refsMap, err := lookup.InboundReferences()
 		if err != nil {
@@ -912,12 +1048,12 @@ func (s *Service) HandleInboundTrigger(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 	default:
 		w.Header().Set("Allow", "GET, POST, PUT, PATCH, DELETE")
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		common.WriteJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 
 	if len(r.URL.RawQuery) > MaxInboundQueryBytes {
-		writeJSONError(w, http.StatusRequestURITooLong, "query string exceeds 8 KiB limit")
+		common.WriteJSONError(w, http.StatusRequestURITooLong, "query string exceeds 8 KiB limit")
 		return
 	}
 
@@ -938,12 +1074,12 @@ func (s *Service) HandleInboundTrigger(w http.ResponseWriter, r *http.Request) {
 	}
 	match := subtle.ConstantTimeCompare([]byte(providedToken), []byte(expectedToken)) == 1
 	if !hasBearer || rec == nil || !match {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		common.WriteJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	if !rec.enabled {
-		writeJSONError(w, http.StatusForbidden, "inbound webhook is disabled")
+		common.WriteJSONError(w, http.StatusForbidden, "inbound webhook is disabled")
 		return
 	}
 
@@ -952,10 +1088,10 @@ func (s *Service) HandleInboundTrigger(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds 64 KiB limit")
+			common.WriteJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds 64 KiB limit")
 			return
 		}
-		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+		common.WriteJSONError(w, http.StatusBadRequest, "failed to read request body")
 		return
 	}
 
@@ -995,7 +1131,7 @@ func (s *Service) HandleInboundTrigger(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	common.WriteJSON(w, http.StatusAccepted, map[string]any{
 		"ok":       true,
 		"event_id": eventID,
 	})
@@ -1116,19 +1252,7 @@ func generateBearerToken() (string, error) {
 }
 
 func applySecretField(existing string, input *SecretInput) string {
-	if input == nil {
-		return existing
-	}
-	switch input.Mode {
-	case "", ModeInherit:
-		return existing
-	case ModeReplace:
-		return input.Value
-	case ModeClear:
-		return ""
-	default:
-		return existing
-	}
+	return common.ApplySecretField(existing, input)
 }
 
 func mergeOutboundRefs(actionRefs, exprRefs []Reference) []Reference {

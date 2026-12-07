@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/redact"
 )
 
@@ -1006,7 +1007,7 @@ func sha256Hex(b []byte) string {
 }
 
 func posixSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return common.PosixQuote(s)
 }
 
 func parsePOSIXSingleQuoted(s string) (string, bool) {

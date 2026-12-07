@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/monitors"
 	"zero-mudi7/dashboard/internal/rules/dsl"
 	"zero-mudi7/dashboard/internal/webhooks"
@@ -129,18 +131,150 @@ type ExecutionStats struct {
 	Skipped     int `json:"skipped"`
 }
 
+type exprCacheKey struct {
+	kind          string
+	triggerSource string
+	expression    string
+}
+
+type compiledExpr struct {
+	ast             dsl.Node
+	diag            *dsl.Diagnostic
+	isDNF           bool
+	refsCellular    bool
+	refsESIM        bool
+	refsSlot2SIM    bool
+	outboundRuleIDs []string
+	monitorRuleIDs  []string
+	hasProbes       bool
+}
+
+// CompiledRule pairs a persisted Rule with its pre-parsed AST and static reference metadata.
+type CompiledRule struct {
+	Rule            Rule
+	AST             dsl.Node
+	Diag            *dsl.Diagnostic
+	RefsCellular    bool
+	RefsESIM        bool
+	RefsSlot2SIM    bool
+	OutboundRuleIDs []string
+	MonitorRuleIDs  []string
+	HasProbes       bool
+}
+
 // Store handles SQLite persistence for automation rules and non-content audit logs.
 type Store struct {
 	db *sql.DB
+
+	cacheMu          sync.RWMutex
+	exprCache        map[exprCacheKey]*compiledExpr
+	actionsCache     map[string][]ActionConfig
+	cachedRules      []CompiledRule
+	cachedValid      bool
+	cachedChanges    int64
+	cachedDataVer    int64
 }
 
 // NewStore creates a rules Store.
 func NewStore(db *sql.DB) *Store {
-	return &Store{db: db}
+	return &Store{
+		db:           db,
+		exprCache:    make(map[exprCacheKey]*compiledExpr),
+		actionsCache: make(map[string][]ActionConfig),
+	}
 }
 
-// ListRules returns all rules ordered by priority ASC, created_at ASC.
-func (s *Store) ListRules() ([]Rule, error) {
+func (s *Store) invalidateRuleListCache() {
+	s.cacheMu.Lock()
+	s.cachedValid = false
+	s.cacheMu.Unlock()
+}
+
+func (s *Store) dbVersionStamp() (changes int64, dataVer int64, ok bool) {
+	if err := s.db.QueryRow(`SELECT total_changes()`).Scan(&changes); err != nil {
+		return 0, 0, false
+	}
+	if err := s.db.QueryRow(`PRAGMA data_version`).Scan(&dataVer); err != nil {
+		return 0, 0, false
+	}
+	return changes, dataVer, true
+}
+
+func (s *Store) compileExpr(kind, triggerSource, expression string) *compiledExpr {
+	key := exprCacheKey{kind: kind, triggerSource: triggerSource, expression: expression}
+	s.cacheMu.RLock()
+	if ce, ok := s.exprCache[key]; ok {
+		s.cacheMu.RUnlock()
+		return ce
+	}
+	s.cacheMu.RUnlock()
+
+	ce := &compiledExpr{}
+	ast, diag := dsl.ParseForContext(expression, dsl.ParseContext{
+		Kind:                 kind,
+		TriggerSource:        triggerSource,
+		SkipOutboundIDLookup: true,
+	})
+	ce.ast = ast
+	ce.diag = diag
+	if diag == nil && ast != nil {
+		_, ce.isDNF = dsl.ToDNF(ast)
+		ce.refsCellular = dsl.ReferencesCellular(ast)
+		ce.refsESIM = dsl.ReferencesESIM(ast)
+		ce.refsSlot2SIM = dsl.ReferencesSlot2SIM(ast)
+		ce.outboundRuleIDs = dsl.ReferencedOutboundRuleIDs(ast)
+		ce.monitorRuleIDs = dsl.ReferencedMonitorRuleIDs(ast)
+		ce.hasProbes = len(ce.outboundRuleIDs) > 0
+	} else {
+		ce.outboundRuleIDs = dsl.ExtractOutboundRuleIDsLexical(expression)
+		ce.monitorRuleIDs = dsl.ExtractMonitorRuleIDLiteralsLexical(expression)
+	}
+
+	s.cacheMu.Lock()
+	if len(s.exprCache) > 2048 {
+		s.exprCache = make(map[exprCacheKey]*compiledExpr)
+	}
+	s.exprCache[key] = ce
+	s.cacheMu.Unlock()
+	return ce
+}
+
+func (s *Store) parseActionsCached(actionsJSON string) []ActionConfig {
+	s.cacheMu.RLock()
+	if cached, ok := s.actionsCache[actionsJSON]; ok {
+		s.cacheMu.RUnlock()
+		return cached
+	}
+	s.cacheMu.RUnlock()
+
+	var actions []ActionConfig
+	_ = json.Unmarshal([]byte(actionsJSON), &actions)
+	if actions == nil {
+		actions = []ActionConfig{}
+	}
+	s.cacheMu.Lock()
+	if len(s.actionsCache) > 2048 {
+		s.actionsCache = make(map[string][]ActionConfig)
+	}
+	s.actionsCache[actionsJSON] = actions
+	s.cacheMu.Unlock()
+	return actions
+}
+
+// ListCompiledRules returns all rules with pre-parsed ASTs and reference metadata,
+// serving directly from memory when SQLite reports no intervening writes.
+func (s *Store) ListCompiledRules() ([]CompiledRule, error) {
+	changes, dataVer, hasStamp := s.dbVersionStamp()
+	if hasStamp {
+		s.cacheMu.RLock()
+		if s.cachedValid && s.cachedChanges == changes && s.cachedDataVer == dataVer {
+			out := s.cachedRules
+			s.cacheMu.RUnlock()
+			return out, nil
+		}
+		s.cacheMu.RUnlock()
+	}
+
 	rows, err := s.db.Query(`
 		SELECT id, name, enabled, priority, kind, trigger_source, inbound_webhook_id, network_monitor_id,
 		       schedule_preset, cron_expression, expression, stop_on_match,
@@ -154,19 +288,63 @@ func (s *Store) ListRules() ([]Rule, error) {
 	}
 	defer func() { _ = rows.Close() }()
 
-	out := []Rule{}
+	out := []CompiledRule{}
 	for rows.Next() {
-		r, err := scanRule(rows)
+		cr, err := s.scanCompiledRule(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out = append(out, cr)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if hasStamp {
+		s.cacheMu.Lock()
+		s.cachedRules = out
+		s.cachedChanges = changes
+		s.cachedDataVer = dataVer
+		s.cachedValid = true
+		s.cacheMu.Unlock()
+	}
+	return out, nil
 }
 
-// GetRule fetches a single rule by ID.
-func (s *Store) GetRule(id string) (*Rule, error) {
+// OverviewRuleCounts returns total, enabled, triggered, and scheduled rule counts via one SQL query.
+func (s *Store) OverviewRuleCounts() (total, enabled, triggered, scheduled int, err error) {
+	var enN, schN sql.NullInt64
+	err = s.db.QueryRow(`
+		SELECT COUNT(*),
+		       COALESCE(SUM(CASE WHEN enabled != 0 THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN kind = 'schedule' THEN 1 ELSE 0 END), 0)
+		FROM automation_rules
+	`).Scan(&total, &enN, &schN)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	enabled = int(enN.Int64)
+	scheduled = int(schN.Int64)
+	triggered = total - scheduled
+	return total, enabled, triggered, scheduled, nil
+}
+
+// ListRules returns all rules ordered by priority ASC, created_at ASC.
+func (s *Store) ListRules() ([]Rule, error) {
+	compiled, err := s.ListCompiledRules()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Rule, len(compiled))
+	for i := range compiled {
+		r := compiled[i].Rule
+		r.Actions = append([]ActionConfig(nil), r.Actions...)
+		out[i] = r
+	}
+	return out, nil
+}
+
+// GetCompiledRule fetches a single compiled rule by ID.
+func (s *Store) GetCompiledRule(id string) (*CompiledRule, error) {
 	row := s.db.QueryRow(`
 		SELECT id, name, enabled, priority, kind, trigger_source, inbound_webhook_id, network_monitor_id,
 		       schedule_preset, cron_expression, expression, stop_on_match,
@@ -174,13 +352,24 @@ func (s *Store) GetRule(id string) (*Rule, error) {
 		       created_at, updated_at
 		FROM automation_rules WHERE id = ?
 	`, id)
-	r, err := scanRule(row)
+	cr, err := s.scanCompiledRule(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrRuleNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	return &cr, nil
+}
+
+// GetRule fetches a single rule by ID.
+func (s *Store) GetRule(id string) (*Rule, error) {
+	cr, err := s.GetCompiledRule(id)
+	if err != nil {
+		return nil, err
+	}
+	r := cr.Rule
+	r.Actions = append([]ActionConfig(nil), r.Actions...)
 	return &r, nil
 }
 
@@ -406,6 +595,7 @@ func (s *Store) SaveRuleWithOutboundIDs(id string, in Rule, outboundRuleIDs map[
 	if err != nil {
 		return nil, err
 	}
+	s.invalidateRuleListCache()
 	return s.GetRule(id)
 }
 
@@ -419,6 +609,7 @@ func (s *Store) DeleteRule(id string) error {
 	if n == 0 {
 		return ErrRuleNotFound
 	}
+	s.invalidateRuleListCache()
 	return nil
 }
 
@@ -435,20 +626,26 @@ func (s *Store) ReorderRules(orderedIDs []string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateRuleListCache()
+	return nil
 }
 
 // OutboundReferences implements webhooks.RefLookup returning action refs keyed by outbound webhook UUID
 // and expression refs keyed by outbound webhook rule_id.
 func (s *Store) OutboundReferences() (map[string][]webhooks.Reference, map[string][]webhooks.Reference, error) {
-	allRules, err := s.ListRules()
+	allRules, err := s.ListCompiledRules()
 	if err != nil {
 		return nil, nil, err
 	}
 	actionRefs := make(map[string][]webhooks.Reference)
 	exprRefs := make(map[string][]webhooks.Reference)
 
-	for _, r := range allRules {
+	for i := range allRules {
+		cr := &allRules[i]
+		r := &cr.Rule
 		seenAction := make(map[string]struct{})
 		for _, a := range r.Actions {
 			if a.Type == "webhook" {
@@ -471,18 +668,7 @@ func (s *Store) OutboundReferences() (map[string][]webhooks.Reference, map[strin
 			}
 		}
 
-		ast, diag := dsl.ParseForContext(r.Expression, dsl.ParseContext{
-			Kind:                 r.Kind,
-			TriggerSource:        r.TriggerSource,
-			SkipOutboundIDLookup: true,
-		})
-		var rids []string
-		if diag == nil && ast != nil {
-			rids = dsl.ReferencedOutboundRuleIDs(ast)
-		} else {
-			rids = dsl.ExtractOutboundRuleIDsLexical(r.Expression)
-		}
-		for _, rid := range rids {
+		for _, rid := range cr.OutboundRuleIDs {
 			exprRefs[rid] = append(exprRefs[rid], webhooks.Reference{
 				Kind:  "automation_rule",
 				Usage: "expression",
@@ -496,12 +682,13 @@ func (s *Store) OutboundReferences() (map[string][]webhooks.Reference, map[strin
 
 // InboundReferences implements webhooks.RefLookup returning trigger refs keyed by inbound webhook UUID.
 func (s *Store) InboundReferences() (map[string][]webhooks.Reference, error) {
-	allRules, err := s.ListRules()
+	allRules, err := s.ListCompiledRules()
 	if err != nil {
 		return nil, err
 	}
 	refs := make(map[string][]webhooks.Reference)
-	for _, r := range allRules {
+	for i := range allRules {
+		r := &allRules[i].Rule
 		if r.Kind == dsl.KindTrigger && r.TriggerSource == dsl.TriggerSourceInboundWebhook && r.InboundWebhookID != "" {
 			refs[r.InboundWebhookID] = append(refs[r.InboundWebhookID], webhooks.Reference{
 				Kind:  "automation_rule",
@@ -517,13 +704,15 @@ func (s *Store) InboundReferences() (map[string][]webhooks.Reference, error) {
 // MonitorReferences implements monitors.RefLookup returning trigger binding refs keyed by monitor UUID
 // and expression literal refs keyed by monitor rule_id.
 func (s *Store) MonitorReferences() (map[string][]monitors.Reference, map[string][]monitors.Reference, error) {
-	allRules, err := s.ListRules()
+	allRules, err := s.ListCompiledRules()
 	if err != nil {
 		return nil, nil, err
 	}
 	bindingRefs := make(map[string][]monitors.Reference)
 	exprRefs := make(map[string][]monitors.Reference)
-	for _, r := range allRules {
+	for i := range allRules {
+		cr := &allRules[i]
+		r := &cr.Rule
 		if r.Kind == dsl.KindTrigger && r.TriggerSource == dsl.TriggerSourceNetworkMonitor && r.NetworkMonitorID != "" {
 			bindingRefs[r.NetworkMonitorID] = append(bindingRefs[r.NetworkMonitorID], monitors.Reference{
 				Kind:  "automation_rule",
@@ -532,18 +721,7 @@ func (s *Store) MonitorReferences() (map[string][]monitors.Reference, map[string
 				Name:  r.Name,
 			})
 		}
-		ast, diag := dsl.ParseForContext(r.Expression, dsl.ParseContext{
-			Kind:                 r.Kind,
-			TriggerSource:        r.TriggerSource,
-			SkipOutboundIDLookup: true,
-		})
-		var rids []string
-		if diag == nil && ast != nil {
-			rids = dsl.ReferencedMonitorRuleIDs(ast)
-		} else {
-			rids = dsl.ExtractMonitorRuleIDLiteralsLexical(r.Expression)
-		}
-		for _, rid := range rids {
+		for _, rid := range cr.MonitorRuleIDs {
 			exprRefs[rid] = append(exprRefs[rid], monitors.Reference{
 				Kind:  "automation_rule",
 				Usage: "expression",
@@ -695,11 +873,7 @@ func (s *Store) nextPriority() int {
 	return 1
 }
 
-type rowScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanRule(r rowScanner) (Rule, error) {
+func (s *Store) scanCompiledRule(r common.RowScanner) (CompiledRule, error) {
 	var rule Rule
 	var enInt, stopInt int
 	var actionsJSON string
@@ -710,7 +884,7 @@ func scanRule(r rowScanner) (Rule, error) {
 		&rule.CreatedAt, &rule.UpdatedAt,
 	)
 	if err != nil {
-		return rule, err
+		return CompiledRule{}, err
 	}
 	if rule.Kind == "" {
 		rule.Kind = dsl.KindTrigger
@@ -720,21 +894,26 @@ func scanRule(r rowScanner) (Rule, error) {
 	}
 	rule.Enabled = enInt != 0
 	rule.StopOnMatch = stopInt != 0
-	_ = json.Unmarshal([]byte(actionsJSON), &rule.Actions)
-	if rule.Actions == nil {
-		rule.Actions = []ActionConfig{}
-	}
-	if ast, diag := dsl.ParseForContext(rule.Expression, dsl.ParseContext{
-		Kind:                 rule.Kind,
-		TriggerSource:        rule.TriggerSource,
-		SkipOutboundIDLookup: true,
-	}); diag == nil {
+	rule.Actions = s.parseActionsCached(actionsJSON)
+
+	ce := s.compileExpr(rule.Kind, rule.TriggerSource, rule.Expression)
+	if ce.diag == nil {
 		rule.ExpressionValid = true
-		_, rule.IsDNF = dsl.ToDNF(ast)
+		rule.IsDNF = ce.isDNF
 	} else {
 		rule.ExpressionValid = false
 		rule.IsDNF = false
-		rule.ExpressionError = diag.Message
+		rule.ExpressionError = ce.diag.Message
 	}
-	return rule, nil
+	return CompiledRule{
+		Rule:            rule,
+		AST:             ce.ast,
+		Diag:            ce.diag,
+		RefsCellular:    ce.refsCellular,
+		RefsESIM:        ce.refsESIM,
+		RefsSlot2SIM:    ce.refsSlot2SIM,
+		OutboundRuleIDs: ce.outboundRuleIDs,
+		MonitorRuleIDs:  ce.monitorRuleIDs,
+		HasProbes:       ce.hasProbes,
+	}, nil
 }

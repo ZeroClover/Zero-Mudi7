@@ -13,10 +13,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"zero-mudi7/dashboard/internal/common"
 )
 
 const (
@@ -135,92 +136,24 @@ func (c *Connector) RunHTTPProbe(ctx context.Context, req HTTPProbeRequest) HTTP
 		return HTTPProbeResult{}
 	}
 
-	mc := c.acquireActiveConn()
-	if mc == nil {
-		return HTTPProbeResult{}
-	}
-
 	sshDeadline := c.probeSSHDeadline
 	if sshDeadline <= 0 {
 		sshDeadline = DefaultProbeSSHDeadline
-	}
-	closeGrace := c.probeCloseGrace
-	if closeGrace <= 0 {
-		closeGrace = DefaultProbeCloseGrace
 	}
 	execCmd := c.probeExecCmd
 	if execCmd == "" {
 		execCmd = defaultRouterProbeCmd
 	}
 
-	probeDeadline := time.Now().Add(sshDeadline)
-	probeCtx, cancel := context.WithDeadline(ctx, probeDeadline)
-	defer cancel()
-
-	var (
-		sessMu          sync.Mutex
-		activeSess      *ssh.Session
-		cancelRequested bool
-	)
-
-	triggerAsyncCancel := func() {
-		sessMu.Lock()
-		cancelRequested = true
-		s := activeSess
-		sessMu.Unlock()
-		if s != nil {
-			go func(sess *ssh.Session) {
-				_ = sess.Signal(ssh.SIGTERM)
-				_ = sess.Close()
-			}(s)
-		}
-	}
-
-	doneCh := make(chan HTTPProbeResult, 1)
-	go func() {
-		defer mc.release()
-		res := HTTPProbeResult{}
-		defer func() {
-			doneCh <- res
-		}()
-
-		if mc.client == nil {
-			return
-		}
-		sess, err := mc.client.NewSession()
-		if err != nil {
-			return
-		}
-
-		sessMu.Lock()
-		alreadyCanceled := cancelRequested
-		if !alreadyCanceled {
-			activeSess = sess
-		}
-		sessMu.Unlock()
-
-		if alreadyCanceled {
-			go func(s *ssh.Session) { _ = s.Close() }(sess)
-			return
-		}
-
-		defer func() {
-			sessMu.Lock()
-			if activeSess == sess {
-				activeSess = nil
-			}
-			sessMu.Unlock()
-			_ = sess.Close()
-		}()
-
+	res, _ := runBoundedProbeSession(c, ctx, sshDeadline, false, func(sess *ssh.Session) (HTTPProbeResult, error) {
 		sess.Stdin = strings.NewReader(curlCfg)
 		sess.Stderr = io.Discard
 		stdoutPipe, err := sess.StdoutPipe()
 		if err != nil {
-			return
+			return HTTPProbeResult{}, nil
 		}
 		if err := sess.Start(execCmd); err != nil {
-			return
+			return HTTPProbeResult{}, nil
 		}
 
 		br := bufio.NewReaderSize(stdoutPipe, 4096)
@@ -228,14 +161,14 @@ func (c *Connector) RunHTTPProbe(ctx context.Context, req HTTPProbeRequest) HTTP
 		if hdrErr != nil || status <= 0 {
 			_ = sess.Signal(ssh.SIGTERM)
 			_ = sess.Close()
-			return
+			return HTTPProbeResult{}, nil
 		}
 
 		body, capReached, bodyErr := ReadProbeBody(br, contentEncoding)
 		if bodyErr != nil {
 			_ = sess.Signal(ssh.SIGTERM)
 			_ = sess.Close()
-			return
+			return HTTPProbeResult{}, nil
 		}
 
 		if capReached {
@@ -243,63 +176,15 @@ func (c *Connector) RunHTTPProbe(ctx context.Context, req HTTPProbeRequest) HTTP
 			// so remote curl receives SIGPIPE and cancels upstream transfers promptly.
 			_ = sess.Signal(ssh.SIGTERM)
 			_ = sess.Close()
-			res = HTTPProbeResult{StatusCode: status, Body: body}
-			return
+			return HTTPProbeResult{StatusCode: status, Body: body}, nil
 		}
 
 		if waitErr := sess.Wait(); waitErr == nil && status > 0 {
-			res = HTTPProbeResult{StatusCode: status, Body: body}
+			return HTTPProbeResult{StatusCode: status, Body: body}, nil
 		}
-	}()
-
-	epID := mc.endpointID
-	select {
-	case res := <-doneCh:
-		return res
-	case <-probeCtx.Done():
-		triggerAsyncCancel()
-
-		// Probe's own SSH deadline expired while parent context is still active:
-		// wait closeGrace for clean exit, then forceClose dead SSH transport and fail over asynchronously.
-		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			timer := time.NewTimer(closeGrace)
-			select {
-			case <-doneCh:
-				timer.Stop()
-				return HTTPProbeResult{}
-			case <-timer.C:
-			}
-			mc.forceClose()
-			c.markEndpointUnhealthy(epID, probeCtx.Err())
-			if !c.closed.Load() {
-				go func() {
-					failCtx, failCancel := context.WithTimeout(context.Background(), c.cfg.DialTimeout)
-					defer failCancel()
-					c.failoverFrom(failCtx, epID)
-				}()
-			}
-			return HTTPProbeResult{}
-		}
-
-		// External parent cancellation: keep healthy shared SSH transport intact,
-		// return {0, ""} immediately, and watch this specific mc until probeDeadline + closeGrace
-		// so a blackholed transport (even if already retired) is still force-closed with zero leaked goroutines.
-		remaining := time.Until(probeDeadline) + closeGrace
-		if remaining < closeGrace {
-			remaining = closeGrace
-		}
-		go func(m *managedConn, wait time.Duration) {
-			timer := time.NewTimer(wait)
-			defer timer.Stop()
-			select {
-			case <-doneCh:
-				return
-			case <-timer.C:
-				m.forceClose()
-			}
-		}(mc, remaining)
-		return HTTPProbeResult{}
-	}
+		return HTTPProbeResult{}, nil
+	})
+	return res
 }
 
 type headerKV struct {
@@ -439,25 +324,7 @@ func buildCurlProbeConfig(req HTTPProbeRequest) (string, error) {
 }
 
 func curlConfigEscape(s string) string {
-	var sb strings.Builder
-	sb.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			sb.WriteString(`\\`)
-		case '"':
-			sb.WriteString(`\"`)
-		case '\t':
-			sb.WriteString(`\t`)
-		case '\n':
-			sb.WriteString(`\n`)
-		case '\r':
-			sb.WriteString(`\r`)
-		default:
-			sb.WriteByte(s[i])
-		}
-	}
-	return sb.String()
+	return common.CurlConfigEscape(s)
 }
 
 // parseHTTPResponseHeaders reads leading HTTP response header blocks strictly in a forward single pass,

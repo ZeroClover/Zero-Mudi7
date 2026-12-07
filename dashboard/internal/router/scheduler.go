@@ -2,17 +2,13 @@ package router
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
 
+	"zero-mudi7/dashboard/internal/common"
 	"zero-mudi7/dashboard/internal/events"
 )
-
-func bytesUnmarshal(b []byte, dst any) error {
-	return json.Unmarshal(b, dst)
-}
 
 // Scheduler serializes gl_modem AT and mutating cellular calls via modemATMutex and runs
 // adaptive fast-tier ubus + slow-tier AT telemetry polling loops.
@@ -227,14 +223,5 @@ func (s *Scheduler) slowLoop(ctx context.Context) {
 }
 
 func shellSingleQuote(s string) string {
-	return "'" + replaceAll(s, "'", `'\''`) + "'"
-}
-
-func replaceAll(s, old, new string) string {
-	for i := 0; i < len(s); i++ {
-		if i+len(old) <= len(s) && s[i:i+len(old)] == old {
-			return s[:i] + new + replaceAll(s[i+len(old):], old, new)
-		}
-	}
-	return s
+	return common.PosixQuote(s)
 }

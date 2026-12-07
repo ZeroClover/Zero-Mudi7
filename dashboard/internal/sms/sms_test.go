@@ -214,6 +214,32 @@ func (f *fakeSpoolRouter) handleExec(cmd string, stdin []byte) ([]byte, uint32) 
 		}
 		return []byte(sb.String()), 0
 
+	case strings.Contains(cmd, "===SMS_BATCH_FILE==="):
+		var out bytes.Buffer
+		for _, line := range strings.Split(strings.TrimSpace(string(stdin)), "\n") {
+			target := strings.TrimSpace(line)
+			if target == "" {
+				continue
+			}
+			rel := strings.TrimPrefix(target, spoolRoot+"/")
+			data, ok := f.files[rel]
+			if !ok {
+				out.WriteString("===SMS_BATCH_FILE=== " + target + " -1\n")
+				continue
+			}
+			payload := data
+			if f.truncateFile == rel && len(data) > 2 {
+				f.truncateFile = ""
+				payload = data[:len(data)-2]
+			} else if f.truncateNext.Swap(false) && len(data) > 2 {
+				payload = data[:len(data)-2]
+			}
+			out.WriteString("===SMS_BATCH_FILE=== " + target + " " + strconv.Itoa(len(payload)) + "\n")
+			out.Write(payload)
+			out.WriteByte('\n')
+		}
+		return out.Bytes(), 0
+
 	case strings.HasPrefix(cmd, "cat "):
 		target := strings.Trim(strings.TrimPrefix(cmd, "cat "), "'")
 		rel := strings.TrimPrefix(target, spoolRoot+"/")

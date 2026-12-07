@@ -2,15 +2,18 @@ import { useState } from "react";
 import { ArrowLeftRight, Cpu, RefreshCw, ShieldAlert, Signal } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { formatSwitchState } from "@/lib/format";
+import { refreshLiveInitialState, useLiveSelector } from "@/lib/liveStore";
 import { MaskedValue } from "@/components/MaskedValue";
 import { SignalChart, type SignalSample } from "@/components/SignalChart";
+import { AlertBanner } from "@/components/ui/alert-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Select } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { RouterPoolStatus } from "./RouterSettingsPage";
+
+const EMPTY_SAMPLES: SignalSample[] = [];
 
 export interface CellComponent {
   ca: number;
@@ -167,15 +170,9 @@ function computeClientNR(hex: string, bits: number): { gnb: string; cell: string
   }
 }
 
-export function CellularPage({
-  snapshot,
-  poolStatus,
-  onRefresh,
-}: {
-  snapshot: CellularSnapshot | null;
-  poolStatus: RouterPoolStatus | null;
-  onRefresh: () => void;
-}) {
+export function CellularPage() {
+  const snapshot = useLiveSelector((s) => s.cellularSnap);
+  const poolStatus = useLiveSelector((s) => s.poolStatus);
   const [gnbBits, setGnbBits] = useState(24);
   const [refreshing, setRefreshing] = useState(false);
   const [actionError, setActionError] = useState("");
@@ -196,7 +193,7 @@ export function CellularPage({
     setActionError("");
     try {
       await apiFetch("/api/cellular/refresh", { method: "POST" });
-      onRefresh();
+      void refreshLiveInitialState();
     } catch (e) {
       setActionError(e instanceof Error ? e.message : "Refresh failed");
     } finally {
@@ -219,7 +216,7 @@ export function CellularPage({
         body: JSON.stringify({ target_slot: switchTarget, pin_priority: pinPriority, confirmed: true }),
       });
       setSwitchModalOpen(false);
-      onRefresh();
+      void refreshLiveInitialState();
     } catch (e) {
       setActionError(e instanceof Error ? e.message : "Switch SIM failed");
     } finally {
@@ -241,7 +238,7 @@ export function CellularPage({
         body: JSON.stringify({ slot: 2, type: targetSlotType, confirmed: true }),
       });
       setSlotTypeModalOpen(false);
-      onRefresh();
+      void refreshLiveInitialState();
     } catch (e) {
       setActionError(e instanceof Error ? e.message : "Slot type change failed");
     } finally {
@@ -274,17 +271,14 @@ export function CellularPage({
       </div>
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
-        <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-800 dark:border-blue-500/40 dark:bg-blue-950/30 dark:text-blue-200">
+        <AlertBanner variant="info">
           Slot Transition State: <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
-        </div>
+        </AlertBanner>
       )}
 
       {actionError && (
-        <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-950/30 dark:text-red-300">
-          <ShieldAlert className="h-4 w-4 shrink-0" />
-          <span>{actionError}</span>
-        </div>
+        <AlertBanner icon={<ShieldAlert className="h-4 w-4 shrink-0" />}>{actionError}</AlertBanner>
       )}
 
       {/* Dual-SIM DSDS Cards */}
@@ -658,8 +652,8 @@ export function CellularPage({
 
       {/* Signal History Charts */}
       <div className="grid gap-4 md:grid-cols-2">
-        <SignalChart samples={snapshot?.signal_history?.[1] || []} title="Slot 1 Radio History" />
-        <SignalChart samples={snapshot?.signal_history?.[2] || []} title="Slot 2 Radio History" />
+        <SignalChart samples={snapshot?.signal_history?.[1] || EMPTY_SAMPLES} title="Slot 1 Radio History" />
+        <SignalChart samples={snapshot?.signal_history?.[2] || EMPTY_SAMPLES} title="Slot 2 Radio History" />
       </div>
 
       {/* Confirm Manual SIM Switch */}
@@ -671,9 +665,9 @@ export function CellularPage({
       >
         <div className="space-y-4 text-xs">
           {targetSlotSnap && !targetSlotSnap.registered && (
-            <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-amber-800 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200">
+            <AlertBanner variant="warning" className="rounded-md p-3">
               Warning: Slot {switchTarget} does not appear registered (ICCID empty or status {targetSlotSnap.sim_status}). Switching may time out.
-            </div>
+            </AlertBanner>
           )}
 
           {snapshot?.failover?.enable_switch && (

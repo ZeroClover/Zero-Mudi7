@@ -162,22 +162,28 @@ func (ev EventValues) lookup(key string) (string, bool) {
 
 // TemplateReferencesCellular reports whether a template string references any {{cellular.*}} placeholder.
 func TemplateReferencesCellular(tmpl string) bool {
-	for _, m := range rePlaceholder.FindAllStringSubmatch(tmpl, -1) {
-		if len(m) == 2 && strings.HasPrefix(m[1], "cellular.") {
+	if !strings.Contains(tmpl, "cellular.") {
+		return false
+	}
+	for _, tok := range rePlaceholder.FindAllString(tmpl, -1) {
+		if strings.HasPrefix(placeholderKey(tok), "cellular.") {
 			return true
 		}
 	}
 	return false
 }
 
+func placeholderKey(tok string) string {
+	return strings.TrimSpace(tok[2 : len(tok)-2])
+}
+
 // RenderPlainTemplate interpolates context-scoped placeholders as plain UTF-8 text (e.g. for send_sms).
 func RenderPlainTemplate(tmpl string, ev EventValues) string {
+	if !strings.Contains(tmpl, "{{") {
+		return tmpl
+	}
 	return rePlaceholder.ReplaceAllStringFunc(tmpl, func(tok string) string {
-		m := rePlaceholder.FindStringSubmatch(tok)
-		if len(m) != 2 {
-			return tok
-		}
-		if val, ok := ev.lookup(m[1]); ok {
+		if val, ok := ev.lookup(placeholderKey(tok)); ok {
 			return val
 		}
 		return ""
@@ -187,6 +193,9 @@ func RenderPlainTemplate(tmpl string, ev EventValues) string {
 // RenderWebhookURL injects {{secret.token}} raw while applying url.PathEscape before '?'
 // (encoding spaces as %20 and '#' as %23) and url.QueryEscape after '?' for untrusted placeholders.
 func RenderWebhookURL(rawURL, secretToken string, ev EventValues) string {
+	if !strings.Contains(rawURL, "{{") {
+		return rawURL
+	}
 	qIdx := strings.IndexByte(rawURL, '?')
 	pathPart := rawURL
 	queryPart := ""
@@ -196,15 +205,15 @@ func RenderWebhookURL(rawURL, secretToken string, ev EventValues) string {
 	}
 
 	renderSegment := func(seg string, escapeFn func(string) string) string {
+		if !strings.Contains(seg, "{{") {
+			return seg
+		}
 		return rePlaceholder.ReplaceAllStringFunc(seg, func(tok string) string {
-			m := rePlaceholder.FindStringSubmatch(tok)
-			if len(m) != 2 {
-				return tok
-			}
-			if m[1] == "secret.token" {
+			key := placeholderKey(tok)
+			if key == "secret.token" {
 				return secretToken
 			}
-			if val, ok := ev.lookup(m[1]); ok {
+			if val, ok := ev.lookup(key); ok {
 				return escapeFn(val)
 			}
 			return ""
@@ -218,6 +227,69 @@ func RenderWebhookURL(rawURL, secretToken string, ev EventValues) string {
 	return out
 }
 
+func buildTriggerPayload(tt string, ev EventValues, clean func(string) string, overrideBody *string, bodyTrunc *bool, overrideQuery *string) (string, string, map[string]any) {
+	switch tt {
+	case TriggerTypeInboundWebhook:
+		body, query := clean(ev.WebhookBody), clean(ev.WebhookQuery)
+		if overrideBody != nil {
+			body = *overrideBody
+		}
+		if overrideQuery != nil {
+			query = *overrideQuery
+		}
+		obj := map[string]any{
+			"rule_id":      clean(ev.WebhookRuleID),
+			"name":         clean(ev.WebhookName),
+			"method":       clean(ev.WebhookMethod),
+			"body":         body,
+			"query":        query,
+			"content_type": clean(ev.WebhookContentType),
+		}
+		if bodyTrunc != nil {
+			obj["body_truncated"] = *bodyTrunc
+		}
+		return "webhook_received", "webhook", obj
+	case TriggerTypeSchedule:
+		return "schedule_triggered", "schedule", map[string]any{
+			"cron":     clean(ev.ScheduleCron),
+			"fired_at": clean(ev.ScheduleFiredAt),
+		}
+	case TriggerTypeNetworkMonitor:
+		return "network_monitor_event", "monitor", map[string]any{
+			"rule_id":              clean(ev.MonitorRuleID),
+			"name":                 clean(ev.MonitorName),
+			"status":               clean(ev.MonitorStatus),
+			"prev_status":          clean(ev.MonitorPrevStatus),
+			"reason":               clean(ev.MonitorReason),
+			"slot":                 ev.MonitorSlot,
+			"interface":            clean(ev.MonitorInterface),
+			"consecutive_failures": ev.MonitorConsecutiveFailures,
+			"failed_count":         ev.MonitorFailedCount,
+			"passed_count":         ev.MonitorPassedCount,
+			"latency_ms":           ev.MonitorLatencyMS,
+			"packet_loss_pct":      ev.MonitorPacketLossPct,
+		}
+	default:
+		body := clean(ev.SMSBody)
+		if overrideBody != nil {
+			body = *overrideBody
+		}
+		obj := map[string]any{
+			"id":         clean(ev.SMSID),
+			"slot":       ev.SMSSlot,
+			"sim_name":   clean(ev.SMSSimName),
+			"sender":     clean(ev.SMSSender),
+			"sender_toa": clean(ev.SMSSenderTOA),
+			"body":       body,
+			"timestamp":  clean(ev.SMSTimestamp),
+		}
+		if bodyTrunc != nil && *bodyTrunc {
+			obj["body_truncated"] = true
+		}
+		return "sms_received", "sms", obj
+	}
+}
+
 // RenderWebhookBody renders a JSON-safe payload body for outbound webhook ACTIONS,
 // emitting a trigger-appropriate structured default JSON body when bodyTemplate is omitted.
 func RenderWebhookBody(bodyTemplate string, ev EventValues) string {
@@ -226,71 +298,12 @@ func RenderWebhookBody(bodyTemplate string, ev EventValues) string {
 		if matches == nil {
 			matches = []string{}
 		}
-		cellularObj := map[string]any{
-			"active_slot": ev.CellularActiveSlot,
-			"rat":         ev.CellularRAT,
-		}
-		var payload map[string]any
-		switch ev.effectiveTriggerType() {
-		case TriggerTypeInboundWebhook:
-			payload = map[string]any{
-				"event": "webhook_received",
-				"webhook": map[string]any{
-					"rule_id":      ev.WebhookRuleID,
-					"name":         ev.WebhookName,
-					"method":       ev.WebhookMethod,
-					"body":         ev.WebhookBody,
-					"query":        ev.WebhookQuery,
-					"content_type": ev.WebhookContentType,
-				},
-				"cellular": cellularObj,
-				"matches":  matches,
-			}
-		case TriggerTypeSchedule:
-			payload = map[string]any{
-				"event": "schedule_triggered",
-				"schedule": map[string]any{
-					"cron":     ev.ScheduleCron,
-					"fired_at": ev.ScheduleFiredAt,
-				},
-				"cellular": cellularObj,
-				"matches":  matches,
-			}
-		case TriggerTypeNetworkMonitor:
-			payload = map[string]any{
-				"event": "network_monitor_event",
-				"monitor": map[string]any{
-					"rule_id":              ev.MonitorRuleID,
-					"name":                 ev.MonitorName,
-					"status":               ev.MonitorStatus,
-					"prev_status":          ev.MonitorPrevStatus,
-					"reason":               ev.MonitorReason,
-					"slot":                 ev.MonitorSlot,
-					"interface":            ev.MonitorInterface,
-					"consecutive_failures": ev.MonitorConsecutiveFailures,
-					"failed_count":         ev.MonitorFailedCount,
-					"passed_count":         ev.MonitorPassedCount,
-					"latency_ms":           ev.MonitorLatencyMS,
-					"packet_loss_pct":      ev.MonitorPacketLossPct,
-				},
-				"cellular": cellularObj,
-				"matches":  matches,
-			}
-		default:
-			payload = map[string]any{
-				"event": "sms_received",
-				"sms": map[string]any{
-					"id":         ev.SMSID,
-					"slot":       ev.SMSSlot,
-					"sim_name":   ev.SMSSimName,
-					"sender":     ev.SMSSender,
-					"sender_toa": ev.SMSSenderTOA,
-					"body":       ev.SMSBody,
-					"timestamp":  ev.SMSTimestamp,
-				},
-				"cellular": cellularObj,
-				"matches":  matches,
-			}
+		eventName, sectionKey, sectionObj := buildTriggerPayload(ev.effectiveTriggerType(), ev, func(s string) string { return s }, nil, nil, nil)
+		payload := map[string]any{
+			"event":    eventName,
+			sectionKey: sectionObj,
+			"cellular": map[string]any{"active_slot": ev.CellularActiveSlot, "rat": ev.CellularRAT},
+			"matches":  matches,
 		}
 		b, _ := json.Marshal(payload)
 		return string(b)
@@ -309,12 +322,11 @@ func RenderProbeBody(bodyTemplate string, ev EventValues) string {
 }
 
 func renderJSONTemplate(bodyTemplate string, ev EventValues) string {
+	if !strings.Contains(bodyTemplate, "{{") {
+		return bodyTemplate
+	}
 	return rePlaceholder.ReplaceAllStringFunc(bodyTemplate, func(tok string) string {
-		m := rePlaceholder.FindStringSubmatch(tok)
-		if len(m) != 2 {
-			return tok
-		}
-		val, ok := ev.lookup(m[1])
+		val, ok := ev.lookup(placeholderKey(tok))
 		if !ok {
 			return ""
 		}

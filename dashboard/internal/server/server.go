@@ -1,10 +1,13 @@
 package server
 
 import (
+	"compress/gzip"
+	"io"
 	"io/fs"
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 
 	"zero-mudi7/dashboard/internal/auth"
 	"zero-mudi7/dashboard/internal/events"
@@ -65,11 +68,96 @@ func New(h Handlers) (http.Handler, error) {
 	}
 	root.Handle("/", spaHandler(distFS))
 
-	return root, nil
+	return gzipMiddleware(root), nil
+}
+
+var gzipPool = sync.Pool{
+	New: func() any {
+		gw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return gw
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gw          *gzip.Writer
+	wroteHeader bool
+	compressing bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	ct := g.Header().Get("Content-Type")
+	if code == http.StatusNoContent || code == http.StatusNotModified ||
+		strings.HasPrefix(ct, "text/event-stream") ||
+		g.Header().Get("Content-Encoding") != "" {
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	g.compressing = true
+	g.Header().Del("Content-Length")
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Add("Vary", "Accept-Encoding")
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		if g.Header().Get("Content-Type") == "" {
+			g.Header().Set("Content-Type", http.DetectContentType(p))
+		}
+		g.WriteHeader(http.StatusOK)
+	}
+	if !g.compressing {
+		return g.ResponseWriter.Write(p)
+	}
+	if g.gw == nil {
+		g.gw = gzipPool.Get().(*gzip.Writer)
+		g.gw.Reset(g.ResponseWriter)
+	}
+	return g.gw.Write(p)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.gw != nil {
+		_ = g.gw.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (g *gzipResponseWriter) Close() {
+	if g.gw != nil {
+		_ = g.gw.Close()
+		g.gw.Reset(io.Discard)
+		gzipPool.Put(g.gw)
+		g.gw = nil
+	}
+}
+
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead || r.URL.Path == "/api/events" || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		grw := &gzipResponseWriter{ResponseWriter: w}
+		defer grw.Close()
+		next.ServeHTTP(grw, r)
+	})
 }
 
 func spaHandler(distFS fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(distFS))
+	indexBytes, _ := fs.ReadFile(distFS, "index.html")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			http.NotFound(w, r)
@@ -79,17 +167,25 @@ func spaHandler(distFS fs.FS) http.Handler {
 		if cleaned == "" || cleaned == "." {
 			cleaned = "index.html"
 		}
-		if info, err := fs.Stat(distFS, cleaned); err == nil && !info.IsDir() {
-			fileServer.ServeHTTP(w, r)
-			return
+		if cleaned != "index.html" {
+			if info, err := fs.Stat(distFS, cleaned); err == nil && !info.IsDir() {
+				if strings.HasPrefix(cleaned, "assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				fileServer.ServeHTTP(w, r)
+				return
+			}
 		}
-		// SPA fallback to index.html
-		indexBytes, err := fs.ReadFile(distFS, "index.html")
-		if err != nil {
-			http.Error(w, "frontend unavailable", http.StatusInternalServerError)
-			return
+		if len(indexBytes) == 0 {
+			var err error
+			indexBytes, err = fs.ReadFile(distFS, "index.html")
+			if err != nil {
+				http.Error(w, "frontend unavailable", http.StatusInternalServerError)
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(indexBytes)
 	})
