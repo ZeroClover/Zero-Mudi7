@@ -166,6 +166,9 @@ func startMockUbusSSHServer(t *testing.T, handler func(cmd string) (string, uint
 							if r.WantReply {
 								_ = r.Reply(true, nil)
 							}
+							if strings.Contains(p.Cmd, "cat >") {
+								_, _ = io.ReadAll(ch)
+							}
 							out, code := handler(p.Cmd)
 							if out != "" {
 								_, _ = ch.Write([]byte(out))
@@ -605,7 +608,7 @@ func TestRuleEditPreservesPriorityDebugLogsAndCellularUnavailableGuard(t *testin
 		StopOnMatch: true,
 		Expression:  `sms.slot eq 1`,
 		Actions: []ActionConfig{
-			{typeOrDefault("webhook"), "", "", "", "", false, "", "", "", "", 0, []string{whFail.ID, whOK.ID}},
+			{Type: typeOrDefault("webhook"), WebhookIDs: []string{whFail.ID, whOK.ID}},
 		},
 	})
 	if err != nil {

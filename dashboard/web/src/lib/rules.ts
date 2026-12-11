@@ -37,10 +37,12 @@ export interface DiagnosticError {
 }
 
 export interface ActionConfig {
-  type: "exec_shell" | "send_sms" | "switch_sim" | "webhook";
+  type: "exec_shell" | "send_sms" | "delay" | "reconnect_data" | "switch_sim" | "webhook";
   recipient?: string;
   slot_mode?: string;
   template?: string;
+  wait_for_sent?: boolean;
+  delay_seconds?: number;
   switch_target?: string;
   pin_priority?: boolean;
   target?: string;

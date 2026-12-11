@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -76,6 +77,7 @@ type fakeSpoolRouter struct {
 	failStage    atomic.Bool
 	dropOnStage  atomic.Bool
 	failSweep    atomic.Bool
+	onWaitProbe  func(basename string)
 	cmds         []string
 }
 
@@ -200,6 +202,33 @@ func (f *fakeSpoolRouter) handleExec(cmd string, stdin []byte) ([]byte, uint32) 
 			delete(f.files, rel)
 		}
 		return nil, 0
+
+	case strings.Contains(cmd, "echo sent; elif [ -f "):
+		// Extract basename from '/etc/spool/sms/sent/<base>'
+		marker := spoolRoot + "/sent/"
+		idx := strings.Index(cmd, marker)
+		if idx >= 0 {
+			rest := cmd[idx+len(marker):]
+			if end := strings.IndexByte(rest, '\''); end >= 0 {
+				base := rest[:end]
+				if f.onWaitProbe != nil {
+					f.onWaitProbe(base)
+				}
+				switch {
+				case f.files["sent/"+base] != nil:
+					return []byte("sent\n"), 0
+				case f.files["failed/"+base] != nil:
+					return []byte("failed\n"), 0
+				case f.files["checked/"+base] != nil:
+					return []byte("checked\n"), 0
+				case f.files["outgoing/"+base] != nil:
+					return []byte("outgoing\n"), 0
+				default:
+					return []byte("missing\n"), 0
+				}
+			}
+		}
+		return []byte("missing\n"), 0
 
 	case strings.Contains(cmd, "===CLOCK==="):
 		var sb strings.Builder
@@ -1283,5 +1312,121 @@ func TestSyncerIgnoresConcatenatedLockTempAndInFlightSpoolFiles(t *testing.T) {
 	fake.mu.Unlock()
 	if code, body := callDelete("ghost-after"); code != http.StatusOK || body["deleted_spool"] != false {
 		t.Fatalf("expected 200 with deleted_spool=false when deleting leftover ghost afterward, got %d %v", code, body)
+	}
+}
+
+func TestSenderWaitForDelivery(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.InitVault(dir, "wait-delivery-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.Open(dir, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
+	fake := newFakeSpoolRouter("2026-12-11 10:00:00 +0800")
+	host, port := fake.startSSH(t)
+
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, err := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.DefaultConnectorConfig(5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewStore(sqlDB)
+	sender := NewSender(store, conn, nil, broker, red, nil)
+	sender.SetDeliveryWaitConfig(10*time.Millisecond, 250*time.Millisecond)
+
+	// 1. outgoing -> checked -> sent updates DB status to "sent"
+	msgSent, err := sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550101234", Body: "BAYDATA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probes := 0
+	fake.mu.Lock()
+	fake.onWaitProbe = func(base string) {
+		if base != msgSent.SpoolBasename {
+			return
+		}
+		probes++
+		if probes == 2 {
+			raw := fake.files["outgoing/"+base]
+			delete(fake.files, "outgoing/"+base)
+			fake.files["checked/"+base] = raw
+		} else if probes == 3 {
+			raw := fake.files["checked/"+base]
+			delete(fake.files, "checked/"+base)
+			fake.files["sent/"+base] = raw
+		}
+	}
+	fake.mu.Unlock()
+
+	if err := sender.WaitForDelivery(context.Background(), msgSent.ID, msgSent.SpoolBasename, 0); err != nil {
+		t.Fatalf("expected sent delivery confirmation, got err=%v", err)
+	}
+	gotSent, err := store.Get(msgSent.ID)
+	if err != nil || gotSent.Status != "sent" || gotSent.SpoolDir != "sent" {
+		t.Fatalf("expected DB updated to sent/sent, got err=%v msg=%+v", err, gotSent)
+	}
+
+	// 2. outgoing -> failed returns ErrOutboundDeliveryFailed and updates DB status to "failed"
+	msgFail, err := sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550101234", Body: "BAYDATA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failProbes := 0
+	fake.mu.Lock()
+	fake.onWaitProbe = func(base string) {
+		if base != msgFail.SpoolBasename {
+			return
+		}
+		failProbes++
+		if failProbes == 2 {
+			raw := fake.files["outgoing/"+base]
+			delete(fake.files, "outgoing/"+base)
+			fake.files["failed/"+base] = raw
+		}
+	}
+	fake.mu.Unlock()
+
+	err = sender.WaitForDelivery(context.Background(), msgFail.ID, msgFail.SpoolBasename, 0)
+	if !errors.Is(err, ErrOutboundDeliveryFailed) {
+		t.Fatalf("expected ErrOutboundDeliveryFailed, got %v", err)
+	}
+	gotFail, err := store.Get(msgFail.ID)
+	if err != nil || gotFail.Status != "failed" || gotFail.SpoolDir != "failed" {
+		t.Fatalf("expected DB updated to failed/failed, got err=%v msg=%+v", err, gotFail)
+	}
+
+	// 3. Stuck in outgoing/ past deadline returns ErrOutboundDeliveryTimeout
+	msgTimeout, err := sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550101234", Body: "BAYDATA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	fake.onWaitProbe = nil
+	fake.mu.Unlock()
+
+	err = sender.WaitForDelivery(context.Background(), msgTimeout.ID, msgTimeout.SpoolBasename, 60*time.Millisecond)
+	if !errors.Is(err, ErrOutboundDeliveryTimeout) {
+		t.Fatalf("expected ErrOutboundDeliveryTimeout, got %v", err)
 	}
 }

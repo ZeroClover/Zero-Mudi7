@@ -56,3 +56,14 @@ The system SHALL display current Failover configuration (`enable_switch` and `sl
 #### Scenario: Manual switch with priority pinning updates primary slot order
 - **WHEN** automatic Failover is enabled with `slot_priority = [2, 1]` and the user confirms switching to `Slot 1` with priority pinning selected
 - **THEN** the system updates `slot_priority` to `[1, 2]`, dispatches `cellular.modem set_feature_config` (`failover.current_sim = 1`) if not already switched by priority update, and verifies `Slot 1` becomes the active data slot
+
+### Requirement: Active-Slot Cellular Data Session Reconnect
+The system SHALL allow manually reconnecting the active cellular 3GPP/QMAP PDU data session on the active SIM slot (`POST /api/cellular/reconnect` and a confirmation-gated **Reconnect Data Session** control on the active SIM card of `/`) without switching SIM slots, modifying `slot_map.json` failover configuration, or detaching radio registration (`AT+CFUN`). When an optional `slot` is provided and does not match the router's live `current_sim_slot`, the system SHALL reject the request with HTTP `409 Conflict` without mutating router state. When confirmed on the active slot, the system SHALL dispatch a detached router-side atomic `modem.disconnect` → wait `cm_get_dial_runtime_status` `phase == 0` (`IDLE`) → trap-guaranteed `modem.set_connect` sequence, enter the connector reconnect grace window (`kind = "reconnect_data"`), require an observed session transition (`epoch`, `dial_start_sec`, interface `uptime` reset, or disconnected/down phase) before confirming `cm_get_status = 7` with an assigned IPv4/IPv6 address, clear cached QoS so `PollSlowQoS` refreshes `5QI`/`QCI`/`AMBR` on the new session, emit `SwitchLifecycleEvent` notifications so Network Monitors pause and anchor `post_switch_grace_sec`, and record a `manual_control` audit entry (`action_type = "reconnect_data"`).
+
+#### Scenario: Confirm active-slot data session reconnect refreshes PDU session without switching SIMs
+- **WHEN** `Slot 2` holds the active cellular data session and the user confirms **Reconnect Data Session** on `Slot 2`
+- **THEN** `POST /api/cellular/reconnect` returns HTTP `202 Accepted`, the router tears down and re-dials the QMAP PDU session on `Slot 2` without touching `Slot 1` or `failover.current_sim`, the grace window waits for a fresh session transition and L3 IP readiness, cached QoS is refreshed on the new session, and a `manual_control` `reconnect_data` audit entry is recorded
+
+#### Scenario: Reconnect targeting an inactive SIM slot rejected without disrupting active data
+- **WHEN** `Slot 2` holds active data and a caller submits `POST /api/cellular/reconnect` with `{"slot": 1, "confirmed": true}`
+- **THEN** the system returns HTTP `409 Conflict` without disconnecting `Slot 2`

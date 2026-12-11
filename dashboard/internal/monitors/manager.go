@@ -99,9 +99,10 @@ type Manager struct {
 	dispatchQueue  []string // ordered monitor IDs with pendingEvent != nil
 	dispatchNotify chan struct{}
 	onMonitorEvent func(ctx context.Context, ev MonitorEvent)
-	started        bool
-	activeSwitches int
-	runRoundFn     func(ctx context.Context, mon Monitor) BatchExecution
+	started          bool
+	activeSwitches   int
+	activeRecoveries int
+	runRoundFn       func(ctx context.Context, mon Monitor) BatchExecution
 }
 
 // NewManager constructs a Monitor Manager backed by Store, Connector/BatchRunner, Cellular Collector, and Broker.
@@ -334,7 +335,8 @@ func (m *Manager) resetRuntimeForConfigChangeLocked(rt *monitorRuntime, prevCfg,
 		nextCfg.Config.Executor == ExecutorRouterCellular &&
 		((rt.awaitingBearerForGrace && now.Before(rt.bearerWaitUntil)) ||
 			(!rt.graceUntil.IsZero() && now.Before(rt.graceUntil)) ||
-			rt.pausedReason == PausedSwitching)
+			rt.pausedReason == PausedSwitching ||
+			rt.pausedReason == PausedCellularRecovery)
 
 	if !keepSwitchProtection {
 		rt.pausedReason = ""
@@ -397,6 +399,17 @@ func (m *Manager) ExecuteMonitorRound(ctx context.Context, monID string) {
 		}
 		rt.graceUntil = time.Time{}
 		rt.pausedReason = ""
+	}
+	if m.activeRecoveries > 0 && rt.config.Config.Executor == ExecutorRouterCellular {
+		if rt.pausedReason != PausedCellularRecovery {
+			resetRuntimeStatsLocked(rt)
+			rt.pausedReason = PausedCellularRecovery
+			rt.awaitingBearerForGrace = false
+			rt.bearerWaitUntil = time.Time{}
+			rt.graceUntil = time.Time{}
+		}
+		m.mu.Unlock()
+		return
 	}
 	// If awaiting bearer IP readiness and deadline has not passed, promote to Phase B if snapshot is ready.
 	if rt.awaitingBearerForGrace {
@@ -608,6 +621,55 @@ func (m *Manager) HandleSwitchLifecycle(ev cellular.SwitchLifecycleEvent) {
 	m.publishMonitorUpdated("switch_"+ev.Phase, "")
 }
 
+// BeginCellularRecovery temporarily pauses router_cellular monitors and resets accumulating failure streaks
+// while a multi-step automation rule (e.g. wait_for_sent + delay + reconnect_data) is executing recovery.
+// The returned release function is idempotent and preserves any Switching or PostSwitchGrace state entered meanwhile.
+func (m *Manager) BeginCellularRecovery() func() {
+	m.mu.Lock()
+	m.activeRecoveries++
+	changed := false
+	for _, rt := range m.runtimes {
+		if !rt.config.Enabled || rt.config.Config.Executor != ExecutorRouterCellular {
+			continue
+		}
+		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace && rt.pausedReason != PausedCellularRecovery {
+			resetRuntimeStatsLocked(rt)
+			rt.pausedReason = PausedCellularRecovery
+			rt.awaitingBearerForGrace = false
+			rt.bearerWaitUntil = time.Time{}
+			rt.graceUntil = time.Time{}
+			changed = true
+		}
+	}
+	m.mu.Unlock()
+	if changed {
+		m.publishMonitorUpdated("recovery_started", "")
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.activeRecoveries > 0 {
+				m.activeRecoveries--
+			}
+			released := false
+			if m.activeRecoveries == 0 && m.activeSwitches == 0 {
+				for _, rt := range m.runtimes {
+					if rt.config.Enabled && rt.pausedReason == PausedCellularRecovery {
+						rt.pausedReason = ""
+						released = true
+					}
+				}
+			}
+			m.mu.Unlock()
+			if released {
+				m.publishMonitorUpdated("recovery_ended", "")
+			}
+		})
+	}
+}
+
 func (m *Manager) applyRoundOutcomeLocked(rt *monitorRuntime, startEpoch uint64, exec BatchExecution, now time.Time) bool {
 	if !rt.config.Enabled || rt.configEpoch != startEpoch {
 		return false
@@ -620,7 +682,7 @@ func (m *Manager) applyRoundOutcomeLocked(rt *monitorRuntime, startEpoch uint64,
 			rt.graceUntil = time.Time{}
 			rt.pausedReason = ""
 		}
-		if !rt.awaitingBearerForGrace && rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace {
+		if !rt.awaitingBearerForGrace && rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace && rt.pausedReason != PausedCellularRecovery {
 			rt.pausedReason = exec.PausedReason
 		}
 		rt.lastCheckedAt = now
@@ -631,6 +693,19 @@ func (m *Manager) applyRoundOutcomeLocked(rt *monitorRuntime, startEpoch uint64,
 	if m.activeSwitches > 0 || (m.cell != nil && m.cell.SwitchState() == router.SwitchReconnecting) {
 		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace {
 			m.enterSwitchStartedLocked(rt)
+		}
+		rt.lastCheckedAt = now
+		return true
+	}
+
+	// Guard against rounds finishing while a multi-step cellular recovery workflow is paused ahead of reconnect/switch.
+	if m.activeRecoveries > 0 && rt.config.Config.Executor == ExecutorRouterCellular {
+		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace && rt.pausedReason != PausedCellularRecovery {
+			resetRuntimeStatsLocked(rt)
+			rt.pausedReason = PausedCellularRecovery
+			rt.awaitingBearerForGrace = false
+			rt.bearerWaitUntil = time.Time{}
+			rt.graceUntil = time.Time{}
 		}
 		rt.lastCheckedAt = now
 		return true

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowLeftRight, Cpu, RefreshCw, ShieldAlert, Signal } from "lucide-react";
+import { ArrowLeftRight, Cpu, RefreshCw, RotateCw, ShieldAlert, Signal } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { formatSwitchState, switchStateBannerVariant } from "@/lib/format";
 import { refreshLiveInitialState, useLiveSelector } from "@/lib/liveStore";
@@ -183,6 +183,11 @@ export function CellularPage() {
   const [pinPriority, setPinPriority] = useState(false);
   const [switching, setSwitching] = useState(false);
 
+  // Reconnect active data session modal
+  const [reconnectModalOpen, setReconnectModalOpen] = useState(false);
+  const [reconnectSlot, setReconnectSlot] = useState<1 | 2>(1);
+  const [reconnecting, setReconnecting] = useState(false);
+
   // Slot 2 eSIM mode toggle modal
   const [slotTypeModalOpen, setSlotTypeModalOpen] = useState(false);
   const [targetSlotType, setTargetSlotType] = useState<0 | 1>(1);
@@ -221,6 +226,28 @@ export function CellularPage() {
       setActionError(e instanceof Error ? e.message : "Switch SIM failed");
     } finally {
       setSwitching(false);
+    }
+  };
+
+  const openReconnectModal = (slot: 1 | 2) => {
+    setReconnectSlot(slot);
+    setReconnectModalOpen(true);
+  };
+
+  const confirmReconnect = async () => {
+    setReconnecting(true);
+    setActionError("");
+    try {
+      await apiFetch("/api/cellular/reconnect", {
+        method: "POST",
+        body: JSON.stringify({ slot: reconnectSlot, confirmed: true }),
+      });
+      setReconnectModalOpen(false);
+      void refreshLiveInitialState();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : "Reconnect data session failed");
+    } finally {
+      setReconnecting(false);
     }
   };
 
@@ -272,7 +299,10 @@ export function CellularPage() {
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
         <AlertBanner variant={switchStateBannerVariant(poolStatus.switch_status.state)}>
-          Slot Transition State: <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
+          {poolStatus.switch_status.kind === "reconnect_data"
+            ? "Data Reconnect State:"
+            : "Slot Transition State:"}{" "}
+          <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
         </AlertBanner>
       )}
@@ -350,7 +380,17 @@ export function CellularPage() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
-                  {!sl.active_data && (
+                  {sl.active_data ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={poolStatus?.switch_status?.state === "reconnecting_after_switch"}
+                      onClick={() => openReconnectModal(slotNum)}
+                    >
+                      <RotateCw className="h-3.5 w-3.5" />
+                      Reconnect Data Session
+                    </Button>
+                  ) : (
                     <Button size="sm" variant="secondary" onClick={() => openSwitchModal(slotNum)}>
                       <ArrowLeftRight className="h-3.5 w-3.5" />
                       Switch Active Data to Slot {sl.slot}
@@ -690,6 +730,29 @@ export function CellularPage() {
             </Button>
             <Button onClick={confirmSwitch} disabled={switching}>
               {switching ? "Switching..." : `Confirm Switch to Slot ${switchTarget}`}
+            </Button>
+          </div>
+        </div>
+      </Dialog>
+
+      {/* Confirm Reconnect Cellular Data Session */}
+      <Dialog
+        open={reconnectModalOpen}
+        onOpenChange={setReconnectModalOpen}
+        title={`Reconnect Cellular Data Session on SIM Slot ${reconnectSlot}`}
+        description="Tears down and re-establishes the active 3GPP/QMAP PDU data session on this slot without switching SIM slots or detaching radio registration."
+      >
+        <div className="space-y-4 text-xs">
+          <p className="text-slate-700 dark:text-slate-300">
+            Active WAN traffic on <strong>SIM Slot {reconnectSlot}</strong> will pause briefly (typically 4–8 seconds)
+            while the modem disconnects and re-dials a fresh PDU session.
+          </p>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setReconnectModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button onClick={confirmReconnect} disabled={reconnecting}>
+              {reconnecting ? "Reconnecting..." : `Confirm Reconnect Slot ${reconnectSlot}`}
             </Button>
           </div>
         </div>

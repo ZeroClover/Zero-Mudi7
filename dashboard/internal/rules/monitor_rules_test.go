@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -528,5 +529,387 @@ func TestNetworkMonitorShellRunnerVarsAndStoreMonitorReferences(t *testing.T) {
 	}
 	if len(exprRefs["broken_mon"]) != 1 || exprRefs["broken_mon"][0].ID != rBroken.ID {
 		t.Fatalf("expected lexical fallback expr ref for broken_mon -> rBroken, got %+v", exprRefs)
+	}
+}
+
+func TestSMSWaitForSentDelayReconnectWorkflowAndMonitorRecoveryPause(t *testing.T) {
+	dir := t.TempDir()
+	vault, _ := crypto.InitVault(dir, "baydata-workflow-test")
+	sqlDB, _ := db.Open(dir, vault)
+	defer func() { _ = sqlDB.Close() }()
+
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+
+	var (
+		mu              sync.Mutex
+		activeSlot      = 2
+		deliveryOutcome = "sent" // "sent" | "failed"
+		deliveryProbes  = 0
+		reconnectCount  = 0
+		verifyPolls     = 0
+		rtEpoch         = int64(39)
+		rtDialStart     = int64(1000)
+		ifaceUp         = true
+		ifaceUptime     = int64(1200)
+	)
+
+	h, p := startMockUbusSSHServer(t, func(cmd string) (string, uint32) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case strings.Contains(cmd, "mkdir -p /etc/spool/sms/.staging") || strings.HasPrefix(cmd, "mv "):
+			return "", 0
+		case strings.Contains(cmd, "echo sent; elif [ -f "):
+			deliveryProbes++
+			if deliveryProbes == 1 {
+				return "checked\n", 0
+			}
+			return deliveryOutcome + "\n", 0
+		case strings.Contains(cmd, "nohup sh -c") && strings.Contains(cmd, `"func\":\"disconnect\"`):
+			reconnectCount++
+			verifyPolls = 0
+			return "", 0
+		case strings.Contains(cmd, "===RT1==="):
+			return fmt.Sprintf(
+				"===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":%d}]}\n"+
+					"===IF===\n{\"up\":%t,\"uptime\":%d,\"ipv4-address\":[{\"address\":\"10.0.0.10\",\"mask\":29}]}\n"+
+					"===RT1===\n{\"exists\":true,\"phase\":0,\"active_req_type\":0,\"epoch\":10,\"dial_start_sec\":0}\n"+
+					"===RT2===\n{\"exists\":true,\"phase\":7,\"active_req_type\":0,\"epoch\":%d,\"dial_start_sec\":%d}\n",
+				activeSlot, ifaceUp, ifaceUptime, rtEpoch, rtDialStart,
+			), 0
+		case strings.Contains(cmd, "===RT==="):
+			verifyPolls++
+			if verifyPolls == 1 {
+				return fmt.Sprintf(
+					"===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":%d}]}\n"+
+						"===CM===\n{\"cms\":[{\"slot\":%d,\"status\":8}]}\n"+
+						"===RT===\n{\"exists\":true,\"phase\":0,\"active_req_type\":0,\"epoch\":%d,\"dial_start_sec\":%d}\n"+
+						"===IF===\n{\"up\":false,\"uptime\":0,\"ipv4-address\":[],\"ipv6-address\":[]}\n",
+					activeSlot, activeSlot, rtEpoch+1, rtDialStart,
+				), 0
+			}
+			rtEpoch += 2
+			rtDialStart += 30
+			ifaceUp = true
+			ifaceUptime = 2
+			return fmt.Sprintf(
+				"===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":%d}]}\n"+
+					"===CM===\n{\"cms\":[{\"slot\":%d,\"status\":7}]}\n"+
+					"===RT===\n{\"exists\":true,\"phase\":7,\"active_req_type\":0,\"epoch\":%d,\"dial_start_sec\":%d}\n"+
+					"===IF===\n{\"up\":true,\"uptime\":2,\"ipv4-address\":[{\"address\":\"10.0.0.22\",\"mask\":29}],\"ipv6-address\":[]}\n",
+				activeSlot, activeSlot, rtEpoch, rtDialStart,
+			), 0
+		case strings.Contains(cmd, "===MODEM_INFO==="):
+			cm1, cm2 := 8, 7
+			if activeSlot == 1 {
+				cm1, cm2 = 7, 8
+			}
+			return fmt.Sprintf(`
+===MODEM_INFO===
+{"modems":[{"bus":"cpu","name":"RG650V","version":"V1","standby_type":1,"slot_support_esim":[2]}]}
+===MODEM_STATUS===
+{"modems":[{"bus":"cpu","slot_switch_enable":false,"current_sim_slot":%d}]}
+===SIM_STATUS===
+{"sims":[{"slot":1,"iccid":"89010000000000000001","carrier":"CMHK","name":"SIM1","status":7,"type":0,"technology":5},{"slot":2,"iccid":"89010000000000000002","carrier":"CMHK","name":"SIM2","status":7,"type":0,"technology":5}]}
+===SIM_INFO===
+{"sims":[{"slot":1,"iccid":"89010000000000000001","imsi":"001","mcc":"454","mnc":"12","phone_number":"+15550100001"},{"slot":2,"iccid":"89010000000000000002","imsi":"002","mcc":"454","mnc":"12","phone_number":"+15550100002"}]}
+===CM_1===
+{"cms":[{"slot":1,"status":%d}]}
+===CM_2===
+{"cms":[{"slot":2,"status":%d}]}
+===NET_INFO===
+{"networks":[{"slot":"%d","bus":"cpu","network_mode":"NR5G","network_interface":"modem_cpu"}]}
+===IFACE_MODEM===
+{"up":true,"uptime":%d,"l3_device":"rmnet_data1","proto":"rmnet","ipv4-address":[{"address":"10.0.0.22","mask":29}],"ipv6-address":[],"route":[{"target":"0.0.0.0","mask":0,"nexthop":"10.0.0.1"}],"dns-server":["10.0.0.1"]}
+===FAILOVER===
+{"result":{"failover_interval":300,"enable_switch":false,"esim2_enable":false,"slot_type":[{"type":0,"slot":1},{"type":0,"slot":2}],"current_sim":%d,"slot_priority":[1,2]}}
+`, activeSlot, cm1, cm2, activeSlot, ifaceUptime, activeSlot), 0
+		}
+		return "", 0
+	})
+
+	cfg := router.DefaultConnectorConfig(5)
+	cfg.SwitchPollInterval = 15 * time.Millisecond
+	cfg.SwitchCompletedHold = 50 * time.Millisecond
+	conn, err := router.NewConnector(sqlDB, credSvc, broker, red, logger, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: h, Port: p, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: cred.ID, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
+	col := cellular.NewCollector(conn, sched, broker, red)
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	monStore := monitors.NewStore(sqlDB)
+	monEnabled := true
+	intervalSec := 10
+	failThresh := 3
+	recoverThresh := 2
+	graceSec := 15
+	icmpTimeout := 2
+	icmpCount := 1
+	mon, err := monStore.Create(monitors.SaveRequest{
+		Name:               "Cellular WAN",
+		RuleID:             "cell_wan",
+		Enabled:            &monEnabled,
+		Executor:           monitors.ExecutorRouterCellular,
+		Policy:             monitors.PolicyAnyPass,
+		IntervalSec:        &intervalSec,
+		FailThreshold:      &failThresh,
+		RecoverThreshold:   &recoverThresh,
+		PostSwitchGraceSec: &graceSec,
+		Probes: []monitors.ProbeInput{
+			{Type: monitors.ProbeTypeICMP, Target: "1.1.1.1", TimeoutSec: &icmpTimeout, Count: &icmpCount},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	monMgr := monitors.NewManager(monStore, conn, col, broker, red, logger)
+	if err := monMgr.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	col.AddSwitchLifecycleListener(monMgr.HandleSwitchLifecycle)
+
+	smsStore := sms.NewStore(sqlDB)
+	sender := sms.NewSender(smsStore, conn, col, broker, red, nil)
+	sender.SetDeliveryWaitConfig(10*time.Millisecond, 200*time.Millisecond)
+
+	ruleStore := NewStore(sqlDB)
+	whSvc := webhooks.NewService(sqlDB, vault, red)
+	engine := NewEngine(ruleStore, smsStore, credSvc, whSvc, conn, col, sender, NewShellRunner(conn, credSvc), broker, red, logger)
+	engine.SetMonitorLookup(monMgr)
+
+	var observedPausedDuringDelay string
+	var observedDelayDur time.Duration
+	engine.SetSleepFunc(func(_ context.Context, d time.Duration) error {
+		observedDelayDur = d
+		if view, err := monMgr.GetView(mon.ID); err == nil && view != nil {
+			observedPausedDuringDelay = view.Runtime.PausedReason
+		}
+		return nil
+	})
+
+	ruleHandler := NewHandler(ruleStore, engine, whSvc, nil)
+	ruleHandler.SetMonitorLookup(monMgr)
+	mux := http.NewServeMux()
+	ruleHandler.Register(mux)
+
+	// 1. Validation checks via HTTP POST /api/rules
+	badDelay := httptest.NewRecorder()
+	mux.ServeHTTP(badDelay, httptest.NewRequest(http.MethodPost, "/api/rules", strings.NewReader(`{
+		"name":"Bad Delay","enabled":true,"kind":"trigger","trigger_source":"inbound_sms",
+		"expression":"sms.body contains \"quota\"",
+		"actions":[{"type":"delay","delay_seconds":0}]
+	}`)))
+	if badDelay.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for delay_seconds=0, got %d %s", badDelay.Code, badDelay.Body.String())
+	}
+
+	badDelayMax := httptest.NewRecorder()
+	mux.ServeHTTP(badDelayMax, httptest.NewRequest(http.MethodPost, "/api/rules", strings.NewReader(`{
+		"name":"Bad Delay Max","enabled":true,"kind":"trigger","trigger_source":"inbound_sms",
+		"expression":"sms.body contains \"quota\"",
+		"actions":[{"type":"delay","delay_seconds":301}]
+	}`)))
+	if badDelayMax.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for delay_seconds=301, got %d %s", badDelayMax.Code, badDelayMax.Body.String())
+	}
+
+	badReconnectSlot := httptest.NewRecorder()
+	mux.ServeHTTP(badReconnectSlot, httptest.NewRequest(http.MethodPost, "/api/rules", strings.NewReader(`{
+		"name":"Bad Reconnect Slot","enabled":true,"kind":"schedule","schedule_preset":"hourly",
+		"expression":"true",
+		"actions":[{"type":"reconnect_data","slot_mode":"same_as_incoming"}]
+	}`)))
+	if badReconnectSlot.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting same_as_incoming reconnect_data on schedule rule, got %d %s", badReconnectSlot.Code, badReconnectSlot.Body.String())
+	}
+
+	// Create valid BAYDATA recovery rule via HTTP
+	createRec := httptest.NewRecorder()
+	mux.ServeHTTP(createRec, httptest.NewRequest(http.MethodPost, "/api/rules", strings.NewReader(`{
+		"name":"BAYDATA Auto Topup","enabled":true,"kind":"trigger","trigger_source":"inbound_sms",
+		"rate_limit_count":0,
+		"expression":"sms.body contains \"quota\"",
+		"actions":[
+			{"type":"send_sms","recipient":"15550999","slot_mode":"same_as_incoming","template":"BAYDATA","wait_for_sent":true},
+			{"type":"delay","delay_seconds":25},
+			{"type":"reconnect_data","slot_mode":"same_as_incoming"}
+		]
+	}`)))
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating BAYDATA rule, got %d %s", createRec.Code, createRec.Body.String())
+	}
+
+	// 2. Dry-Run previews for active slot (Slot 2) vs standby slot (Slot 1)
+	dryActive := engine.DryRun(context.Background(), DryRunRequest{
+		Kind:          dsl.KindTrigger,
+		TriggerSource: dsl.TriggerSourceInboundSMS,
+		Expression:    `sms.body contains "quota"`,
+		Sample:        &DryRunSample{Sender: "Carrier", Slot: 2, Body: "Your quota is exhausted"},
+		Actions: []ActionConfig{
+			{Type: "send_sms", Recipient: "15550999", SlotMode: "same_as_incoming", Template: "BAYDATA", WaitForSent: true},
+			{Type: "delay", DelaySeconds: 25},
+			{Type: "reconnect_data", SlotMode: "same_as_incoming"},
+		},
+	})
+	if !dryActive.Valid || !dryActive.Matched || len(dryActive.ActionPreviews) != 3 {
+		t.Fatalf("unexpected dry-run active preview: %+v", dryActive)
+	}
+	if !strings.Contains(dryActive.ActionPreviews[0].Detail, "sent/") ||
+		!strings.Contains(dryActive.ActionPreviews[1].Detail, "25 seconds") ||
+		dryActive.ActionPreviews[2].Status != "ready" {
+		t.Fatalf("unexpected dry-run active action previews: %+v", dryActive.ActionPreviews)
+	}
+
+	dryStandby := engine.DryRun(context.Background(), DryRunRequest{
+		Kind:          dsl.KindTrigger,
+		TriggerSource: dsl.TriggerSourceInboundSMS,
+		Expression:    `sms.body contains "quota"`,
+		Sample:        &DryRunSample{Sender: "Carrier", Slot: 1, Body: "Your quota is exhausted"},
+		Actions:       []ActionConfig{{Type: "reconnect_data", SlotMode: "same_as_incoming"}},
+	})
+	if len(dryStandby.ActionPreviews) != 1 || dryStandby.ActionPreviews[0].Status != "skipped_not_active_slot" {
+		t.Fatalf("expected skipped_not_active_slot preview on standby Slot 1, got %+v", dryStandby.ActionPreviews)
+	}
+
+	// 3. Failed OTA delivery guard first (on fresh monitor): send_sms lands in failed/ -> delay & reconnect_data skipped,
+	//    and monitor PausedCellularRecovery is released back to "" immediately.
+	mu.Lock()
+	deliveryOutcome = "failed"
+	deliveryProbes = 0
+	reconnectCount = 0
+	mu.Unlock()
+	observedDelayDur = 0
+
+	engine.EvaluateInbound(context.Background(), sms.Message{
+		ID: "in-fail-sms", Direction: "inbound", Slot: 2, Sender: "Carrier", Body: "Your quota is exhausted",
+	})
+	if observedDelayDur != 0 {
+		t.Fatalf("expected delay action to be skipped when send_sms failed, got %s", observedDelayDur)
+	}
+	mu.Lock()
+	if reconnectCount != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 reconnect dispatches when send_sms failed, got %d", reconnectCount)
+	}
+	mu.Unlock()
+	if view, err := monMgr.GetView(mon.ID); err != nil || view.Runtime.PausedReason != "" {
+		t.Fatalf("expected monitor recovery pause cleared after failed send_sms, got err=%v reason=%q", err, view.Runtime.PausedReason)
+	}
+	failAudits, err := ruleStore.ListAuditLogs(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotSendFail, gotDelaySkip, gotReconnectSkip bool
+	for _, a := range failAudits {
+		if a.SMSID != "in-fail-sms" {
+			continue
+		}
+		if a.ActionType == "send_sms" && a.Status == "failed" && a.ErrorCode == "send_failed" {
+			gotSendFail = true
+		}
+		if a.ActionType == "delay" && a.Status == "skipped" && a.ErrorCode == "skipped_send_not_confirmed" {
+			gotDelaySkip = true
+		}
+		if a.ActionType == "reconnect_data" && a.Status == "skipped" && a.ErrorCode == "skipped_send_not_confirmed" {
+			gotReconnectSkip = true
+		}
+	}
+	if !gotSendFail || !gotDelaySkip || !gotReconnectSkip {
+		t.Fatalf("expected send_failed + skipped_send_not_confirmed on delay & reconnect_data, got %+v", failAudits)
+	}
+
+	// 4. Happy path: inbound SMS on active Slot 2 -> wait_for_sent + delay(25s) [Monitor paused as cellular_recovery] + reconnect_data [PostSwitchGrace]
+	mu.Lock()
+	deliveryOutcome = "sent"
+	deliveryProbes = 0
+	reconnectCount = 0
+	mu.Unlock()
+	observedDelayDur = 0
+	observedPausedDuringDelay = ""
+
+	engine.EvaluateInbound(context.Background(), sms.Message{
+		ID: "in-happy", Direction: "inbound", Slot: 2, Sender: "Carrier", Body: "Your quota is exhausted",
+	})
+	if observedDelayDur != 25*time.Second {
+		t.Fatalf("expected delay sleep of 25s, got %s", observedDelayDur)
+	}
+	if observedPausedDuringDelay != monitors.PausedCellularRecovery {
+		t.Fatalf("expected router_cellular monitor paused as %q during wait+delay, got %q", monitors.PausedCellularRecovery, observedPausedDuringDelay)
+	}
+	mu.Lock()
+	if reconnectCount != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 reconnect dispatch on happy path, got %d", reconnectCount)
+	}
+	mu.Unlock()
+	if view, err := monMgr.GetView(mon.ID); err != nil || view.Runtime.PausedReason != monitors.PausedPostSwitchGrace {
+		t.Fatalf("expected monitor to enter %q after reconnect_data, got err=%v reason=%q", monitors.PausedPostSwitchGrace, err, view.Runtime.PausedReason)
+	}
+	audits, err := ruleStore.ListAuditLogs(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	happyCount := 0
+	for _, a := range audits {
+		if a.SMSID != "in-happy" {
+			continue
+		}
+		happyCount++
+		if a.Status != "success" {
+			t.Fatalf("expected success for happy-path action %s, got %+v", a.ActionType, a)
+		}
+	}
+	if happyCount != 3 {
+		t.Fatalf("expected 3 happy-path audit rows, got %d", happyCount)
+	}
+
+	// 5. Standby-slot guard: incoming SMS on standby Slot 1 while Slot 2 is active skips reconnect_data
+	mu.Lock()
+	deliveryOutcome = "sent"
+	deliveryProbes = 0
+	reconnectCount = 0
+	mu.Unlock()
+
+	engine.EvaluateInbound(context.Background(), sms.Message{
+		ID: "in-standby", Direction: "inbound", Slot: 1, Sender: "Carrier", Body: "Your quota is exhausted",
+	})
+	mu.Lock()
+	if reconnectCount != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 reconnect dispatches for standby Slot 1 incoming SMS, got %d", reconnectCount)
+	}
+	mu.Unlock()
+	standbyAudits, err := ruleStore.ListAuditLogs(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotNotActiveSkip bool
+	for _, a := range standbyAudits {
+		if a.SMSID == "in-standby" && a.ActionType == "reconnect_data" && a.Status == "skipped" && a.ErrorCode == "skipped_not_active_slot" {
+			gotNotActiveSkip = true
+		}
+	}
+	if !gotNotActiveSkip {
+		t.Fatalf("expected skipped_not_active_slot for standby Slot 1 reconnect_data, got %+v", standbyAudits)
 	}
 }

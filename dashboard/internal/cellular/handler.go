@@ -2,6 +2,7 @@ package cellular
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"sync"
@@ -24,6 +25,7 @@ func (h *Handler) Register(apiMux *http.ServeMux) {
 	apiMux.HandleFunc("GET /api/cellular/snapshot", h.handleSnapshot)
 	apiMux.HandleFunc("POST /api/cellular/refresh", h.handleRefresh)
 	apiMux.HandleFunc("POST /api/cellular/switch-sim", h.handleSwitchSIM)
+	apiMux.HandleFunc("POST /api/cellular/reconnect", h.handleReconnectData)
 	apiMux.HandleFunc("POST /api/cellular/slot-type", h.handleSlotType)
 }
 
@@ -78,6 +80,28 @@ func (h *Handler) handleSwitchSIM(w http.ResponseWriter, r *http.Request) {
 	common.WriteJSON(w, http.StatusAccepted, map[string]any{
 		"ok":          true,
 		"target_slot": req.TargetSlot,
+		"state":       "reconnecting_after_switch",
+	})
+}
+
+func (h *Handler) handleReconnectData(w http.ResponseWriter, r *http.Request) {
+	var req ReconnectDataRequest
+	if err := common.DecodeJSON(w, r, &req, 16*1024); err != nil {
+		common.WriteJSONError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	slot, err := h.collector.ReconnectData(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, ErrSlotNotActive) {
+			common.WriteJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		common.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	common.WriteJSON(w, http.StatusAccepted, map[string]any{
+		"ok":          true,
+		"target_slot": slot,
 		"state":       "reconnecting_after_switch",
 	})
 }

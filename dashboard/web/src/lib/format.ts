@@ -73,6 +73,7 @@ export const formatMonitorPausedReason = makeFormatter(
     telemetry_unavailable: "Modem Telemetry Unavailable",
     switching: "SIM Switch in Progress",
     post_switch_grace: "Post-Switch Grace",
+    cellular_recovery: "Cellular Recovery in Progress",
   },
   "",
 );
@@ -105,6 +106,11 @@ export const formatErrorCode = makeFormatter(
     skipped_stale: "Stale SMS",
     blocked_self_msisdn: "Self MSISDN",
     skipped_target_unregistered: "Target Slot Unregistered",
+    skipped_not_active_slot: "Not Active Data Slot",
+    skipped_send_not_confirmed: "SMS Delivery Unconfirmed",
+    send_timeout: "SMS Send Timed Out",
+    reconnect_failed: "Reconnect Failed",
+    reconnect_timeout: "Reconnect Timed Out",
     nonzero_exit: "Non-Zero Exit",
     timeout: "Timed Out",
   },
@@ -113,6 +119,8 @@ export const formatErrorCode = makeFormatter(
 
 export const formatActionType = makeFormatter({
   exec_shell: "Shell Script",
+  delay: "Delay",
+  reconnect_data: "Reconnect Data",
   manual_switch: "Manual SIM Switch",
   set_slot_type: "Set Slot Mode",
 });
@@ -158,4 +166,5 @@ export function formatAuditRuleName(ruleName?: string | null): string {
 export const formatDryRunStatus = makeFormatter({
   blocked_self_msisdn: "Blocked (Self MSISDN)",
   skipped_target_unregistered: "Skipped (Target Unregistered)",
+  skipped_not_active_slot: "Skipped (Not Active Data Slot)",
 });

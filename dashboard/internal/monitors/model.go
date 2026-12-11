@@ -32,6 +32,7 @@ const (
 	PausedTelemetryUnavailable = "telemetry_unavailable"
 	PausedSwitching            = "switching"
 	PausedPostSwitchGrace      = "post_switch_grace"
+	PausedCellularRecovery     = "cellular_recovery"
 
 	ReasonNone          = "none"
 	ReasonInterfaceDown = "interface_down"

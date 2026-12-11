@@ -32,8 +32,9 @@ const (
 	SwitchCompleted    = "completed"
 	SwitchTimeout      = "timeout"
 
-	SwitchKindManual   = "manual_switch"
-	SwitchKindSlotType = "set_slot_type"
+	SwitchKindManual    = "manual_switch"
+	SwitchKindSlotType  = "set_slot_type"
+	SwitchKindReconnect = "reconnect_data"
 
 	defaultSwitchCompletedHold = 5 * time.Second
 )

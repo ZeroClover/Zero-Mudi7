@@ -5,7 +5,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -2107,5 +2112,250 @@ func TestDelayedPreSwitchPollDoesNotMarkNewBearerReady(t *testing.T) {
 	}
 	if _, ok := col.LiveSnapshot(time.Minute); !ok {
 		t.Fatalf("delayed stale PollFast error poisoned fresh cache via lastPollFailed")
+	}
+}
+
+func TestReconnectDataAndWaitAndHandler(t *testing.T) {
+	var mu sync.Mutex
+	activeSlot := 2
+	cmStatus := 7
+	rtPhase := 7
+	rtEpoch := int64(39)
+	rtDialStart := int64(1000)
+	ifaceUp := true
+	ifaceUptime := int64(1800)
+	verifyPolls := 0
+	var dispatchedCmds []string
+	var qosPolls atomic.Int32
+
+	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					ch, reqs2, _ := nc.Accept()
+					go func() {
+						defer func() { _ = ch.Close() }()
+						for r := range reqs2 {
+							if r.Type != "exec" {
+								if r.WantReply {
+									_ = r.Reply(false, nil)
+								}
+								continue
+							}
+							var payload struct{ Cmd string }
+							_ = ssh.Unmarshal(r.Payload, &payload)
+							if r.WantReply {
+								_ = r.Reply(true, nil)
+							}
+							var resp string
+							mu.Lock()
+							switch {
+							case strings.Contains(payload.Cmd, "nohup sh -c") && strings.Contains(payload.Cmd, `"func\":\"disconnect\"`):
+								dispatchedCmds = append(dispatchedCmds, payload.Cmd)
+								verifyPolls = 0
+								resp = ""
+							case strings.Contains(payload.Cmd, "===RT1==="):
+								resp = fmt.Sprintf(
+									"===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":%d}]}\n"+
+										"===IF===\n{\"up\":%t,\"uptime\":%d,\"ipv4-address\":[{\"address\":\"10.0.0.10\",\"mask\":29}]}\n"+
+										"===RT1===\n{\"exists\":true,\"phase\":0,\"active_req_type\":0,\"epoch\":10,\"dial_start_sec\":0}\n"+
+										"===RT2===\n{\"exists\":true,\"phase\":%d,\"active_req_type\":0,\"epoch\":%d,\"dial_start_sec\":%d}\n",
+									activeSlot, ifaceUp, ifaceUptime, rtPhase, rtEpoch, rtDialStart,
+								)
+							case strings.Contains(payload.Cmd, "===RT==="):
+								verifyPolls++
+								// Poll 1 still sees the OLD session (epoch 39, uptime 1800) -> verifyFn MUST NOT complete prematurely.
+								// Poll 2 sees mid-teardown (phase 0, up false, epoch 40).
+								// Poll 3 sees brand-new connected session (phase 7, epoch 41, dial_start_sec 1025, uptime 2).
+								if verifyPolls == 2 {
+									cmStatus = 8
+									rtPhase = 0
+									rtEpoch = 40
+									ifaceUp = false
+									ifaceUptime = 0
+								} else if verifyPolls >= 3 {
+									cmStatus = 7
+									rtPhase = 7
+									rtEpoch = 41
+									rtDialStart = 1025
+									ifaceUp = true
+									ifaceUptime = 2
+								}
+								ipv4JSON := `[]`
+								if ifaceUp {
+									ipv4JSON = `[{"address":"10.0.0.22","mask":29}]`
+								}
+								resp = fmt.Sprintf(
+									"===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":%d}]}\n"+
+										"===CM===\n{\"cms\":[{\"slot\":%d,\"status\":%d}]}\n"+
+										"===RT===\n{\"exists\":true,\"phase\":%d,\"active_req_type\":0,\"epoch\":%d,\"dial_start_sec\":%d}\n"+
+										"===IF===\n{\"up\":%t,\"uptime\":%d,\"ipv4-address\":%s,\"ipv6-address\":[]}\n",
+									activeSlot, activeSlot, cmStatus, rtPhase, rtEpoch, rtDialStart, ifaceUp, ifaceUptime, ipv4JSON,
+								)
+							case strings.Contains(payload.Cmd, "AT+QNWINFO"):
+								qosPolls.Add(1)
+								resp = "+QNWINFO: \"TDD NR5G\",\"46000\",\"NR5G BAND 41\",504990\nOK\n"
+							case strings.Contains(payload.Cmd, "nr5g_qos"):
+								resp = "+QNWCFG: \"nr5g_qos\",1,\"cmhk\",1,8\nOK\n"
+							case strings.Contains(payload.Cmd, "nr5g_ambr"):
+								resp = "+QNWCFG: \"nr5g_ambr\",\"cmhk\",6,4000,6,4000\nOK\n"
+							case strings.Contains(payload.Cmd, "===MODEM_INFO==="):
+								resp = synthetic3CCBatch
+							}
+							mu.Unlock()
+							if resp != "" {
+								_, _ = ch.Write([]byte(resp))
+							}
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	vault, _ := crypto.InitVault(dir, "reconnect-test")
+	sqlDB, _ := db.Open(dir, vault)
+	defer func() { _ = sqlDB.Close() }()
+
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.ConnectorConfig{
+		KeepaliveInterval:    time.Second,
+		KeepaliveTimeout:     time.Second,
+		StandbyProbeInterval: time.Second,
+		DialTimeout:          time.Second,
+		SwitchGraceWindow:    3 * time.Second,
+		SwitchPollInterval:   20 * time.Millisecond,
+		SwitchCompletedHold:  50 * time.Millisecond,
+		FailbackThreshold:    2,
+	})
+	_, _ = conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
+	col := NewCollector(conn, sched, broker, red)
+
+	// Seed snapshot + cached QoS on Slot 2
+	if _, err := col.PollFast(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := col.PollSlowQoS(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	qosBefore := qosPolls.Load()
+
+	var evMu sync.Mutex
+	var eventsSeen []SwitchLifecycleEvent
+	col.AddSwitchLifecycleListener(func(ev SwitchLifecycleEvent) {
+		evMu.Lock()
+		eventsSeen = append(eventsSeen, ev)
+		evMu.Unlock()
+	})
+
+	// 1. Pre-flight rejects requesting inactive Slot 1 with ErrSlotNotActive and dispatches nothing
+	if _, err := col.ReconnectDataAndWait(context.Background(), ReconnectDataRequest{Slot: 1, Confirmed: true}); !errors.Is(err, ErrSlotNotActive) {
+		t.Fatalf("expected ErrSlotNotActive for inactive Slot 1, got %v", err)
+	}
+	mu.Lock()
+	if len(dispatchedCmds) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 dispatched reconnect commands on ErrSlotNotActive, got %d", len(dispatchedCmds))
+	}
+	mu.Unlock()
+
+	// 2. Active Slot 2 reconnect skips false-positive poll 1, observes transition, completes on poll 3, and clears/refreshes QoS
+	out, err := col.ReconnectDataAndWait(context.Background(), ReconnectDataRequest{Slot: 2, Confirmed: true})
+	if err != nil || !out.OK {
+		t.Fatalf("expected ReconnectDataAndWait success, got out=%+v err=%v", out, err)
+	}
+	mu.Lock()
+	if len(dispatchedCmds) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 dispatched reconnect command, got %d", len(dispatchedCmds))
+	}
+	if verifyPolls < 3 {
+		mu.Unlock()
+		t.Fatalf("expected >= 3 verify polls (rejecting stale pre-disconnect session on poll 1), got %d", verifyPolls)
+	}
+	mu.Unlock()
+
+	evMu.Lock()
+	if len(eventsSeen) != 2 ||
+		eventsSeen[0].Phase != "started" || eventsSeen[0].Kind != router.SwitchKindReconnect || eventsSeen[0].Slot != 2 ||
+		eventsSeen[1].Phase != "completed" || eventsSeen[1].Kind != router.SwitchKindReconnect || !eventsSeen[1].OK || !eventsSeen[1].BearerReady {
+		evMu.Unlock()
+		t.Fatalf("unexpected SwitchLifecycleEvents for reconnect_data: %+v", eventsSeen)
+	}
+	evMu.Unlock()
+
+	// Confirm PollSlowQoS was triggered again due to QoS invalidation on same-slot reconnect
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && qosPolls.Load() <= qosBefore {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if qosPolls.Load() <= qosBefore {
+		t.Fatalf("expected post-reconnect QoS refresh (before=%d after=%d)", qosBefore, qosPolls.Load())
+	}
+
+	// 3. HTTP POST /api/cellular/reconnect status codes: 400 unconfirmed, 409 wrong slot, 202 active slot
+	h := NewHandler(col)
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	recBad := httptest.NewRecorder()
+	mux.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/api/cellular/reconnect", strings.NewReader(`{"slot":2,"confirmed":false}`)))
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when confirmed=false, got %d", recBad.Code)
+	}
+
+	recConflict := httptest.NewRecorder()
+	mux.ServeHTTP(recConflict, httptest.NewRequest(http.MethodPost, "/api/cellular/reconnect", strings.NewReader(`{"slot":1,"confirmed":true}`)))
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when slot != active slot, got %d body=%s", recConflict.Code, recConflict.Body.String())
+	}
+
+	recOK := httptest.NewRecorder()
+	mux.ServeHTTP(recOK, httptest.NewRequest(http.MethodPost, "/api/cellular/reconnect", strings.NewReader(`{"confirmed":true}`)))
+	if recOK.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for confirmed active-slot reconnect, got %d body=%s", recOK.Code, recOK.Body.String())
+	}
+	var accepted map[string]any
+	if err := json.Unmarshal(recOK.Body.Bytes(), &accepted); err != nil || accepted["target_slot"] != float64(2) {
+		t.Fatalf("unexpected 202 payload: %s", recOK.Body.String())
 	}
 }

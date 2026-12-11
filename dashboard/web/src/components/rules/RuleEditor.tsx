@@ -12,8 +12,10 @@ import {
   Clock,
   FlaskConical,
   Plus,
+  RotateCw,
   Send,
   Terminal,
+  Timer,
   Trash2,
   Webhook,
   Zap,
@@ -179,6 +181,8 @@ interface RuleEditorProps {
 const ACTION_ICONS = {
   exec_shell: Terminal,
   send_sms: Send,
+  delay: Timer,
+  reconnect_data: RotateCw,
   switch_sim: ArrowLeftRight,
   webhook: Webhook,
 } as const;
@@ -256,9 +260,16 @@ export function RuleEditor({
           ? isInboundSMS
             ? { type: "send_sms", recipient: "{{sms.sender}}", slot_mode: "same_as_incoming", template: "" }
             : { type: "send_sms", recipient: "", slot_mode: "active_data_slot", template: "" }
-          : type === "switch_sim"
-            ? { type: "switch_sim", switch_target: "other_slot" }
-            : { type: "webhook", webhook_ids: [] };
+          : type === "delay"
+            ? { type: "delay", delay_seconds: 25 }
+            : type === "reconnect_data"
+              ? {
+                  type: "reconnect_data",
+                  slot_mode: isInboundSMS ? "same_as_incoming" : "active_data_slot",
+                }
+              : type === "switch_sim"
+                ? { type: "switch_sim", switch_target: "other_slot" }
+                : { type: "webhook", webhook_ids: [] };
     setActions([...actions, created]);
   };
 
@@ -314,6 +325,31 @@ export function RuleEditor({
         { value: "active_data_slot", label: "Active data slot" },
         { value: "slot_1", label: "SIM Slot 1" },
         { value: "slot_2", label: "SIM Slot 2" },
+      ];
+
+  const reconnectSlotOptions = isInboundSMS
+    ? [
+        {
+          value: "same_as_incoming",
+          label: "Same as incoming slot",
+          sublabel: "Reconnects only if incoming SMS arrived on the active data slot",
+        },
+        {
+          value: "active_data_slot",
+          label: "Active data slot",
+          sublabel: "Always reconnects whichever slot currently carries data",
+        },
+        { value: "slot_1", label: "SIM Slot 1 (if active)" },
+        { value: "slot_2", label: "SIM Slot 2 (if active)" },
+      ]
+    : [
+        {
+          value: "active_data_slot",
+          label: "Active data slot",
+          sublabel: "Reconnects whichever slot currently carries data",
+        },
+        { value: "slot_1", label: "SIM Slot 1 (if active)" },
+        { value: "slot_2", label: "SIM Slot 2 (if active)" },
       ];
 
   return (
@@ -676,6 +712,18 @@ export function RuleEditor({
                       icon: Send,
                     },
                     {
+                      type: "delay" as const,
+                      label: "Delay",
+                      desc: "Pause execution before running the next action",
+                      icon: Timer,
+                    },
+                    {
+                      type: "reconnect_data" as const,
+                      label: "Reconnect Data",
+                      desc: "Tear down and re-dial active cellular PDU session",
+                      icon: RotateCw,
+                    },
+                    {
                       type: "switch_sim" as const,
                       label: "Switch SIM",
                       desc: "Switch active cellular data SIM slot",
@@ -942,6 +990,97 @@ export function RuleEditor({
                           className="rounded-lg text-xs"
                         />
                       </div>
+                      <div className="flex items-start justify-between gap-4 rounded-lg border border-slate-200/80 bg-white/80 px-3 py-2.5 dark:border-slate-800 dark:bg-slate-900/50">
+                        <div>
+                          <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                            Wait for OTA delivery (<code>sent/</code>)
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            Waits up to 45s for <code>smsd</code> to transmit the SMS before running subsequent actions;
+                            skips downstream Delay / Reconnect Data if sending fails or times out.
+                          </div>
+                        </div>
+                        <Switch
+                          checked={!!act.wait_for_sent}
+                          onCheckedChange={(v) => updateAction(idx, { wait_for_sent: v })}
+                          aria-label="Wait for OTA SMS delivery"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {act.type === "delay" && (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-end gap-3">
+                        <div className="w-44">
+                          <label
+                            htmlFor={`action-delay-${idx}`}
+                            className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                          >
+                            Delay Duration (seconds)
+                          </label>
+                          <Input
+                            id={`action-delay-${idx}`}
+                            type="number"
+                            min={1}
+                            max={300}
+                            value={act.delay_seconds ? String(act.delay_seconds) : ""}
+                            onChange={(e) => {
+                              const parsed = Number.parseInt(e.target.value, 10);
+                              updateAction(idx, { delay_seconds: Number.isFinite(parsed) ? parsed : 0 });
+                            }}
+                            placeholder="25"
+                            className="rounded-lg text-xs"
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 pb-1">
+                          {[10, 20, 25, 30, 60].map((sec) => (
+                            <button
+                              key={sec}
+                              type="button"
+                              onClick={() => updateAction(idx, { delay_seconds: sec })}
+                              className={cn(
+                                "cursor-pointer rounded-md border px-2 py-1 font-mono text-[11px] transition-colors",
+                                act.delay_seconds === sec
+                                  ? "border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-500/70 dark:bg-blue-500/15 dark:text-blue-300"
+                                  : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300",
+                              )}
+                            >
+                              {sec}s
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {!act.delay_seconds || act.delay_seconds < 1 || act.delay_seconds > 300
+                          ? "Enter an integer between 1 and 300 seconds."
+                          : "Pauses before the next action and refreshes cellular state afterward."}
+                      </p>
+                    </div>
+                  )}
+
+                  {act.type === "reconnect_data" && (
+                    <div className="space-y-2">
+                      <div className="w-72 max-w-full">
+                        <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Target Data Session
+                        </label>
+                        <RuleSelect
+                          value={
+                            !isInboundSMS && act.slot_mode === "same_as_incoming"
+                              ? "active_data_slot"
+                              : act.slot_mode || (isInboundSMS ? "same_as_incoming" : "active_data_slot")
+                          }
+                          ariaLabel="Reconnect data target slot"
+                          options={reconnectSlotOptions}
+                          onChange={(v) => updateAction(idx, { slot_mode: v })}
+                        />
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Tears down and re-establishes the active 3GPP/QMAP PDU data session on the target slot without
+                        switching SIM slots or detaching radio registration. Skips cleanly if the target slot is not
+                        currently active.
+                      </p>
                     </div>
                   )}
 

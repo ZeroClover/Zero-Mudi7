@@ -447,15 +447,22 @@ export function RulesPage() {
     if (nextKind === "trigger" && nextSource === "inbound_sms") return;
     setDraft((prev) => ({
       ...prev,
-      actions: prev.actions.map((a) =>
-        a.type !== "send_sms"
-          ? a
-          : {
-              ...a,
-              slot_mode: a.slot_mode === "same_as_incoming" ? "active_data_slot" : a.slot_mode,
-              recipient: a.recipient === "{{sms.sender}}" ? "" : a.recipient,
-            },
-      ),
+      actions: prev.actions.map((a) => {
+        if (a.type === "send_sms") {
+          return {
+            ...a,
+            slot_mode: a.slot_mode === "same_as_incoming" ? "active_data_slot" : a.slot_mode,
+            recipient: a.recipient === "{{sms.sender}}" ? "" : a.recipient,
+          };
+        }
+        if (a.type === "reconnect_data") {
+          return {
+            ...a,
+            slot_mode: a.slot_mode === "same_as_incoming" ? "active_data_slot" : a.slot_mode,
+          };
+        }
+        return a;
+      }),
     }));
   };
 

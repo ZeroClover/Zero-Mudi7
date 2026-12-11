@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,9 +20,16 @@ import (
 	"zero-mudi7/dashboard/internal/router"
 )
 
+const (
+	defaultDeliveryPollInterval = 1 * time.Second
+	defaultDeliveryWaitTimeout  = 45 * time.Second
+)
+
 var (
-	ErrInvalidRecipient = errors.New("recipient must be a dialable numeric phone number matching ^\\+?[0-9]+$")
-	reDialableRecipient = regexp.MustCompile(`^\+?[0-9]+$`)
+	ErrInvalidRecipient        = errors.New("recipient must be a dialable numeric phone number matching ^\\+?[0-9]+$")
+	ErrOutboundDeliveryFailed  = errors.New("outbound sms delivery failed in router spool")
+	ErrOutboundDeliveryTimeout = errors.New("timed out waiting for router smsd outbound delivery")
+	reDialableRecipient        = regexp.MustCompile(`^\+?[0-9]+$`)
 )
 
 // SendRequest represents an outbound SMS submission.
@@ -39,6 +47,10 @@ type Sender struct {
 	broker    *events.Broker
 	redactor  *redact.Redactor
 	syncer    *Syncer
+
+	mu                   sync.RWMutex
+	deliveryPollInterval time.Duration
+	deliveryWaitTimeout  time.Duration
 }
 
 // NewSender creates an outbound SMS Sender.
@@ -51,12 +63,26 @@ func NewSender(
 	syncer *Syncer,
 ) *Sender {
 	return &Sender{
-		store:     store,
-		connector: connector,
-		cellular:  cell,
-		broker:    broker,
-		redactor:  redactor,
-		syncer:    syncer,
+		store:                store,
+		connector:            connector,
+		cellular:             cell,
+		broker:               broker,
+		redactor:             redactor,
+		syncer:               syncer,
+		deliveryPollInterval: defaultDeliveryPollInterval,
+		deliveryWaitTimeout:  defaultDeliveryWaitTimeout,
+	}
+}
+
+// SetDeliveryWaitConfig overrides outbound delivery poll interval and default timeout (primarily for tests).
+func (s *Sender) SetDeliveryWaitConfig(pollInterval, timeout time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if pollInterval > 0 {
+		s.deliveryPollInterval = pollInterval
+	}
+	if timeout > 0 {
+		s.deliveryWaitTimeout = timeout
 	}
 }
 
@@ -174,4 +200,116 @@ func (s *Sender) Send(ctx context.Context, req SendRequest) (*Message, error) {
 		s.syncer.TriggerSync()
 	}
 	return s.store.Get(id)
+}
+
+// WaitForDelivery polls the router's /etc/spool/sms/{sent,failed,checked,outgoing} directories directly over SSH
+// until smsd confirms OTA transmission (sent/) or failure (failed/), or the bounded timeout expires.
+func (s *Sender) WaitForDelivery(ctx context.Context, msgID, spoolBasename string, timeout time.Duration) error {
+	if s.connector == nil {
+		return router.ErrNoRouterEndpoint
+	}
+	base := strings.TrimSpace(spoolBasename)
+	if base == "" || strings.ContainsAny(base, "/\\\r\n") || base == "." || base == ".." {
+		return fmt.Errorf("invalid outbound sms spool basename")
+	}
+
+	s.mu.RLock()
+	pollInterval := s.deliveryPollInterval
+	defaultTimeout := s.deliveryWaitTimeout
+	s.mu.RUnlock()
+	if pollInterval <= 0 {
+		pollInterval = defaultDeliveryPollInterval
+	}
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	if timeout <= 0 {
+		timeout = defaultDeliveryWaitTimeout
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	sentPath := fmt.Sprintf("%s/sent/%s", spoolRoot, base)
+	failedPath := fmt.Sprintf("%s/failed/%s", spoolRoot, base)
+	checkedPath := fmt.Sprintf("%s/checked/%s", spoolRoot, base)
+	outgoingPath := fmt.Sprintf("%s/outgoing/%s", spoolRoot, base)
+	probeCmd := fmt.Sprintf(
+		`if [ -f %s ]; then echo sent; elif [ -f %s ]; then echo failed; elif [ -f %s ]; then echo checked; elif [ -f %s ]; then echo outgoing; else echo missing; fi`,
+		posixQuote(sentPath), posixQuote(failedPath), posixQuote(checkedPath), posixQuote(outgoingPath),
+	)
+
+	missingCount := 0
+	checkOnce := func() (done bool, err error) {
+		out, _, runErr := s.connector.RunCommand(waitCtx, probeCmd, nil)
+		if runErr != nil {
+			if ctx.Err() != nil {
+				return true, ctx.Err()
+			}
+			if waitCtx.Err() != nil {
+				return true, ErrOutboundDeliveryTimeout
+			}
+			return false, nil
+		}
+		state := strings.TrimSpace(string(out))
+		switch state {
+		case "sent":
+			if s.store != nil && msgID != "" {
+				_ = s.store.UpdateOutboundStatus(msgID, "sent", "sent")
+			}
+			if s.broker != nil {
+				s.broker.Publish("sms.updated", map[string]any{"updated": true})
+			}
+			if s.syncer != nil {
+				s.syncer.TriggerSync()
+			}
+			return true, nil
+		case "failed":
+			if s.store != nil && msgID != "" {
+				_ = s.store.UpdateOutboundStatus(msgID, "failed", "failed")
+			}
+			if s.broker != nil {
+				s.broker.Publish("sms.updated", map[string]any{"updated": true})
+			}
+			if s.syncer != nil {
+				s.syncer.TriggerSync()
+			}
+			return true, ErrOutboundDeliveryFailed
+		case "outgoing", "checked":
+			missingCount = 0
+			return false, nil
+		default:
+			missingCount++
+			if missingCount >= 2 {
+				if s.store != nil && msgID != "" {
+					_ = s.store.UpdateOutboundStatus(msgID, "failed", "failed")
+				}
+				if s.broker != nil {
+					s.broker.Publish("sms.updated", map[string]any{"updated": true})
+				}
+				return true, ErrOutboundDeliveryFailed
+			}
+			return false, nil
+		}
+	}
+
+	if done, err := checkOnce(); done {
+		return err
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return ErrOutboundDeliveryTimeout
+		case <-ticker.C:
+			if done, err := checkOnce(); done {
+				return err
+			}
+		}
+	}
 }

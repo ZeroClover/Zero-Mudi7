@@ -2,6 +2,8 @@ package rules
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -30,6 +32,12 @@ import (
 type MonitorLookup interface {
 	GetMonitorMeta(id string) (ruleID, name string, err error)
 	OverviewCounts() monitors.OverviewCounts
+}
+
+// CellularRecoveryPauser is an optional interface implemented by monitors.Manager to pause
+// router_cellular failure counting while a multi-step recovery rule waits before reconnecting/switching.
+type CellularRecoveryPauser interface {
+	BeginCellularRecovery() func()
 }
 
 // DryRunRequest tests an expression + actions against SMS, Inbound Webhook, Network Monitor, or Schedule contexts
@@ -147,6 +155,8 @@ type Engine struct {
 	httpClient      *http.Client
 	snapshotAge     time.Duration
 	esimMaxAge      time.Duration
+	sleepMu         sync.RWMutex
+	sleepFn         func(context.Context, time.Duration) error
 }
 
 // NewEngine constructs an Automation Engine.
@@ -185,7 +195,43 @@ func NewEngine(
 		},
 		snapshotAge: 5 * time.Second,
 		esimMaxAge:  30 * time.Second,
+		sleepFn:     defaultSleep,
 	}
+}
+
+func defaultSleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// SetSleepFunc overrides the cancellable wait function used by delay actions (primarily for tests).
+func (e *Engine) SetSleepFunc(fn func(context.Context, time.Duration) error) {
+	e.sleepMu.Lock()
+	defer e.sleepMu.Unlock()
+	if fn == nil {
+		e.sleepFn = defaultSleep
+		return
+	}
+	e.sleepFn = fn
+}
+
+func (e *Engine) sleep(ctx context.Context, d time.Duration) error {
+	e.sleepMu.RLock()
+	fn := e.sleepFn
+	e.sleepMu.RUnlock()
+	if fn == nil {
+		fn = defaultSleep
+	}
+	return fn(ctx, d)
 }
 
 // SetMonitorLookup attaches a read-only Network Monitor metadata lookup.
@@ -405,9 +451,31 @@ func (e *Engine) evaluateAndExecuteRule(
 		incomingSlot = smsMsg.Slot
 	}
 
+	if ruleHasDelayedCellularRecovery(rule.Actions) {
+		if pauser, ok := e.monitors.(CellularRecoveryPauser); ok {
+			if release := pauser.BeginCellularRecovery(); release != nil {
+				defer release()
+			}
+		}
+	}
+
+	unconfirmedSend := false
 	for idx, act := range rule.Actions {
 		var entry AuditEntry
-		if needsCellular && e.cellular != nil && !snap.Available && e.actionRequiresCellular(act) {
+		if unconfirmedSend && (act.Type == "delay" || act.Type == "reconnect_data") {
+			entry = AuditEntry{
+				ExecutionID: execID,
+				TriggerType: triggerType,
+				TriggerRef:  triggerRef,
+				SMSID:       smsID,
+				RuleID:      rule.ID,
+				RuleName:    rule.Name,
+				ActionIndex: idx,
+				ActionType:  act.Type,
+				Status:      "skipped",
+				ErrorCode:   "skipped_send_not_confirmed",
+			}
+		} else if needsCellular && e.cellular != nil && !snap.Available && e.actionRequiresCellular(act) {
 			entry = AuditEntry{
 				ExecutionID: execID,
 				TriggerType: triggerType,
@@ -422,6 +490,16 @@ func (e *Engine) evaluateAndExecuteRule(
 			}
 		} else {
 			entry = e.executeAction(ctx, execID, triggerType, triggerRef, smsID, incomingSlot, &snap, rule, idx, act, &ev, smsMsg, whEv, monEv, cronExpr, firedAt)
+			if act.Type == "send_sms" && act.WaitForSent && entry.Status != "success" {
+				unconfirmedSend = true
+			}
+			if act.Type == "delay" && entry.Status == "success" && needsCellular && e.cellular != nil {
+				if fresh, fErr := e.cellular.EnsureFresh(ctx, e.snapshotAge); fErr == nil && fresh != nil && fresh.Available {
+					snap = *fresh
+					_, refreshedEV := buildContextForTrigger(triggerType, smsMsg, whEv, monEv, cronExpr, firedAt, snap, ev.Captures)
+					ev = refreshedEV
+				}
+			}
 		}
 		_ = e.store.InsertAudit(entry)
 		if e.logger != nil {
@@ -527,9 +605,21 @@ func (e *Engine) compiledRuleRequiresCellular(cr *CompiledRule) bool {
 	return false
 }
 
+func ruleHasDelayedCellularRecovery(actions []ActionConfig) bool {
+	if len(actions) <= 1 {
+		return false
+	}
+	for i := 1; i < len(actions); i++ {
+		if actions[i].Type == "reconnect_data" || actions[i].Type == "switch_sim" {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) actionRequiresCellular(act ActionConfig) bool {
 	switch act.Type {
-	case "switch_sim", "send_sms":
+	case "switch_sim", "send_sms", "reconnect_data":
 		return true
 	case "webhook":
 		if e.webhooks == nil {
@@ -647,16 +737,132 @@ func (e *Engine) executeAction(
 		}
 		slot := resolveSMSSlot(act.SlotMode, incomingSlot, snap.CurrentSimSlot)
 		body := RenderPlainTemplate(act.Template, *ev)
-		_, sendErr := e.sender.Send(ctx, sms.SendRequest{
+		sentMsg, sendErr := e.sender.Send(ctx, sms.SendRequest{
 			Slot:      slot,
 			Recipient: normDest,
 			Body:      body,
 		})
-		base.DurationMS = time.Since(start).Milliseconds()
 		if sendErr != nil {
+			base.DurationMS = time.Since(start).Milliseconds()
 			base.Status = "failed"
 			base.ErrorCode = "send_failed"
 			return base
+		}
+		if act.WaitForSent {
+			var msgID, spoolBase string
+			if sentMsg != nil {
+				msgID = sentMsg.ID
+				spoolBase = sentMsg.SpoolBasename
+			}
+			if waitErr := e.sender.WaitForDelivery(ctx, msgID, spoolBase, 0); waitErr != nil {
+				base.DurationMS = time.Since(start).Milliseconds()
+				base.Status = "failed"
+				if errors.Is(waitErr, sms.ErrOutboundDeliveryTimeout) {
+					base.ErrorCode = "send_timeout"
+				} else {
+					base.ErrorCode = "send_failed"
+				}
+				return base
+			}
+		}
+		base.DurationMS = time.Since(start).Milliseconds()
+		base.Status = "success"
+		return base
+
+	case "delay":
+		if act.DelaySeconds < 1 || act.DelaySeconds > 300 {
+			base.Status = "failed"
+			base.ErrorCode = "invalid_delay"
+			base.DurationMS = time.Since(start).Milliseconds()
+			return base
+		}
+		if err := e.sleep(ctx, time.Duration(act.DelaySeconds)*time.Second); err != nil {
+			base.Status = "failed"
+			base.ErrorCode = "canceled"
+			base.DurationMS = time.Since(start).Milliseconds()
+			return base
+		}
+		base.Status = "success"
+		base.DurationMS = time.Since(start).Milliseconds()
+		return base
+
+	case "reconnect_data":
+		if e.cellular == nil {
+			base.Status = "failed"
+			base.ErrorCode = "cellular_unavailable"
+			base.DurationMS = time.Since(start).Milliseconds()
+			return base
+		}
+		if !snap.Available || (snap.CurrentSimSlot != 1 && snap.CurrentSimSlot != 2) {
+			base.Status = "failed"
+			base.ErrorCode = "cellular_snapshot_unavailable"
+			base.DurationMS = time.Since(start).Milliseconds()
+			return base
+		}
+		slotMode := act.SlotMode
+		if slotMode == "" {
+			if triggerType == TriggerTypeInboundSMS {
+				slotMode = "same_as_incoming"
+			} else {
+				slotMode = "active_data_slot"
+			}
+		}
+		targetSlot := resolveReconnectTargetSlot(slotMode, incomingSlot, snap.CurrentSimSlot)
+		if targetSlot != 1 && targetSlot != 2 {
+			base.Status = "failed"
+			base.ErrorCode = "cellular_snapshot_unavailable"
+			base.DurationMS = time.Since(start).Milliseconds()
+			return base
+		}
+		if targetSlot != snap.CurrentSimSlot {
+			base.Status = "skipped"
+			base.ErrorCode = "skipped_not_active_slot"
+			base.DurationMS = time.Since(start).Milliseconds()
+			return base
+		}
+		if !isSlotRegistered(*snap, targetSlot) {
+			base.Status = "skipped"
+			base.ErrorCode = "skipped_target_unregistered"
+			base.DurationMS = time.Since(start).Milliseconds()
+			return base
+		}
+		outcome, err := e.cellular.ReconnectDataAndWait(ctx, cellular.ReconnectDataRequest{
+			Slot:      targetSlot,
+			Confirmed: true,
+		})
+		base.DurationMS = time.Since(start).Milliseconds()
+
+		// Invalidate pre-reconnect snapshot & template context immediately after dispatch.
+		*snap = cellular.Snapshot{}
+		_, emptyEV := buildContextForTrigger(triggerType, smsMsg, whEv, monEv, cronExpr, firedAt, *snap, ev.Captures)
+		*ev = emptyEV
+
+		if err != nil {
+			if errors.Is(err, cellular.ErrSlotNotActive) {
+				base.Status = "skipped"
+				base.ErrorCode = "skipped_not_active_slot"
+				return base
+			}
+			base.Status = "failed"
+			base.ErrorCode = "reconnect_failed"
+			return base
+		}
+		if outcome.DurationMS > 0 {
+			base.DurationMS = outcome.DurationMS
+		}
+		if !outcome.OK {
+			base.Status = "failed"
+			if outcome.ErrorCode != "" {
+				base.ErrorCode = outcome.ErrorCode
+			} else {
+				base.ErrorCode = "reconnect_timeout"
+			}
+			return base
+		}
+		if fresh, fErr := e.cellular.EnsureFresh(ctx, e.snapshotAge); fErr == nil && fresh != nil && fresh.Available {
+			*snap = *fresh
+			_, refreshedEV := buildContextForTrigger(triggerType, smsMsg, whEv, monEv, cronExpr, firedAt, *snap, ev.Captures)
+			*ev = refreshedEV
 		}
 		base.Status = "success"
 		return base
@@ -1095,6 +1301,46 @@ func (e *Engine) previewAction(idx int, act ActionConfig, incomingSlot int, snap
 		} else if isSelfMSISDN(norm, snap) {
 			p.Status = "blocked_self_msisdn"
 			p.Detail = "destination matches known router SIM MSISDN"
+		} else if act.WaitForSent {
+			p.Detail = "waits for router smsd OTA delivery confirmation (sent/) before continuing"
+		}
+
+	case "delay":
+		if act.DelaySeconds < 1 || act.DelaySeconds > 300 {
+			p.Status = "error"
+			p.Detail = "delay_seconds must be between 1 and 300"
+		} else {
+			p.Detail = fmt.Sprintf("would pause %d seconds before next action", act.DelaySeconds)
+		}
+
+	case "reconnect_data":
+		slotMode := act.SlotMode
+		if slotMode == "" {
+			if ev.effectiveTriggerType() == TriggerTypeInboundSMS {
+				slotMode = "same_as_incoming"
+			} else {
+				slotMode = "active_data_slot"
+			}
+		}
+		if slotMode == "same_as_incoming" && ev.effectiveTriggerType() != TriggerTypeInboundSMS {
+			p.Status = "error"
+			p.Detail = "slot_mode 'same_as_incoming' is only valid for Inbound SMS trigger rules"
+			return p
+		}
+		targetSlot := resolveReconnectTargetSlot(slotMode, incomingSlot, snap.CurrentSimSlot)
+		p.Slot = targetSlot
+		if snap.Available && (snap.CurrentSimSlot == 1 || snap.CurrentSimSlot == 2) {
+			if targetSlot != snap.CurrentSimSlot {
+				p.Status = "skipped_not_active_slot"
+				p.Detail = fmt.Sprintf("Slot %d is not the active data slot (Slot %d holds active data)", targetSlot, snap.CurrentSimSlot)
+			} else if !isSlotRegistered(snap, targetSlot) {
+				p.Status = "skipped_target_unregistered"
+				p.Detail = "target SIM slot is empty or unregistered"
+			} else {
+				p.Detail = fmt.Sprintf("would tear down and reconnect cellular data session on active Slot %d", targetSlot)
+			}
+		} else {
+			p.Detail = fmt.Sprintf("would reconnect cellular data session (slot mode: %s)", slotMode)
 		}
 
 	case "switch_sim":
@@ -1448,6 +1694,27 @@ func resolveSMSSlot(mode string, incomingSlot, activeDataSlot int) int {
 		}
 	}
 	return 1
+}
+
+func resolveReconnectTargetSlot(mode string, incomingSlot, activeDataSlot int) int {
+	switch mode {
+	case "slot_1":
+		return 1
+	case "slot_2":
+		return 2
+	case "same_as_incoming":
+		if incomingSlot == 1 || incomingSlot == 2 {
+			return incomingSlot
+		}
+		return 0
+	case "active_data_slot", "":
+		if activeDataSlot == 1 || activeDataSlot == 2 {
+			return activeDataSlot
+		}
+		return 0
+	default:
+		return 0
+	}
 }
 
 func resolveSwitchTargetSlot(target string, activeSlot int) int {
