@@ -22,6 +22,7 @@ type Message struct {
 	ID                   string `json:"id"`
 	Direction            string `json:"direction"`
 	Slot                 int    `json:"slot"`
+	SlotUnverified       bool   `json:"-"`
 	SimName              string `json:"sim_name"`
 	Sender               string `json:"sender"`
 	SenderTOA            string `json:"sender_toa"`

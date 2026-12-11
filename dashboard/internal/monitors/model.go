@@ -222,7 +222,7 @@ type ProbeDiagnostic struct {
 // MonitorRuntimeStatus holds the in-memory hysteresis & last-round telemetry for one Monitor.
 type MonitorRuntimeStatus struct {
 	Status              string            `json:"status"`        // unknown | online | degraded | offline
-	PausedReason        string            `json:"paused_reason"` // "" | router_unreachable | telemetry_unavailable | switching | post_switch_grace
+	PausedReason        string            `json:"paused_reason"` // "" | router_unreachable | telemetry_unavailable | switching | post_switch_grace | cellular_recovery
 	Reason              string            `json:"reason"`
 	Slot                int               `json:"slot"`
 	Interface           string            `json:"interface"`

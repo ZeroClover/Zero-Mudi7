@@ -411,7 +411,8 @@ export function RouterSettingsPage() {
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
         <AlertBanner variant={switchStateBannerVariant(poolStatus.switch_status.state)}>
-          Switch Status: <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
+          {poolStatus.switch_status.kind === "reconnect_data" ? "Data Reconnect Status:" : "Switch Status:"}{" "}
+          <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
         </AlertBanner>
       )}

@@ -67,7 +67,7 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSync(w http.ResponseWriter, r *http.Request) {
-	if err := h.syncer.SyncOnce(r.Context()); err != nil {
+	if err := h.syncer.SyncManual(r.Context()); err != nil {
 		common.WriteJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}

@@ -66,13 +66,16 @@ type Collector struct {
 	switchAuditHook          func(kind string, targetSlot int, targetType int, outcome SwitchOutcome)
 	switchInFlight           int
 	switchReconnecting       int
+	reconnectReconnecting    int
+	reconnectGuardUntil      time.Time
+	reconnectHelperMaxDur    time.Duration
 	switchLifecycleListeners []func(SwitchLifecycleEvent)
 }
 
 // SwitchLifecycleEvent reports SIM switch start, completion, bearer readiness, or externally observed slot changes.
 type SwitchLifecycleEvent struct {
 	Phase       string // "started" | "completed" | "slot_changed" | "bearer_ready"
-	Kind        string // router.SwitchKindManual | router.SwitchKindSlotType | "external"
+	Kind        string // router.SwitchKindManual | router.SwitchKindSlotType | router.SwitchKindReconnect | "external"
 	Slot        int    // observed active data slot (1 or 2; 0 if unconfirmed)
 	PrevSlot    int    // previous active slot if known
 	BearerReady bool   // true iff modem_cpu is up with an assigned IPv4 or IPv6 address
@@ -93,6 +96,23 @@ func (c *Collector) dispatchTimeout() time.Duration {
 	c.mu.RUnlock()
 	if d <= 0 {
 		return 10 * time.Second
+	}
+	return d
+}
+
+// SetReconnectHelperMaxDuration overrides the bounded worst-case detached reconnect helper guard duration (default 40s).
+func (c *Collector) SetReconnectHelperMaxDuration(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reconnectHelperMaxDur = d
+}
+
+func (c *Collector) helperMaxDuration() time.Duration {
+	c.mu.RLock()
+	d := c.reconnectHelperMaxDur
+	c.mu.RUnlock()
+	if d <= 0 {
+		return 40 * time.Second
 	}
 	return d
 }
@@ -142,12 +162,20 @@ func (c *Collector) IsSwitchInFlight() bool {
 	return c.switchInFlight > 0
 }
 
-// IsSwitchReconnecting reports whether a Dashboard-initiated SIM switch is actively reconnecting
+// IsSwitchReconnecting reports whether a Dashboard-initiated SIM switch or data reconnect is actively reconnecting
 // prior to its completion snapshot/state handoff.
 func (c *Collector) IsSwitchReconnecting() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.switchReconnecting > 0
+}
+
+// IsReconnectInFlight reports whether an active-slot cellular data reconnect is actively running
+// or its detached router helper may still be executing after a grace-window timeout.
+func (c *Collector) IsReconnectInFlight() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.reconnectReconnecting > 0 || (!c.reconnectGuardUntil.IsZero() && time.Now().Before(c.reconnectGuardUntil))
 }
 
 func (c *Collector) notifySwitchLifecycle(ev SwitchLifecycleEvent) {

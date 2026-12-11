@@ -54,7 +54,7 @@ export interface ProbeDiagnostic {
 
 export interface MonitorRuntimeStatus {
   status: "unknown" | "online" | "degraded" | "offline";
-  paused_reason: "" | "router_unreachable" | "telemetry_unavailable" | "switching" | "post_switch_grace";
+  paused_reason: "" | "router_unreachable" | "telemetry_unavailable" | "switching" | "post_switch_grace" | "cellular_recovery";
   reason: string;
   slot: number;
   interface: string;

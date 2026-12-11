@@ -1125,7 +1125,7 @@ func (s *Service) HandleInboundTrigger(w http.ResponseWriter, r *http.Request) {
 
 	if cb, baseCtx := s.getInboundCallback(); cb != nil {
 		go func() {
-			evalCtx, cancel := context.WithTimeout(baseCtx, 90*time.Second)
+			evalCtx, cancel := context.WithTimeout(baseCtx, 15*time.Minute)
 			defer cancel()
 			cb(evalCtx, ev)
 		}()

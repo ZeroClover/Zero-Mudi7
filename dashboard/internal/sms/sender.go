@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -227,8 +228,22 @@ func (s *Sender) WaitForDelivery(ctx context.Context, msgID, spoolBasename strin
 		timeout = defaultDeliveryWaitTimeout
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	// Cancel via context.WithCancel on an explicit timer instead of context.WithTimeout so an
+	// overall delivery timeout sends context.Canceled (not DeadlineExceeded) into Connector.RunCommand,
+	// avoiding false SSH endpoint unhealthy/failover trips on a healthy router transport.
+	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	deadlineTimer := time.NewTimer(timeout)
+	defer deadlineTimer.Stop()
+	var expired atomic.Bool
+	go func() {
+		select {
+		case <-deadlineTimer.C:
+			expired.Store(true)
+			cancel()
+		case <-waitCtx.Done():
+		}
+	}()
 
 	sentPath := fmt.Sprintf("%s/sent/%s", spoolRoot, base)
 	failedPath := fmt.Sprintf("%s/failed/%s", spoolRoot, base)
@@ -239,15 +254,17 @@ func (s *Sender) WaitForDelivery(ctx context.Context, msgID, spoolBasename strin
 		posixQuote(sentPath), posixQuote(failedPath), posixQuote(checkedPath), posixQuote(outgoingPath),
 	)
 
-	missingCount := 0
 	checkOnce := func() (done bool, err error) {
 		out, _, runErr := s.connector.RunCommand(waitCtx, probeCmd, nil)
 		if runErr != nil {
 			if ctx.Err() != nil {
 				return true, ctx.Err()
 			}
-			if waitCtx.Err() != nil {
+			if expired.Load() {
 				return true, ErrOutboundDeliveryTimeout
+			}
+			if waitCtx.Err() != nil {
+				return true, waitCtx.Err()
 			}
 			return false, nil
 		}
@@ -275,20 +292,9 @@ func (s *Sender) WaitForDelivery(ctx context.Context, msgID, spoolBasename strin
 				s.syncer.TriggerSync()
 			}
 			return true, ErrOutboundDeliveryFailed
-		case "outgoing", "checked":
-			missingCount = 0
-			return false, nil
 		default:
-			missingCount++
-			if missingCount >= 2 {
-				if s.store != nil && msgID != "" {
-					_ = s.store.UpdateOutboundStatus(msgID, "failed", "failed")
-				}
-				if s.broker != nil {
-					s.broker.Publish("sms.updated", map[string]any{"updated": true})
-				}
-				return true, ErrOutboundDeliveryFailed
-			}
+			// Keep polling on outgoing, checked, or transient missing states until an authoritative
+			// sent/failed observation or bounded delivery timeout.
 			return false, nil
 		}
 	}
@@ -305,7 +311,10 @@ func (s *Sender) WaitForDelivery(ctx context.Context, msgID, spoolBasename strin
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return ErrOutboundDeliveryTimeout
+			if expired.Load() {
+				return ErrOutboundDeliveryTimeout
+			}
+			return waitCtx.Err()
 		case <-ticker.C:
 			if done, err := checkOnce(); done {
 				return err

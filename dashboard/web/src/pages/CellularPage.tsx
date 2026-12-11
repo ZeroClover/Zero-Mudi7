@@ -391,7 +391,12 @@ export function CellularPage() {
                       Reconnect Data Session
                     </Button>
                   ) : (
-                    <Button size="sm" variant="secondary" onClick={() => openSwitchModal(slotNum)}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={poolStatus?.switch_status?.state === "reconnecting_after_switch"}
+                      onClick={() => openSwitchModal(slotNum)}
+                    >
                       <ArrowLeftRight className="h-3.5 w-3.5" />
                       Switch Active Data to Slot {sl.slot}
                     </Button>
@@ -400,6 +405,7 @@ export function CellularPage() {
                     <Button
                       size="sm"
                       variant="outline"
+                      disabled={poolStatus?.switch_status?.state === "reconnecting_after_switch"}
                       onClick={() => openSlotTypeModal(sl.type === 1 ? 0 : 1)}
                     >
                       Switch to {sl.type === 1 ? "Physical SIM" : "Built-In eSIM"}
@@ -728,7 +734,7 @@ export function CellularPage() {
             <Button variant="ghost" onClick={() => setSwitchModalOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={confirmSwitch} disabled={switching}>
+            <Button onClick={confirmSwitch} disabled={switching || poolStatus?.switch_status?.state === "reconnecting_after_switch"}>
               {switching ? "Switching..." : `Confirm Switch to Slot ${switchTarget}`}
             </Button>
           </div>
@@ -751,7 +757,7 @@ export function CellularPage() {
             <Button variant="ghost" onClick={() => setReconnectModalOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={confirmReconnect} disabled={reconnecting}>
+            <Button onClick={confirmReconnect} disabled={reconnecting || poolStatus?.switch_status?.state === "reconnecting_after_switch"}>
               {reconnecting ? "Reconnecting..." : `Confirm Reconnect Slot ${reconnectSlot}`}
             </Button>
           </div>
@@ -774,7 +780,7 @@ export function CellularPage() {
             <Button variant="ghost" onClick={() => setSlotTypeModalOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={confirmSlotType} disabled={togglingType}>
+            <Button onClick={confirmSlotType} disabled={togglingType || poolStatus?.switch_status?.state === "reconnecting_after_switch"}>
               {togglingType ? "Applying..." : "Confirm Mode Switch"}
             </Button>
           </div>

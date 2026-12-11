@@ -24,6 +24,7 @@ var (
 type ParsedSpoolMessage struct {
 	Direction       string // inbound | outbound
 	Slot            int
+	SlotUnverified  bool
 	Sender          string
 	SenderTOA       string
 	Recipient       string
@@ -57,9 +58,21 @@ func ParseSpoolFile(raw []byte, spoolDir, basename string, routerLoc *time.Locat
 		return nil, errors.New("missing headers in sms spool file")
 	}
 
-	slot := 1
+	slot := 0
 	if s, err := strconv.Atoi(strings.TrimSpace(headers["slot"])); err == nil && (s == 1 || s == 2) {
 		slot = s
+	} else {
+		switch strings.ToUpper(strings.TrimSpace(headers["modem"])) {
+		case "GMS1", "GSM1":
+			slot = 1
+		case "GMS2", "GSM2":
+			slot = 2
+		}
+	}
+	slotUnverified := false
+	if slot != 1 && slot != 2 {
+		slot = 1
+		slotUnverified = true
 	}
 
 	alphabet := strings.ToUpper(strings.TrimSpace(headers["alphabet"]))
@@ -178,6 +191,7 @@ func ParseSpoolFile(raw []byte, spoolDir, basename string, routerLoc *time.Locat
 	return &ParsedSpoolMessage{
 		Direction:       direction,
 		Slot:            slot,
+		SlotUnverified:  direction == "inbound" && slotUnverified,
 		Sender:          sender,
 		SenderTOA:       fromTOA,
 		Recipient:       recipient,

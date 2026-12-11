@@ -74,6 +74,10 @@ func (h *Handler) handleSwitchSIM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.collector.SwitchDataSIM(r.Context(), req); err != nil {
+		if errors.Is(err, ErrTransitionInProgress) {
+			common.WriteJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
 		common.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -92,7 +96,7 @@ func (h *Handler) handleReconnectData(w http.ResponseWriter, r *http.Request) {
 	}
 	slot, err := h.collector.ReconnectData(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, ErrSlotNotActive) {
+		if errors.Is(err, ErrSlotNotActive) || errors.Is(err, ErrTransitionInProgress) {
 			common.WriteJSONError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -113,6 +117,10 @@ func (h *Handler) handleSlotType(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.collector.SetSlotType(r.Context(), req); err != nil {
+		if errors.Is(err, ErrTransitionInProgress) {
+			common.WriteJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
 		common.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}

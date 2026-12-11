@@ -51,6 +51,7 @@ type Syncer struct {
 	syncMu sync.Mutex
 
 	mu                       sync.Mutex
+	baseCtx                  context.Context
 	seen                     map[fileKey]fileStat
 	backfillDoneCached       bool
 	initialInventoryCaptured bool
@@ -79,13 +80,13 @@ func NewSyncer(
 		maxSMSAge = 10 * time.Minute
 	}
 	return &Syncer{
-		store:        store,
-		connector:    connector,
-		cellular:     cell,
-		broker:       broker,
-		redactor:     redactor,
-		logger:       logger,
-		pollInterval: pollInterval,
+		store:           store,
+		connector:       connector,
+		cellular:        cell,
+		broker:          broker,
+		redactor:        redactor,
+		logger:          logger,
+		pollInterval:    pollInterval,
 		maxSMSAge:       maxSMSAge,
 		seen:            make(map[fileKey]fileStat),
 		pendingBackfill: make(map[string]struct{}),
@@ -111,6 +112,9 @@ func (s *Syncer) TriggerSync() {
 
 // Start runs the 5-second background spool sync loop until ctx is cancelled.
 func (s *Syncer) Start(ctx context.Context) {
+	s.mu.Lock()
+	s.baseCtx = ctx
+	s.mu.Unlock()
 	go func() {
 		ticker := time.NewTicker(s.pollInterval)
 		defer ticker.Stop()
@@ -125,6 +129,27 @@ func (s *Syncer) Start(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// SyncManual triggers a synchronous spool sync from an HTTP handler without allowing an
+// HTTP client disconnect to cancel an already-ingested inbound SMS automation pipeline.
+func (s *Syncer) SyncManual(reqCtx context.Context) error {
+	if reqCtx != nil && reqCtx.Err() != nil {
+		return reqCtx.Err()
+	}
+	s.mu.Lock()
+	parent := s.baseCtx
+	s.mu.Unlock()
+	if parent == nil {
+		if reqCtx != nil {
+			parent = context.WithoutCancel(reqCtx)
+		} else {
+			parent = context.Background()
+		}
+	}
+	syncCtx, cancel := context.WithTimeout(parent, 15*time.Minute)
+	defer cancel()
+	return s.SyncOnce(syncCtx)
 }
 
 const (
@@ -321,7 +346,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 				if parsed.Recipient != "" {
 					phoneSecrets = append(phoneSecrets, parsed.Recipient)
 				}
-				simName := simNames[parsed.Slot]
+				simName := ""
+				if !parsed.SlotUnverified {
+					simName = simNames[parsed.Slot]
+				}
 				if parsed.Direction == "inbound" {
 					isInitialEntry := !backfillDone && (firstBackfillPass || item.isPendingBackfill)
 					isStale := isInitialEntry || !parsed.TimestampParsed || routerNow.Sub(parsed.ReceivedAtUTC) > s.maxSMSAge
@@ -335,6 +363,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 						ID:                   uuid.NewString(),
 						Direction:            "inbound",
 						Slot:                 parsed.Slot,
+						SlotUnverified:       parsed.SlotUnverified,
 						SimName:              simName,
 						Sender:               parsed.Sender,
 						SenderTOA:            parsed.SenderTOA,
@@ -358,6 +387,9 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 					}
 					if inserted || changed {
 						anyUpdates = true
+					}
+					if saved != nil {
+						saved.SlotUnverified = parsed.SlotUnverified
 					}
 					if inserted && saved != nil {
 						if s.logger != nil {

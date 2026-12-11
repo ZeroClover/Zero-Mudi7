@@ -41,8 +41,13 @@ func (r realCellularSource) SwitchGraceWindow() time.Duration {
 	return 60 * time.Second
 }
 
+// NewCellularStateSource constructs the production CellularStateSource backed by Collector and Connector.
+func NewCellularStateSource(col *cellular.Collector, conn *router.Connector) CellularStateSource {
+	return realCellularSource{col: col, conn: conn}
+}
+
 func (r realCellularSource) SwitchState() string {
-	if r.col != nil && r.col.IsSwitchReconnecting() {
+	if r.col != nil && (r.col.IsSwitchReconnecting() || r.col.IsReconnectInFlight()) {
 		return router.SwitchReconnecting
 	}
 	if r.conn != nil {
@@ -94,11 +99,11 @@ type Manager struct {
 	nowFn   func() time.Time
 	baseCtx context.Context
 
-	mu             sync.Mutex
-	runtimes       map[string]*monitorRuntime
-	dispatchQueue  []string // ordered monitor IDs with pendingEvent != nil
-	dispatchNotify chan struct{}
-	onMonitorEvent func(ctx context.Context, ev MonitorEvent)
+	mu               sync.Mutex
+	runtimes         map[string]*monitorRuntime
+	dispatchQueue    []string // ordered monitor IDs with pendingEvent != nil
+	dispatchNotify   chan struct{}
+	onMonitorEvent   func(ctx context.Context, ev MonitorEvent)
 	started          bool
 	activeSwitches   int
 	activeRecoveries int
@@ -114,7 +119,7 @@ func NewManager(
 	redactor *redact.Redactor,
 	logger *slog.Logger,
 ) *Manager {
-	return NewManagerWithDeps(store, conn, realCellularSource{col: cell, conn: conn}, broker, redactor, logger)
+	return NewManagerWithDeps(store, conn, NewCellularStateSource(cell, conn), broker, redactor, logger)
 }
 
 // NewManagerWithDeps constructs a Manager with injectable BatchRunner and CellularStateSource (for tests).
@@ -376,6 +381,16 @@ func (m *Manager) startTickerLocked(rt *monitorRuntime) {
 	}()
 }
 
+func (m *Manager) isSwitchActiveLocked() bool {
+	return m.activeSwitches > 0 || (m.cell != nil && m.cell.SwitchState() == router.SwitchReconnecting)
+}
+
+func (m *Manager) clearExpiredSwitchPauseLocked(rt *monitorRuntime) {
+	if rt.pausedReason == PausedSwitching && !rt.awaitingBearerForGrace && !m.isSwitchActiveLocked() {
+		rt.pausedReason = ""
+	}
+}
+
 // ExecuteMonitorRound runs one scheduled probe round for monID, skipping overlapping ticks.
 func (m *Manager) ExecuteMonitorRound(ctx context.Context, monID string) {
 	m.mu.Lock()
@@ -385,13 +400,14 @@ func (m *Manager) ExecuteMonitorRound(ctx context.Context, monID string) {
 		return
 	}
 	now := m.nowFn()
-	if m.activeSwitches > 0 || (m.cell != nil && m.cell.SwitchState() == router.SwitchReconnecting) {
+	if m.isSwitchActiveLocked() {
 		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace {
 			m.enterSwitchStartedLocked(rt)
 		}
 		m.mu.Unlock()
 		return
 	}
+	m.clearExpiredSwitchPauseLocked(rt)
 	if rt.pausedReason == PausedPostSwitchGrace {
 		if !rt.graceUntil.IsZero() && now.Before(rt.graceUntil) {
 			m.mu.Unlock()
@@ -401,14 +417,19 @@ func (m *Manager) ExecuteMonitorRound(ctx context.Context, monID string) {
 		rt.pausedReason = ""
 	}
 	if m.activeRecoveries > 0 && rt.config.Config.Executor == ExecutorRouterCellular {
-		if rt.pausedReason != PausedCellularRecovery {
+		changed := false
+		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace && rt.pausedReason != PausedCellularRecovery && !rt.awaitingBearerForGrace {
 			resetRuntimeStatsLocked(rt)
 			rt.pausedReason = PausedCellularRecovery
 			rt.awaitingBearerForGrace = false
 			rt.bearerWaitUntil = time.Time{}
 			rt.graceUntil = time.Time{}
+			changed = true
 		}
 		m.mu.Unlock()
+		if changed {
+			m.publishMonitorUpdated("recovery_started", monID)
+		}
 		return
 	}
 	// If awaiting bearer IP readiness and deadline has not passed, promote to Phase B if snapshot is ready.
@@ -533,7 +554,7 @@ func (m *Manager) HandleSwitchLifecycle(ev cellular.SwitchLifecycleEvent) {
 		}
 		if ev.Superseded {
 			changed := false
-			if m.activeSwitches == 0 {
+			if !m.isSwitchActiveLocked() {
 				for _, rt := range m.runtimes {
 					if rt.config.Enabled && rt.pausedReason == PausedSwitching && !rt.awaitingBearerForGrace {
 						rt.pausedReason = ""
@@ -558,6 +579,10 @@ func (m *Manager) HandleSwitchLifecycle(ev cellular.SwitchLifecycleEvent) {
 
 		case "completed":
 			if ev.Superseded {
+				continue
+			}
+			if !ev.OK && m.isSwitchActiveLocked() {
+				m.enterSwitchStartedLocked(rt)
 				continue
 			}
 			resetRuntimeStatsLocked(rt)
@@ -632,7 +657,7 @@ func (m *Manager) BeginCellularRecovery() func() {
 		if !rt.config.Enabled || rt.config.Config.Executor != ExecutorRouterCellular {
 			continue
 		}
-		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace && rt.pausedReason != PausedCellularRecovery {
+		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace && rt.pausedReason != PausedCellularRecovery && !rt.awaitingBearerForGrace {
 			resetRuntimeStatsLocked(rt)
 			rt.pausedReason = PausedCellularRecovery
 			rt.awaitingBearerForGrace = false
@@ -675,6 +700,16 @@ func (m *Manager) applyRoundOutcomeLocked(rt *monitorRuntime, startEpoch uint64,
 		return false
 	}
 
+	// Guard against rounds finishing while a SIM switch, data reconnect, or post-timeout helper guard is active.
+	if m.isSwitchActiveLocked() {
+		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace {
+			m.enterSwitchStartedLocked(rt)
+		}
+		rt.lastCheckedAt = now
+		return true
+	}
+	m.clearExpiredSwitchPauseLocked(rt)
+
 	// 1. Transport or telemetry failure isolation
 	if exec.PausedReason == PausedRouterUnreachable || exec.PausedReason == PausedTelemetryUnavailable {
 		m.expirePhaseAIfDueLocked(rt, now)
@@ -689,18 +724,9 @@ func (m *Manager) applyRoundOutcomeLocked(rt *monitorRuntime, startEpoch uint64,
 		return true
 	}
 
-	// Guard against rounds finishing while a SIM switch is still actively reconnecting.
-	if m.activeSwitches > 0 || (m.cell != nil && m.cell.SwitchState() == router.SwitchReconnecting) {
-		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace {
-			m.enterSwitchStartedLocked(rt)
-		}
-		rt.lastCheckedAt = now
-		return true
-	}
-
 	// Guard against rounds finishing while a multi-step cellular recovery workflow is paused ahead of reconnect/switch.
 	if m.activeRecoveries > 0 && rt.config.Config.Executor == ExecutorRouterCellular {
-		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace && rt.pausedReason != PausedCellularRecovery {
+		if rt.pausedReason != PausedSwitching && rt.pausedReason != PausedPostSwitchGrace && rt.pausedReason != PausedCellularRecovery && !rt.awaitingBearerForGrace {
 			resetRuntimeStatsLocked(rt)
 			rt.pausedReason = PausedCellularRecovery
 			rt.awaitingBearerForGrace = false
@@ -963,7 +989,7 @@ func (m *Manager) dispatchOne(ctx context.Context) bool {
 			continue
 		}
 		if rt.config.Config.Executor == ExecutorRouterCellular {
-			if m.activeSwitches > 0 || (m.cell != nil && m.cell.SwitchState() == router.SwitchReconnecting) {
+			if m.isSwitchActiveLocked() {
 				continue
 			}
 			if cand.Slot != 0 && rt.lastSlot != 0 && cand.Slot != rt.lastSlot {
@@ -1190,6 +1216,7 @@ func (m *Manager) ListViews() ([]MonitorView, error) {
 			Probes: []ProbeDiagnostic{},
 		}
 		if rt, ok := m.runtimes[mon.ID]; ok {
+			m.clearExpiredSwitchPauseLocked(rt)
 			rtSnap = snapshotRuntimeLocked(rt)
 		}
 		usedBy := refsMap[mon.ID]
@@ -1222,6 +1249,7 @@ func (m *Manager) GetView(id string) (*MonitorView, error) {
 		Probes: []ProbeDiagnostic{},
 	}
 	if rt, ok := m.runtimes[mon.ID]; ok {
+		m.clearExpiredSwitchPauseLocked(rt)
 		rtSnap = snapshotRuntimeLocked(rt)
 	}
 	m.mu.Unlock()
@@ -1263,6 +1291,7 @@ func (m *Manager) OverviewCounts() OverviewCounts {
 				continue
 			}
 			counts.Enabled++
+			m.clearExpiredSwitchPauseLocked(rt)
 			countRuntimeBucketLocked(rt, &counts)
 		}
 		m.mu.Unlock()

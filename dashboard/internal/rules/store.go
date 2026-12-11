@@ -46,8 +46,8 @@ type ActionConfig struct {
 	Type string `json:"type"` // send_sms | delay | reconnect_data | switch_sim | exec_shell | webhook
 
 	// send_sms (slot_mode is also shared with reconnect_data)
-	Recipient   string `json:"recipient,omitempty"`     // dialable number or context template
-	SlotMode    string `json:"slot_mode,omitempty"`     // slot_1 | slot_2 | same_as_incoming | active_data_slot
+	Recipient   string `json:"recipient,omitempty"` // dialable number or context template
+	SlotMode    string `json:"slot_mode,omitempty"` // slot_1 | slot_2 | same_as_incoming | active_data_slot
 	Template    string `json:"template,omitempty"`
 	WaitForSent bool   `json:"wait_for_sent,omitempty"` // wait for router smsd OTA sent/ confirmation
 
@@ -170,13 +170,13 @@ type CompiledRule struct {
 type Store struct {
 	db *sql.DB
 
-	cacheMu          sync.RWMutex
-	exprCache        map[exprCacheKey]*compiledExpr
-	actionsCache     map[string][]ActionConfig
-	cachedRules      []CompiledRule
-	cachedValid      bool
-	cachedChanges    int64
-	cachedDataVer    int64
+	cacheMu       sync.RWMutex
+	exprCache     map[exprCacheKey]*compiledExpr
+	actionsCache  map[string][]ActionConfig
+	cachedRules   []CompiledRule
+	cachedValid   bool
+	cachedChanges int64
+	cachedDataVer int64
 }
 
 // NewStore creates a rules Store.
@@ -453,6 +453,7 @@ func (s *Store) SaveRuleWithOutboundIDs(id string, in Rule, outboundRuleIDs map[
 		return nil, &RuleValidationError{Message: "at least one action is required"}
 	}
 	isSMSRule := in.Kind == dsl.KindTrigger && in.TriggerSource == dsl.TriggerSourceInboundSMS
+	totalDelaySeconds := 0
 	for i := range in.Actions {
 		a := &in.Actions[i]
 		switch a.Type {
@@ -479,6 +480,10 @@ func (s *Store) SaveRuleWithOutboundIDs(id string, in Rule, outboundRuleIDs map[
 		case "delay":
 			if a.DelaySeconds < 1 || a.DelaySeconds > 300 {
 				return nil, &RuleValidationError{Message: fmt.Sprintf("action %d (delay): delay_seconds must be between 1 and 300", i+1)}
+			}
+			totalDelaySeconds += a.DelaySeconds
+			if totalDelaySeconds > 300 {
+				return nil, &RuleValidationError{Message: "total delay_seconds across actions in a rule must not exceed 300"}
 			}
 		case "reconnect_data":
 			if a.SlotMode == "" {

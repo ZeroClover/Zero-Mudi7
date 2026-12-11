@@ -18,6 +18,9 @@ import (
 // ErrSlotNotActive indicates a reconnect request targeted a SIM slot that is not currently active.
 var ErrSlotNotActive = errors.New("requested SIM slot is not the active data slot")
 
+// ErrTransitionInProgress indicates a cellular SIM switch or data reconnect is already running.
+var ErrTransitionInProgress = errors.New("cellular transition already in progress")
+
 // SwitchSIMRequest triggers a confirmation-gated manual data SIM switch.
 type SwitchSIMRequest struct {
 	TargetSlot  int  `json:"target_slot"`
@@ -245,6 +248,12 @@ func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest
 	if c.connector == nil || c.scheduler == nil {
 		return nil, router.ErrNoRouterEndpoint
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if c.IsReconnectInFlight() {
+		return nil, ErrTransitionInProgress
+	}
 
 	otherSlot := 1
 	if req.TargetSlot == 1 {
@@ -257,45 +266,155 @@ func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest
 	auditHook := c.switchAuditHook
 	c.mu.RUnlock()
 
+	var doneCh chan SwitchOutcome
 	err := c.scheduler.WithModemMutex(func() error {
-		dispatchCtx, dispatchCancel := context.WithTimeout(ctx, c.dispatchTimeout())
-		defer dispatchCancel()
-
-		// Resolve location_id before any router mutation so a discovery error cannot leave
-		// slot_priority partially modified.
-		locID, locErr := c.resolveFailoverLocationID(dispatchCtx)
-		if locErr != nil {
-			return locErr
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
+		if c.IsReconnectInFlight() {
+			return ErrTransitionInProgress
+		}
+		dispatchErr := func() error {
+			baseCtx := ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			preflightCtx, preflightCancel := context.WithTimeout(baseCtx, c.dispatchTimeout())
+			defer preflightCancel()
 
-		if req.PinPriority {
-			prioCmd := fmt.Sprintf(`ubus call cellular.modem set_slot_priority_config '{"bus":"cpu","slot_priority":[%d,%d]}'`,
-				req.TargetSlot, otherSlot)
-			prioOut, errOut, err := c.connector.RunCommandNoRetry(dispatchCtx, prioCmd, nil)
+			// Resolve location_id before any router mutation so a discovery error cannot leave
+			// slot_priority partially modified.
+			locID, locErr := c.resolveFailoverLocationID(preflightCtx)
+			if locErr != nil {
+				return locErr
+			}
+
+			// Deep-merge only failover.current_sim via cellular.modem set_feature_config.
+			// This works identically whether automatic failover (enable_switch) is enabled or disabled
+			// without overwriting enable_switch, esim2_enable, slot_type, or timing settings.
+			switchCmd, marshalErr := buildSetCurrentSimCmd(locID, req.TargetSlot)
+			if marshalErr != nil {
+				return fmt.Errorf("build set_feature_config command: %w", marshalErr)
+			}
+
+			// Abort side-effect free if the caller canceled before the first mutating command;
+			// once mutation begins, detach from caller cancellation so ownership & grace window always register.
+			if baseCtx.Err() != nil {
+				return baseCtx.Err()
+			}
+			mutCtx, mutCancel := context.WithTimeout(context.WithoutCancel(baseCtx), c.dispatchTimeout())
+			defer mutCancel()
+
+			if req.PinPriority {
+				prioCmd := fmt.Sprintf(`ubus call cellular.modem set_slot_priority_config '{"bus":"cpu","slot_priority":[%d,%d]}'`,
+					req.TargetSlot, otherSlot)
+				prioOut, errOut, err := c.connector.RunCommandNoRetry(mutCtx, prioCmd, nil)
+				if err != nil {
+					if isSwitchTransportUncertain(err) {
+						if logger != nil {
+							logger.Warn("set_slot_priority_config lost ssh transport; entering reconnect grace window", "target_slot", req.TargetSlot)
+						}
+						return nil
+					}
+					return fmt.Errorf("set_slot_priority_config failed (%s): %w", string(errOut), err)
+				}
+				if rpcErr := extractRPCError(prioOut); rpcErr != "" {
+					return fmt.Errorf("set_slot_priority_config failed: %s", rpcErr)
+				}
+				// Check whether priority pinning already switched active data bearer before dispatching set_feature_config.
+				checkCmd := fmt.Sprintf(`echo "===MS==="; ubus call cellular.modem status "{}"; echo "===CM==="; ubus call cellular.cm cm_get_status '{"bus":"cpu","slot":%d}'`, req.TargetSlot)
+				checkOut, _, checkErr := c.connector.RunCommandNoRetry(mutCtx, checkCmd, nil)
+				if checkErr != nil {
+					if isSwitchTransportUncertain(checkErr) {
+						if logger != nil {
+							logger.Warn("post-priority status check lost ssh transport; entering reconnect grace window", "target_slot", req.TargetSlot)
+						}
+						return nil
+					}
+				} else {
+					secs := splitSections(string(checkOut))
+					var ms struct {
+						Modems []struct {
+							CurrentSimSlot int `json:"current_sim_slot"`
+						} `json:"modems"`
+					}
+					var cm struct {
+						CMs []struct {
+							Status int `json:"status"`
+						} `json:"cms"`
+					}
+					_ = parseSectionJSON(secs["MS"], &ms)
+					_ = parseSectionJSON(secs["CM"], &cm)
+					if len(ms.Modems) > 0 && len(cm.CMs) > 0 &&
+						ms.Modems[0].CurrentSimSlot == req.TargetSlot && cm.CMs[0].Status == 7 {
+						if logger != nil {
+							logger.Info("priority pinning already switched active slot; skipping redundant SIM switch", "target_slot", req.TargetSlot)
+						}
+						return nil
+					}
+				}
+			}
+
+			out, errOut, err := c.connector.RunCommandNoRetry(mutCtx, switchCmd, nil)
 			if err != nil {
 				if isSwitchTransportUncertain(err) {
+					// WAN disconnects before SSH exit status returns still enter the reconnect grace window.
 					if logger != nil {
-						logger.Warn("set_slot_priority_config lost ssh transport; entering reconnect grace window", "target_slot", req.TargetSlot)
+						logger.Warn("set_feature_config SIM switch lost ssh transport; entering reconnect grace window", "target_slot", req.TargetSlot)
 					}
 					return nil
 				}
-				return fmt.Errorf("set_slot_priority_config failed (%s): %w", string(errOut), err)
+				return fmt.Errorf("set_feature_config SIM switch failed (%s): %w", string(errOut), err)
 			}
-			if rpcErr := extractRPCError(prioOut); rpcErr != "" {
-				return fmt.Errorf("set_slot_priority_config failed: %s", rpcErr)
+			if rpcErr := extractRPCError(out); rpcErr != "" {
+				c.mu.Lock()
+				c.failoverLocationID = ""
+				c.mu.Unlock()
+				return fmt.Errorf("set_feature_config SIM switch failed: %s", rpcErr)
 			}
-			// Check whether priority pinning already switched active data bearer before dispatching set_feature_config.
-			checkCmd := fmt.Sprintf(`echo "===MS==="; ubus call cellular.modem status "{}"; echo "===CM==="; ubus call cellular.cm cm_get_status '{"bus":"cpu","slot":%d}'`, req.TargetSlot)
-			checkOut, _, checkErr := c.connector.RunCommandNoRetry(dispatchCtx, checkCmd, nil)
-			if checkErr != nil {
-				if isSwitchTransportUncertain(checkErr) {
-					if logger != nil {
-						logger.Warn("post-priority status check lost ssh transport; entering reconnect grace window", "target_slot", req.TargetSlot)
-					}
-					return nil
+			return nil
+		}()
+		if dispatchErr != nil {
+			return dispatchErr
+		}
+
+		// Commit transition counters and EnterSwitchWindow before releasing WithModemMutex
+		// so queued ReconnectData calls observe IsSwitchReconnecting() == true without TOCTOU.
+		c.Invalidate()
+		if logger != nil {
+			logger.Info("dispatched data SIM switch", "target_slot", req.TargetSlot, "pin_priority", req.PinPriority)
+		}
+
+		c.mu.Lock()
+		c.switchInFlight++
+		c.switchReconnecting++
+		c.switchEpoch++
+		prevSlot := c.lastSlot
+		if prevSlot == 0 && c.snapshot != nil {
+			prevSlot = c.snapshot.CurrentSimSlot
+		}
+		c.mu.Unlock()
+		c.notifySwitchLifecycle(SwitchLifecycleEvent{
+			Phase:    "started",
+			Kind:     router.SwitchKindManual,
+			Slot:     req.TargetSlot,
+			PrevSlot: prevSlot,
+		})
+
+		doneCh = make(chan SwitchOutcome, 1)
+		c.connector.EnterSwitchWindow(
+			context.Background(),
+			router.SwitchKindManual,
+			req.TargetSlot,
+			0,
+			false,
+			func(pollCtx context.Context) (bool, error) {
+				cmd := fmt.Sprintf(`echo "===MS==="; ubus call cellular.modem status "{}"; echo "===CM==="; ubus call cellular.cm cm_get_status '{"bus":"cpu","slot":%d}'`, req.TargetSlot)
+				out, _, err := c.connector.RunCommand(pollCtx, cmd, nil)
+				if err != nil {
+					return false, err
 				}
-			} else {
-				secs := splitSections(string(checkOut))
+				sections := splitSections(string(out))
 				var ms struct {
 					Modems []struct {
 						CurrentSimSlot int `json:"current_sim_slot"`
@@ -306,140 +425,88 @@ func (c *Collector) startSwitchDataSIM(ctx context.Context, req SwitchSIMRequest
 						Status int `json:"status"`
 					} `json:"cms"`
 				}
-				_ = parseSectionJSON(secs["MS"], &ms)
-				_ = parseSectionJSON(secs["CM"], &cm)
-				if len(ms.Modems) > 0 && len(cm.CMs) > 0 &&
-					ms.Modems[0].CurrentSimSlot == req.TargetSlot && cm.CMs[0].Status == 7 {
-					if logger != nil {
-						logger.Info("priority pinning already switched active slot; skipping redundant SIM switch", "target_slot", req.TargetSlot)
-					}
-					return nil
+				_ = parseSectionJSON(sections["MS"], &ms)
+				_ = parseSectionJSON(sections["CM"], &cm)
+				if len(ms.Modems) > 0 && len(cm.CMs) > 0 {
+					return ms.Modems[0].CurrentSimSlot == req.TargetSlot && cm.CMs[0].Status == 7, nil
 				}
-			}
-		}
-
-		// Deep-merge only failover.current_sim via cellular.modem set_feature_config.
-		// This works identically whether automatic failover (enable_switch) is enabled or disabled
-		// without overwriting enable_switch, esim2_enable, slot_type, or timing settings.
-		switchCmd, marshalErr := buildSetCurrentSimCmd(locID, req.TargetSlot)
-		if marshalErr != nil {
-			return fmt.Errorf("build set_feature_config command: %w", marshalErr)
-		}
-		out, errOut, err := c.connector.RunCommandNoRetry(dispatchCtx, switchCmd, nil)
-		if err != nil {
-			if isSwitchTransportUncertain(err) {
-				// WAN disconnects before SSH exit status returns still enter the reconnect grace window.
-				if logger != nil {
-					logger.Warn("set_feature_config SIM switch lost ssh transport; entering reconnect grace window", "target_slot", req.TargetSlot)
-				}
-				return nil
-			}
-			return fmt.Errorf("set_feature_config SIM switch failed (%s): %w", string(errOut), err)
-		}
-		if rpcErr := extractRPCError(out); rpcErr != "" {
-			c.mu.Lock()
-			c.failoverLocationID = ""
-			c.mu.Unlock()
-			return fmt.Errorf("set_feature_config SIM switch failed: %s", rpcErr)
-		}
+				return false, nil
+			},
+			func(ok bool, errMsg string) {
+				doneCh <- c.finalizeSwitch(ok, errMsg, router.SwitchKindManual, prevSlot, req.TargetSlot, 0, req.TargetSlot, startedAt, emitManualAudit, auditHook, nil)
+			},
+		)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	c.Invalidate()
-	if logger != nil {
-		logger.Info("dispatched data SIM switch", "target_slot", req.TargetSlot, "pin_priority", req.PinPriority)
-	}
-
-	c.mu.Lock()
-	c.switchInFlight++
-	c.switchReconnecting++
-	c.switchEpoch++
-	prevSlot := c.lastSlot
-	if prevSlot == 0 && c.snapshot != nil {
-		prevSlot = c.snapshot.CurrentSimSlot
-	}
-	c.mu.Unlock()
-	c.notifySwitchLifecycle(SwitchLifecycleEvent{
-		Phase:    "started",
-		Kind:     router.SwitchKindManual,
-		Slot:     req.TargetSlot,
-		PrevSlot: prevSlot,
-	})
-
-	doneCh := make(chan SwitchOutcome, 1)
-	c.connector.EnterSwitchWindow(
-		context.Background(),
-		router.SwitchKindManual,
-		req.TargetSlot,
-		0,
-		false,
-		func(pollCtx context.Context) (bool, error) {
-			cmd := fmt.Sprintf(`echo "===MS==="; ubus call cellular.modem status "{}"; echo "===CM==="; ubus call cellular.cm cm_get_status '{"bus":"cpu","slot":%d}'`, req.TargetSlot)
-			out, _, err := c.connector.RunCommand(pollCtx, cmd, nil)
-			if err != nil {
-				return false, err
-			}
-			sections := splitSections(string(out))
-			var ms struct {
-				Modems []struct {
-					CurrentSimSlot int `json:"current_sim_slot"`
-				} `json:"modems"`
-			}
-			var cm struct {
-				CMs []struct {
-					Status int `json:"status"`
-				} `json:"cms"`
-			}
-			_ = parseSectionJSON(sections["MS"], &ms)
-			_ = parseSectionJSON(sections["CM"], &cm)
-			if len(ms.Modems) > 0 && len(cm.CMs) > 0 {
-				return ms.Modems[0].CurrentSimSlot == req.TargetSlot && cm.CMs[0].Status == 7, nil
-			}
-			return false, nil
-		},
-		func(ok bool, errMsg string) {
-			doneCh <- c.finalizeSwitch(ok, errMsg, router.SwitchKindManual, prevSlot, req.TargetSlot, 0, req.TargetSlot, startedAt, emitManualAudit, auditHook, nil)
-		},
-	)
 	return doneCh, nil
 }
 
 func buildReconnectDataCmd(slot int) string {
-	return fmt.Sprintf(`nohup sh -c '
+	return fmt.Sprintf(`sh -c '
 slot=%d
+reconnected=0
 ensure_connect() {
-  ubus -t 10 call gl-session call "{\"module\":\"modem\",\"func\":\"set_connect\",\"params\":{\"bus\":\"cpu\",\"slot\":$slot}}" >/dev/null 2>&1 || true
+  trap "" EXIT INT TERM HUP
+  [ "$reconnected" = "1" ] && return 0
+  reconnected=1
+  ubus -t 5 call gl-session call "{\"module\":\"modem\",\"func\":\"set_connect\",\"params\":{\"bus\":\"cpu\",\"slot\":$slot}}" >/dev/null 2>&1 || true
 }
-trap ensure_connect EXIT INT TERM HUP
-ubus -t 10 call gl-session call "{\"module\":\"modem\",\"func\":\"disconnect\",\"params\":{\"bus\":\"cpu\",\"slot\":$slot}}" >/dev/null 2>&1 || true
+trap "" HUP
+trap "exit 1" INT TERM
+trap ensure_connect EXIT
+ubus -t 5 call gl-session call "{\"module\":\"modem\",\"func\":\"disconnect\",\"params\":{\"bus\":\"cpu\",\"slot\":$slot}}" >/dev/null 2>&1 || true
 i=0
-while [ "$i" -lt 16 ]; do
-  phase=$(ubus -t 3 call cellular.cm cm_get_dial_runtime_status "{\"bus\":\"cpu\",\"slot\":$slot}" 2>/dev/null | jsonfilter -e "@.phase" 2>/dev/null || true)
+while [ "$i" -lt 8 ]; do
+  phase=$(ubus -t 2 call cellular.cm cm_get_dial_runtime_status "{\"bus\":\"cpu\",\"slot\":$slot}" 2>/dev/null | jsonfilter -e "@.phase" 2>/dev/null || true)
   [ "$phase" = "0" ] && break
   sleep 1
   i=$((i + 1))
 done
-trap - EXIT INT TERM HUP
-ensure_connect
-' >/dev/null 2>&1 </dev/null &`, slot)
+' </dev/null >/dev/null 2>&1 &`, slot)
 }
 
 type dialRuntimeStatus struct {
-	Exists        bool  `json:"exists"`
-	Phase         int   `json:"phase"`
-	ActiveReqType int   `json:"active_req_type"`
-	Epoch         int64 `json:"epoch"`
-	DialStartSec  int64 `json:"dial_start_sec"`
+	Exists        *bool  `json:"exists"`
+	Phase         *int   `json:"phase"`
+	ActiveReqType *int   `json:"active_req_type"`
+	Epoch         *int64 `json:"epoch"`
+	DialStartSec  *int64 `json:"dial_start_sec"`
+}
+
+func (d dialRuntimeStatus) valid() bool {
+	return d.Exists != nil && *d.Exists && d.Phase != nil && d.ActiveReqType != nil && d.Epoch != nil && d.DialStartSec != nil
+}
+
+type ifaceAddrMinimal struct {
+	Address string `json:"address"`
 }
 
 type ifaceModemMinimal struct {
-	Up          bool              `json:"up"`
-	Uptime      int64             `json:"uptime"`
-	IPv4Address []json.RawMessage `json:"ipv4-address"`
-	IPv6Address []json.RawMessage `json:"ipv6-address"`
+	Up          *bool              `json:"up"`
+	Uptime      *int64             `json:"uptime"`
+	IPv4Address []ifaceAddrMinimal `json:"ipv4-address"`
+	IPv6Address []ifaceAddrMinimal `json:"ipv6-address"`
+}
+
+func (i ifaceModemMinimal) valid() bool {
+	return i.Up != nil && (!*i.Up || i.Uptime != nil)
+}
+
+func (i ifaceModemMinimal) hasAssignedIP() bool {
+	for _, a := range i.IPv4Address {
+		if strings.TrimSpace(a.Address) != "" {
+			return true
+		}
+	}
+	for _, a := range i.IPv6Address {
+		if strings.TrimSpace(a.Address) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Collector) startReconnectData(ctx context.Context, req ReconnectDataRequest, emitManualAudit bool) (int, <-chan SwitchOutcome, error) {
@@ -452,6 +519,12 @@ func (c *Collector) startReconnectData(ctx context.Context, req ReconnectDataReq
 	if c.connector == nil || c.scheduler == nil {
 		return 0, nil, router.ErrNoRouterEndpoint
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0, nil, ctx.Err()
+	}
+	if c.IsSwitchReconnecting() || c.IsReconnectInFlight() {
+		return 0, nil, ErrTransitionInProgress
+	}
 
 	startedAt := time.Now()
 	c.mu.RLock()
@@ -461,160 +534,213 @@ func (c *Collector) startReconnectData(ctx context.Context, req ReconnectDataReq
 
 	var (
 		activeSlot      int
+		preIFValid      bool
 		preUp           bool
 		preUptime       int64
+		preRTValid      bool
+		prePhase        int
 		preEpoch        int64
 		preDialStartSec int64
+		doneCh          chan SwitchOutcome
 	)
 
 	err := c.scheduler.WithModemMutex(func() error {
-		dispatchCtx, dispatchCancel := context.WithTimeout(ctx, c.dispatchTimeout())
-		defer dispatchCancel()
-
-		const preflightCmd = `echo "===MS==="; ubus call cellular.modem status "{}"; echo "===IF==="; ubus call network.interface.modem_cpu status "{}" 2>/dev/null || true; echo "===RT1==="; ubus call cellular.cm cm_get_dial_runtime_status '{"bus":"cpu","slot":1}' 2>/dev/null || true; echo "===RT2==="; ubus call cellular.cm cm_get_dial_runtime_status '{"bus":"cpu","slot":2}' 2>/dev/null || true`
-		out, errOut, err := c.connector.RunCommand(dispatchCtx, preflightCmd, nil)
-		if err != nil {
-			return fmt.Errorf("cellular preflight failed (%s): %w", string(errOut), err)
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
-		sections := splitSections(string(out))
-		var ms struct {
-			Modems []struct {
-				CurrentSimSlot int `json:"current_sim_slot"`
-			} `json:"modems"`
+		if c.IsSwitchReconnecting() || c.IsReconnectInFlight() {
+			return ErrTransitionInProgress
 		}
-		_ = parseSectionJSON(sections["MS"], &ms)
-		if len(ms.Modems) > 0 {
-			activeSlot = ms.Modems[0].CurrentSimSlot
-		}
-		if activeSlot != 1 && activeSlot != 2 {
-			return fmt.Errorf("active cellular SIM slot unavailable")
-		}
-		if req.Slot != 0 && req.Slot != activeSlot {
-			return fmt.Errorf("%w: slot %d is not active (active slot is %d)", ErrSlotNotActive, req.Slot, activeSlot)
-		}
-
-		var iface ifaceModemMinimal
-		if parseSectionJSON(sections["IF"], &iface) == nil {
-			preUp = iface.Up
-			preUptime = iface.Uptime
-		}
-		rtKey := fmt.Sprintf("RT%d", activeSlot)
-		var rt dialRuntimeStatus
-		if parseSectionJSON(sections[rtKey], &rt) == nil && rt.Exists {
-			preEpoch = rt.Epoch
-			preDialStartSec = rt.DialStartSec
-		}
-
-		reconnectCmd := buildReconnectDataCmd(activeSlot)
-		if _, errOut, err := c.connector.RunCommandNoRetry(dispatchCtx, reconnectCmd, nil); err != nil {
-			if isSwitchTransportUncertain(err) {
-				if logger != nil {
-					logger.Warn("reconnect_data lost ssh transport; entering reconnect grace window", "slot", activeSlot)
-				}
-				return nil
+		dispatchErr := func() error {
+			baseCtx := ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
 			}
-			return fmt.Errorf("reconnect_data dispatch failed (%s): %w", string(errOut), err)
+			preflightCtx, preflightCancel := context.WithTimeout(baseCtx, c.dispatchTimeout())
+			defer preflightCancel()
+
+			const preflightCmd = `echo "===MS==="; ubus call cellular.modem status "{}"; echo "===IF==="; ubus call network.interface.modem_cpu status "{}" 2>/dev/null || true; echo "===RT1==="; ubus call cellular.cm cm_get_dial_runtime_status '{"bus":"cpu","slot":1}' 2>/dev/null || true; echo "===RT2==="; ubus call cellular.cm cm_get_dial_runtime_status '{"bus":"cpu","slot":2}' 2>/dev/null || true`
+			out, errOut, err := c.connector.RunCommand(preflightCtx, preflightCmd, nil)
+			if err != nil {
+				return fmt.Errorf("cellular preflight failed (%s): %w", string(errOut), err)
+			}
+			sections := splitSections(string(out))
+			var ms struct {
+				Modems []struct {
+					CurrentSimSlot *int `json:"current_sim_slot"`
+				} `json:"modems"`
+			}
+			_ = parseSectionJSON(sections["MS"], &ms)
+			if len(ms.Modems) > 0 && ms.Modems[0].CurrentSimSlot != nil {
+				activeSlot = *ms.Modems[0].CurrentSimSlot
+			}
+			if activeSlot != 1 && activeSlot != 2 {
+				return fmt.Errorf("active cellular SIM slot unavailable")
+			}
+			if req.Slot != 0 && req.Slot != activeSlot {
+				return fmt.Errorf("%w: slot %d is not active (active slot is %d)", ErrSlotNotActive, req.Slot, activeSlot)
+			}
+
+			var iface ifaceModemMinimal
+			if parseSectionJSON(sections["IF"], &iface) == nil && iface.valid() {
+				preIFValid = true
+				preUp = *iface.Up
+				if iface.Uptime != nil {
+					preUptime = *iface.Uptime
+				}
+			}
+			rtKey := fmt.Sprintf("RT%d", activeSlot)
+			var rt dialRuntimeStatus
+			if parseSectionJSON(sections[rtKey], &rt) == nil && rt.valid() {
+				preRTValid = true
+				prePhase = *rt.Phase
+				preEpoch = *rt.Epoch
+				preDialStartSec = *rt.DialStartSec
+			}
+
+			// Abort side-effect free if the caller canceled before dispatching the detached helper;
+			// once dispatch begins, detach from caller cancellation so ownership & helper guard always register.
+			if baseCtx.Err() != nil {
+				return baseCtx.Err()
+			}
+			mutCtx, mutCancel := context.WithTimeout(context.WithoutCancel(baseCtx), c.dispatchTimeout())
+			defer mutCancel()
+
+			reconnectCmd := buildReconnectDataCmd(activeSlot)
+			if _, errOut, err := c.connector.RunCommandNoRetry(mutCtx, reconnectCmd, nil); err != nil {
+				if isSwitchTransportUncertain(err) {
+					if logger != nil {
+						logger.Warn("reconnect_data lost ssh transport; entering reconnect grace window", "slot", activeSlot)
+					}
+					return nil
+				}
+				return fmt.Errorf("reconnect_data dispatch failed (%s): %w", string(errOut), err)
+			}
+			return nil
+		}()
+		if dispatchErr != nil {
+			return dispatchErr
 		}
+
+		// Commit transition counters, helper guard window, and EnterSwitchWindow before releasing WithModemMutex
+		// so concurrent ReconnectData/SwitchDataSIM/SetSlotType calls observe ErrTransitionInProgress atomically.
+		c.Invalidate()
+		if logger != nil {
+			logger.Info("dispatched cellular data reconnect", "slot", activeSlot)
+		}
+
+		helperDur := c.helperMaxDuration()
+		c.mu.Lock()
+		c.bearerEpoch++
+		c.qos = nil
+		c.qosSlot = 0
+		if c.snapshot != nil {
+			next := cloneSnapshotLocked(c.snapshot, 24)
+			next.QoS = nil
+			c.snapshot = &next
+		}
+		c.switchInFlight++
+		c.switchReconnecting++
+		c.reconnectReconnecting++
+		c.reconnectGuardUntil = time.Now().Add(helperDur)
+		c.switchEpoch++
+		prevSlot := c.lastSlot
+		if prevSlot == 0 && c.snapshot != nil {
+			prevSlot = c.snapshot.CurrentSimSlot
+		}
+		if prevSlot == 0 {
+			prevSlot = activeSlot
+		}
+		c.mu.Unlock()
+		c.notifySwitchLifecycle(SwitchLifecycleEvent{
+			Phase:    "started",
+			Kind:     router.SwitchKindReconnect,
+			Slot:     activeSlot,
+			PrevSlot: prevSlot,
+		})
+
+		preAlreadyDisconnected := preIFValid && !preUp && (!preRTValid || prePhase != 7)
+		sawTransition := preAlreadyDisconnected
+		doneCh = make(chan SwitchOutcome, 1)
+		c.connector.EnterSwitchWindow(
+			context.Background(),
+			router.SwitchKindReconnect,
+			activeSlot,
+			0,
+			false,
+			func(pollCtx context.Context) (bool, error) {
+				cmd := fmt.Sprintf(
+					`echo "===MS==="; ubus call cellular.modem status "{}"; echo "===CM==="; ubus call cellular.cm cm_get_status '{"bus":"cpu","slot":%d}'; echo "===RT==="; ubus call cellular.cm cm_get_dial_runtime_status '{"bus":"cpu","slot":%d}' 2>/dev/null || true; echo "===IF==="; ubus call network.interface.modem_cpu status "{}" 2>/dev/null || true`,
+					activeSlot, activeSlot,
+				)
+				out, _, err := c.connector.RunCommand(pollCtx, cmd, nil)
+				if err != nil {
+					return false, err
+				}
+				sections := splitSections(string(out))
+				var ms struct {
+					Modems []struct {
+						CurrentSimSlot *int `json:"current_sim_slot"`
+					} `json:"modems"`
+				}
+				var cm struct {
+					CMs []struct {
+						Status *int `json:"status"`
+					} `json:"cms"`
+				}
+				var rt dialRuntimeStatus
+				var iface ifaceModemMinimal
+				msValid := parseSectionJSON(sections["MS"], &ms) == nil && len(ms.Modems) > 0 && ms.Modems[0].CurrentSimSlot != nil
+				cmValid := parseSectionJSON(sections["CM"], &cm) == nil && len(cm.CMs) > 0 && cm.CMs[0].Status != nil
+				rtValid := parseSectionJSON(sections["RT"], &rt) == nil && rt.valid()
+				ifValid := parseSectionJSON(sections["IF"], &iface) == nil && iface.valid()
+
+				if cmValid && *cm.CMs[0].Status != 7 {
+					sawTransition = true
+				}
+				if ifValid && !*iface.Up {
+					sawTransition = true
+				}
+				if preIFValid && preUp && ifValid && *iface.Up && iface.Uptime != nil && *iface.Uptime < preUptime {
+					sawTransition = true
+				}
+				if rtValid && *rt.Phase != 7 {
+					sawTransition = true
+				}
+				if preRTValid && rtValid && ((preEpoch > 0 && *rt.Epoch != preEpoch) || (preDialStartSec > 0 && *rt.DialStartSec != preDialStartSec)) {
+					sawTransition = true
+				}
+
+				if !sawTransition || !msValid || !cmValid || !ifValid {
+					return false, nil
+				}
+				ipReady := *iface.Up && iface.hasAssignedIP()
+				if *ms.Modems[0].CurrentSimSlot != activeSlot || *cm.CMs[0].Status != 7 || !ipReady {
+					return false, nil
+				}
+				if preRTValid && !rtValid {
+					return false, nil
+				}
+				if rtValid {
+					if *rt.Phase != 7 || *rt.ActiveReqType != 0 {
+						return false, nil
+					}
+					if !preAlreadyDisconnected && preRTValid && (preEpoch > 0 || preDialStartSec > 0) &&
+						*rt.Epoch == preEpoch && *rt.DialStartSec == preDialStartSec {
+						return false, nil
+					}
+				}
+				return true, nil
+			},
+			func(ok bool, errMsg string) {
+				doneCh <- c.finalizeSwitch(ok, errMsg, router.SwitchKindReconnect, prevSlot, activeSlot, 0, activeSlot, startedAt, emitManualAudit, auditHook, nil)
+			},
+		)
 		return nil
 	})
 	if err != nil {
 		return 0, nil, err
 	}
-
-	c.Invalidate()
-	if logger != nil {
-		logger.Info("dispatched cellular data reconnect", "slot", activeSlot)
-	}
-
-	c.mu.Lock()
-	c.qos = nil
-	c.qosSlot = 0
-	c.switchInFlight++
-	c.switchReconnecting++
-	c.switchEpoch++
-	prevSlot := c.lastSlot
-	if prevSlot == 0 && c.snapshot != nil {
-		prevSlot = c.snapshot.CurrentSimSlot
-	}
-	if prevSlot == 0 {
-		prevSlot = activeSlot
-	}
-	c.mu.Unlock()
-	c.notifySwitchLifecycle(SwitchLifecycleEvent{
-		Phase:    "started",
-		Kind:     router.SwitchKindReconnect,
-		Slot:     activeSlot,
-		PrevSlot: prevSlot,
-	})
-
-	sawTransition := !preUp
-	doneCh := make(chan SwitchOutcome, 1)
-	c.connector.EnterSwitchWindow(
-		context.Background(),
-		router.SwitchKindReconnect,
-		activeSlot,
-		0,
-		false,
-		func(pollCtx context.Context) (bool, error) {
-			cmd := fmt.Sprintf(
-				`echo "===MS==="; ubus call cellular.modem status "{}"; echo "===CM==="; ubus call cellular.cm cm_get_status '{"bus":"cpu","slot":%d}'; echo "===RT==="; ubus call cellular.cm cm_get_dial_runtime_status '{"bus":"cpu","slot":%d}' 2>/dev/null || true; echo "===IF==="; ubus call network.interface.modem_cpu status "{}" 2>/dev/null || true`,
-				activeSlot, activeSlot,
-			)
-			out, _, err := c.connector.RunCommand(pollCtx, cmd, nil)
-			if err != nil {
-				sawTransition = true
-				return false, err
-			}
-			sections := splitSections(string(out))
-			var ms struct {
-				Modems []struct {
-					CurrentSimSlot int `json:"current_sim_slot"`
-				} `json:"modems"`
-			}
-			var cm struct {
-				CMs []struct {
-					Status int `json:"status"`
-				} `json:"cms"`
-			}
-			var rt dialRuntimeStatus
-			var iface ifaceModemMinimal
-			_ = parseSectionJSON(sections["MS"], &ms)
-			_ = parseSectionJSON(sections["CM"], &cm)
-			rtParsed := parseSectionJSON(sections["RT"], &rt) == nil && rt.Exists
-			_ = parseSectionJSON(sections["IF"], &iface)
-
-			curSlot := 0
-			if len(ms.Modems) > 0 {
-				curSlot = ms.Modems[0].CurrentSimSlot
-			}
-			cmStatus := 0
-			if len(cm.CMs) > 0 {
-				cmStatus = cm.CMs[0].Status
-			}
-			ipReady := iface.Up && (len(iface.IPv4Address) > 0 || len(iface.IPv6Address) > 0)
-
-			if cmStatus != 7 || !iface.Up || (preUp && iface.Up && iface.Uptime < preUptime) {
-				sawTransition = true
-			}
-			if rtParsed && (rt.Phase != 7 || (preEpoch > 0 && rt.Epoch != preEpoch) || (preDialStartSec > 0 && rt.DialStartSec != preDialStartSec)) {
-				sawTransition = true
-			}
-
-			if !sawTransition {
-				return false, nil
-			}
-			if curSlot != activeSlot || cmStatus != 7 || !ipReady {
-				return false, nil
-			}
-			if rtParsed && (rt.Phase != 7 || rt.ActiveReqType != 0) {
-				return false, nil
-			}
-			return true, nil
-		},
-		func(ok bool, errMsg string) {
-			doneCh <- c.finalizeSwitch(ok, errMsg, router.SwitchKindReconnect, prevSlot, activeSlot, 0, activeSlot, startedAt, emitManualAudit, auditHook, nil)
-		},
-	)
 	return activeSlot, doneCh, nil
 }
 
@@ -633,6 +759,12 @@ func (c *Collector) SetSlotType(ctx context.Context, req SlotTypeRequest) error 
 	if c.connector == nil || c.scheduler == nil {
 		return router.ErrNoRouterEndpoint
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if c.IsReconnectInFlight() {
+		return ErrTransitionInProgress
+	}
 
 	c.mu.RLock()
 	slot2WasActive := c.snapshot != nil && c.snapshot.CurrentSimSlot == 2
@@ -642,114 +774,126 @@ func (c *Collector) SetSlotType(ctx context.Context, req SlotTypeRequest) error 
 
 	startedAt := time.Now()
 	err := c.scheduler.WithModemMutex(func() error {
-		dispatchCtx, dispatchCancel := context.WithTimeout(ctx, c.dispatchTimeout())
-		defer dispatchCancel()
-		cmd := fmt.Sprintf(`ubus call gl-session call '{"module":"modem","func":"set_slot_type","params":{"bus":"cpu","slot":2,"type":%d}}'`, req.Type)
-		if _, errOut, err := c.connector.RunCommandNoRetry(dispatchCtx, cmd, nil); err != nil {
-			if isSwitchTransportUncertain(err) {
-				if logger != nil {
-					logger.Warn("set_slot_type lost ssh transport; entering reconnect grace window", "target_type", req.Type)
-				}
-				return nil
-			}
-			return fmt.Errorf("set_slot_type failed (%s): %w", string(errOut), err)
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
+		if c.IsReconnectInFlight() {
+			return ErrTransitionInProgress
+		}
+		dispatchErr := func() error {
+			baseCtx := ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			mutCtx, mutCancel := context.WithTimeout(context.WithoutCancel(baseCtx), c.dispatchTimeout())
+			defer mutCancel()
+			cmd := fmt.Sprintf(`ubus call gl-session call '{"module":"modem","func":"set_slot_type","params":{"bus":"cpu","slot":2,"type":%d}}'`, req.Type)
+			if _, errOut, err := c.connector.RunCommandNoRetry(mutCtx, cmd, nil); err != nil {
+				if isSwitchTransportUncertain(err) {
+					if logger != nil {
+						logger.Warn("set_slot_type lost ssh transport; entering reconnect grace window", "target_type", req.Type)
+					}
+					return nil
+				}
+				return fmt.Errorf("set_slot_type failed (%s): %w", string(errOut), err)
+			}
+			return nil
+		}()
+		if dispatchErr != nil {
+			return dispatchErr
+		}
+
+		c.Invalidate()
+		if logger != nil {
+			logger.Info("dispatched slot type switch", "slot", 2, "target_type", req.Type, "slot2_was_active", slot2WasActive)
+		}
+
+		c.mu.Lock()
+		c.switchInFlight++
+		c.switchReconnecting++
+		c.switchEpoch++
+		prevSlot := c.lastSlot
+		if prevSlot == 0 && c.snapshot != nil {
+			prevSlot = c.snapshot.CurrentSimSlot
+		}
+		c.mu.Unlock()
+		c.notifySwitchLifecycle(SwitchLifecycleEvent{
+			Phase:    "started",
+			Kind:     router.SwitchKindSlotType,
+			Slot:     prevSlot,
+			PrevSlot: prevSlot,
+		})
+
+		c.connector.EnterSwitchWindow(
+			context.Background(),
+			router.SwitchKindSlotType,
+			2,
+			req.Type,
+			slot2WasActive,
+			func(pollCtx context.Context) (bool, error) {
+				cmd := `echo "===FAILOVER==="; ubus call gl-session call '{"module":"modem","func":"get_slot_failover_config","params":{"bus":"cpu"}}'`
+				if slot2WasActive {
+					cmd += `; echo "===CM2==="; ubus call cellular.cm cm_get_status '{"bus":"cpu","slot":2}'`
+				}
+				out, _, err := c.connector.RunCommand(pollCtx, cmd, nil)
+				if err != nil {
+					return false, err
+				}
+				sections := splitSections(string(out))
+				var fw struct {
+					Result struct {
+						SlotType []struct {
+							Slot int `json:"slot"`
+							Type int `json:"type"`
+						} `json:"slot_type"`
+					} `json:"result"`
+				}
+				if err := parseSectionJSON(sections["FAILOVER"], &fw); err != nil {
+					return false, nil
+				}
+				typeMatched := false
+				for _, st := range fw.Result.SlotType {
+					if st.Slot == 2 && st.Type == req.Type {
+						typeMatched = true
+						break
+					}
+				}
+				if !typeMatched {
+					return false, nil
+				}
+				if !slot2WasActive {
+					return true, nil
+				}
+				var cm struct {
+					CMs []struct {
+						Status int `json:"status"`
+					} `json:"cms"`
+				}
+				if err := parseSectionJSON(sections["CM2"], &cm); err == nil && len(cm.CMs) > 0 {
+					return cm.CMs[0].Status == 7, nil
+				}
+				return false, nil
+			},
+			func(ok bool, errMsg string) {
+				c.finalizeSwitch(ok, errMsg, router.SwitchKindSlotType, prevSlot, 2, req.Type, 0, startedAt, true, auditHook, func() {
+					if req.Type == 1 {
+						_, _ = c.RefreshESIM(context.Background())
+						return
+					}
+					c.mu.Lock()
+					c.esim = nil
+					if c.snapshot != nil {
+						next := cloneSnapshotLocked(c.snapshot, 24)
+						next.ESIM = nil
+						c.snapshot = &next
+					}
+					c.mu.Unlock()
+				})
+			},
+		)
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-
-	c.Invalidate()
-	if logger != nil {
-		logger.Info("dispatched slot type switch", "slot", 2, "target_type", req.Type, "slot2_was_active", slot2WasActive)
-	}
-
-	c.mu.Lock()
-	c.switchInFlight++
-	c.switchReconnecting++
-	c.switchEpoch++
-	prevSlot := c.lastSlot
-	if prevSlot == 0 && c.snapshot != nil {
-		prevSlot = c.snapshot.CurrentSimSlot
-	}
-	c.mu.Unlock()
-	c.notifySwitchLifecycle(SwitchLifecycleEvent{
-		Phase:    "started",
-		Kind:     router.SwitchKindSlotType,
-		Slot:     prevSlot,
-		PrevSlot: prevSlot,
-	})
-
-	c.connector.EnterSwitchWindow(
-		context.Background(),
-		router.SwitchKindSlotType,
-		2,
-		req.Type,
-		slot2WasActive,
-		func(pollCtx context.Context) (bool, error) {
-			cmd := `echo "===FAILOVER==="; ubus call gl-session call '{"module":"modem","func":"get_slot_failover_config","params":{"bus":"cpu"}}'`
-			if slot2WasActive {
-				cmd += `; echo "===CM2==="; ubus call cellular.cm cm_get_status '{"bus":"cpu","slot":2}'`
-			}
-			out, _, err := c.connector.RunCommand(pollCtx, cmd, nil)
-			if err != nil {
-				return false, err
-			}
-			sections := splitSections(string(out))
-			var fw struct {
-				Result struct {
-					SlotType []struct {
-						Slot int `json:"slot"`
-						Type int `json:"type"`
-					} `json:"slot_type"`
-				} `json:"result"`
-			}
-			if err := parseSectionJSON(sections["FAILOVER"], &fw); err != nil {
-				return false, nil
-			}
-			typeMatched := false
-			for _, st := range fw.Result.SlotType {
-				if st.Slot == 2 && st.Type == req.Type {
-					typeMatched = true
-					break
-				}
-			}
-			if !typeMatched {
-				return false, nil
-			}
-			if !slot2WasActive {
-				return true, nil
-			}
-			var cm struct {
-				CMs []struct {
-					Status int `json:"status"`
-				} `json:"cms"`
-			}
-			if err := parseSectionJSON(sections["CM2"], &cm); err == nil && len(cm.CMs) > 0 {
-				return cm.CMs[0].Status == 7, nil
-			}
-			return false, nil
-		},
-		func(ok bool, errMsg string) {
-			c.finalizeSwitch(ok, errMsg, router.SwitchKindSlotType, prevSlot, 2, req.Type, 0, startedAt, true, auditHook, func() {
-				if req.Type == 1 {
-					_, _ = c.RefreshESIM(context.Background())
-					return
-				}
-				c.mu.Lock()
-				c.esim = nil
-				if c.snapshot != nil {
-					next := cloneSnapshotLocked(c.snapshot, 24)
-					next.ESIM = nil
-					c.snapshot = &next
-				}
-				c.mu.Unlock()
-			})
-		},
-	)
-
-	return nil
+	return err
 }
 
 func (c *Collector) finalizeSwitch(
@@ -775,8 +919,14 @@ func (c *Collector) finalizeSwitch(
 	c.switchEpoch++
 	prePollSeq := c.snapSeq
 	if kind == router.SwitchKindReconnect {
+		c.bearerEpoch++
 		c.qos = nil
 		c.qosSlot = 0
+		if c.snapshot != nil {
+			next := cloneSnapshotLocked(c.snapshot, 24)
+			next.QoS = nil
+			c.snapshot = &next
+		}
 	}
 	c.mu.Unlock()
 	if ok && !superseded {
@@ -798,6 +948,14 @@ func (c *Collector) finalizeSwitch(
 	c.mu.Lock()
 	if c.switchReconnecting > 0 {
 		c.switchReconnecting--
+	}
+	if kind == router.SwitchKindReconnect {
+		if c.reconnectReconnecting > 0 {
+			c.reconnectReconnecting--
+		}
+		if ok && !superseded {
+			c.reconnectGuardUntil = time.Time{}
+		}
 	}
 	if ok && !superseded && !bearerReady && c.snapSeq > prePollSeq && c.snapshot != nil &&
 		(observedSlot == 0 || c.snapshot.CurrentSimSlot == observedSlot) && isBearerReady(c.snapshot) {

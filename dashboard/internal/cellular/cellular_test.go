@@ -11,10 +11,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -602,13 +606,16 @@ func TestPinPriorityTransportDropSkipRedundantSwitchAndSupersededOutcome(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = col.startSwitchDataSIM(context.Background(), SwitchSIMRequest{TargetSlot: 2, Confirmed: true}, false)
+	ch2, err := col.startSwitchDataSIM(context.Background(), SwitchSIMRequest{TargetSlot: 2, Confirmed: true}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	supOut := <-ch1
 	if supOut.OK || !supOut.Superseded || supOut.ErrorCode != "switch_superseded" {
 		t.Fatalf("expected Superseded=true and ErrorCode=switch_superseded, got %+v", supOut)
+	}
+	if out2 := <-ch2; !out2.OK {
+		t.Fatalf("expected second switch to complete before step 4, got %+v", out2)
 	}
 
 	// 4. PollFast must drop stale cached QoS immediately when CurrentSimSlot changes
@@ -2174,7 +2181,7 @@ func TestReconnectDataAndWaitAndHandler(t *testing.T) {
 							var resp string
 							mu.Lock()
 							switch {
-							case strings.Contains(payload.Cmd, "nohup sh -c") && strings.Contains(payload.Cmd, `"func\":\"disconnect\"`):
+							case strings.Contains(payload.Cmd, "sh -c") && strings.Contains(payload.Cmd, `"func\":\"disconnect\"`):
 								dispatchedCmds = append(dispatchedCmds, payload.Cmd)
 								verifyPolls = 0
 								resp = ""
@@ -2357,5 +2364,704 @@ func TestReconnectDataAndWaitAndHandler(t *testing.T) {
 	var accepted map[string]any
 	if err := json.Unmarshal(recOK.Body.Bytes(), &accepted); err != nil || accepted["target_slot"] != float64(2) {
 		t.Fatalf("unexpected 202 payload: %s", recOK.Body.String())
+	}
+
+	// Wait for async 202 reconnect to finish cleanly before test teardown.
+	waitDone := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitDone) && col.IsSwitchReconnecting() {
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestBuildReconnectDataCmdShellExecution(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh unavailable")
+	}
+
+	extractInner := func(cmd string) string {
+		t.Helper()
+		const prefix = "sh -c '"
+		const suffix = "' </dev/null >/dev/null 2>&1 &"
+		if !strings.HasPrefix(cmd, prefix) || !strings.HasSuffix(cmd, suffix) {
+			t.Fatalf("unexpected reconnect command wrapper: %s", cmd)
+		}
+		if strings.Contains(cmd, "nohup") {
+			t.Fatalf("reconnect command must not depend on nohup: %s", cmd)
+		}
+		return strings.TrimSuffix(strings.TrimPrefix(cmd, prefix), suffix)
+	}
+
+	setupStubs := func(t *testing.T, mode string) (string, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		logFile := filepath.Join(tmp, "ubus.log")
+		pollCountFile := filepath.Join(tmp, "polls")
+
+		ubusStub := fmt.Sprintf(`#!/bin/sh
+echo "$*" >> %q
+case "$*" in
+  *cm_get_dial_runtime_status*)
+    n=0
+    [ -f %q ] && n=$(cat %q)
+    n=$((n + 1))
+    echo "$n" > %q
+    if [ %q = "normal" ] && [ "$n" -ge 2 ]; then
+      echo '{"phase":0}'
+    else
+      echo '{"phase":7}'
+    fi
+    ;;
+  *)
+    echo '{}'
+    ;;
+esac
+`, logFile, pollCountFile, pollCountFile, pollCountFile, mode)
+		if err := os.WriteFile(filepath.Join(binDir, "ubus"), []byte(ubusStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		jfStub := `#!/bin/sh
+in=$(cat)
+case "$*" in
+  *"@.phase"*)
+    printf '%s' "$in" | sed -n 's/.*"phase":\([0-9]*\).*/\1/p'
+    ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(binDir, "jsonfilter"), []byte(jfStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return binDir, logFile
+	}
+
+	t.Run("normal_disconnect_wait_set_connect", func(t *testing.T) {
+		binDir, logFile := setupStubs(t, "normal")
+		inner := strings.ReplaceAll(extractInner(buildReconnectDataCmd(2)), "sleep 1", "sleep 0.05")
+		cmd := exec.Command("sh", "-c", inner)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("script failed: %v out=%s", err, string(out))
+		}
+		raw, _ := os.ReadFile(logFile)
+		logStr := string(raw)
+		if strings.Count(logStr, `"func":"disconnect"`) != 1 || strings.Count(logStr, `"func":"set_connect"`) != 1 {
+			t.Fatalf("expected 1 disconnect and 1 set_connect, got log:\n%s", logStr)
+		}
+	})
+
+	t.Run("sigterm_mid_wait_runs_set_connect_once", func(t *testing.T) {
+		binDir, logFile := setupStubs(t, "hold")
+		inner := strings.ReplaceAll(extractInner(buildReconnectDataCmd(2)), "sleep 1", "sleep 0.1")
+		cmd := exec.Command("sh", "-c", inner)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if b, err := os.ReadFile(logFile); err == nil && strings.Contains(string(b), "cm_get_dial_runtime_status") {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+		raw, _ := os.ReadFile(logFile)
+		logStr := string(raw)
+		if strings.Count(logStr, `"func":"set_connect"`) != 1 {
+			t.Fatalf("expected exactly 1 set_connect on SIGTERM, got log:\n%s", logStr)
+		}
+	})
+}
+
+func TestReconnectDataVerifyRejectsSSHErrorMissingSectionsAndConcurrentConflict(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == "pw" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, fmt.Errorf("bad pass")
+		},
+	}
+	srvCfg.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var (
+		mu              sync.Mutex
+		verifyPolls     int
+		disconnectCalls int
+		switchCalls     int
+		slotTypeCalls   int
+		inDispatch      = make(chan struct{}, 1)
+		releaseDispatch = make(chan struct{})
+		holdPoll6       = make(chan struct{})
+		poll1Hit        = make(chan struct{}, 1)
+		poll6Hit        = make(chan struct{}, 1)
+	)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer func() { _ = nc.Close() }()
+				_, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for ncCh := range chans {
+					if ncCh.ChannelType() != "session" {
+						_ = ncCh.Reject(ssh.UnknownChannelType, "nope")
+						continue
+					}
+					ch, reqs2, err := ncCh.Accept()
+					if err != nil {
+						continue
+					}
+					go func() {
+						defer func() { _ = ch.Close() }()
+						for r := range reqs2 {
+							if r.Type != "exec" {
+								if r.WantReply {
+									_ = r.Reply(false, nil)
+								}
+								continue
+							}
+							var payload struct{ Cmd string }
+							_ = ssh.Unmarshal(r.Payload, &payload)
+							if r.WantReply {
+								_ = r.Reply(true, nil)
+							}
+							var (
+								resp   string
+								status uint32
+							)
+							mu.Lock()
+							switch {
+							case strings.Contains(payload.Cmd, "sh -c") && strings.Contains(payload.Cmd, `"func\":\"disconnect\"`):
+								disconnectCalls++
+								callNum := disconnectCalls
+								mu.Unlock()
+								if callNum == 1 {
+									select {
+									case inDispatch <- struct{}{}:
+									default:
+									}
+									<-releaseDispatch
+								}
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+								return
+							case strings.Contains(payload.Cmd, "set_feature_config"):
+								switchCalls++
+							case strings.Contains(payload.Cmd, "set_slot_type"):
+								slotTypeCalls++
+							case strings.Contains(payload.Cmd, "===RT1==="):
+								resp = "===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":2}]}\n" +
+									"===IF===\n{\"up\":true,\"uptime\":1800,\"ipv4-address\":[{\"address\":\"10.0.0.10\",\"mask\":29}]}\n" +
+									"===RT1===\n{\"exists\":true,\"phase\":0,\"active_req_type\":0,\"epoch\":10,\"dial_start_sec\":0}\n" +
+									"===RT2===\n{\"exists\":true,\"phase\":7,\"active_req_type\":0,\"epoch\":39,\"dial_start_sec\":1000}\n"
+							case strings.Contains(payload.Cmd, "===RT==="):
+								verifyPolls++
+								poll := verifyPolls
+								mu.Unlock()
+								switch poll {
+								case 1:
+									select {
+									case poll1Hit <- struct{}{}:
+									default:
+									}
+									// Poll 1: SSH command error -> MUST NOT latch sawTransition = true!
+									status = 255
+								case 2:
+									// Poll 2: missing CM and IF sections -> MUST NOT latch sawTransition = true!
+									resp = "===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":2}]}\n"
+								case 3:
+									// Poll 3: partial JSON omitting epoch/dial_start_sec and empty IF {} -> MUST NOT latch sawTransition or confirm!
+									resp = "===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":2}]}\n" +
+										"===CM===\n{\"cms\":[{\"slot\":2,\"status\":7}]}\n" +
+										"===RT===\n{\"exists\":true,\"phase\":7,\"active_req_type\":0}\n" +
+										"===IF===\n{}\n"
+								case 4:
+									// Poll 4: unchanged pre-disconnect session (epoch 39, dial_start_sec 1000, uptime 1805) -> MUST NOT complete!
+									resp = "===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":2}]}\n" +
+										"===CM===\n{\"cms\":[{\"slot\":2,\"status\":7}]}\n" +
+										"===RT===\n{\"exists\":true,\"phase\":7,\"active_req_type\":0,\"epoch\":39,\"dial_start_sec\":1000}\n" +
+										"===IF===\n{\"up\":true,\"uptime\":1805,\"ipv4-address\":[{\"address\":\"10.0.0.10\",\"mask\":29}],\"ipv6-address\":[]}\n"
+								case 5:
+									// Poll 5: new session (sawTransition=true) but ipv4-address contains only an empty {} object -> MUST NOT complete!
+									resp = "===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":2}]}\n" +
+										"===CM===\n{\"cms\":[{\"slot\":2,\"status\":7}]}\n" +
+										"===RT===\n{\"exists\":true,\"phase\":7,\"active_req_type\":0,\"epoch\":41,\"dial_start_sec\":1030}\n" +
+										"===IF===\n{\"up\":true,\"uptime\":2,\"ipv4-address\":[{}],\"ipv6-address\":[]}\n"
+								default:
+									select {
+									case poll6Hit <- struct{}{}:
+									default:
+									}
+									<-holdPoll6
+									// Poll 6+: brand-new session with non-empty assigned IPv4 address -> completes!
+									resp = "===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":2}]}\n" +
+										"===CM===\n{\"cms\":[{\"slot\":2,\"status\":7}]}\n" +
+										"===RT===\n{\"exists\":true,\"phase\":7,\"active_req_type\":0,\"epoch\":41,\"dial_start_sec\":1030}\n" +
+										"===IF===\n{\"up\":true,\"uptime\":3,\"ipv4-address\":[{\"address\":\"10.0.0.22\",\"mask\":29}],\"ipv6-address\":[]}\n"
+								}
+								if resp != "" {
+									_, _ = ch.Write([]byte(resp))
+								}
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: status}))
+								return
+							case strings.Contains(payload.Cmd, "===MODEM_INFO==="):
+								resp = synthetic3CCBatch
+							}
+							mu.Unlock()
+							if resp != "" {
+								_, _ = ch.Write([]byte(resp))
+							}
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: status}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	vault, _ := crypto.InitVault(dir, "verify-guard-test")
+	sqlDB, _ := db.Open(dir, vault)
+	defer func() { _ = sqlDB.Close() }()
+
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.ConnectorConfig{
+		KeepaliveInterval:    time.Second,
+		KeepaliveTimeout:     time.Second,
+		StandbyProbeInterval: time.Second,
+		DialTimeout:          time.Second,
+		SwitchGraceWindow:    3 * time.Second,
+		SwitchPollInterval:   20 * time.Millisecond,
+		SwitchCompletedHold:  50 * time.Millisecond,
+		FailbackThreshold:    2,
+	})
+	_, _ = conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
+	col := NewCollector(conn, sched, broker, red)
+
+	doneCh := make(chan SwitchOutcome, 1)
+	go func() {
+		out, err := col.ReconnectDataAndWait(context.Background(), ReconnectDataRequest{Slot: 2, Confirmed: true})
+		if err != nil {
+			t.Errorf("unexpected reconnect error: %v", err)
+		}
+		doneCh <- out
+	}()
+
+	// Wait until Caller A is mid-dispatch inside WithModemMutex
+	select {
+	case <-inDispatch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for caller A inside WithModemMutex dispatch")
+	}
+
+	// Queue competing Reconnect, SwitchSIM, and SetSlotType while Caller A holds WithModemMutex
+	h := NewHandler(col)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	var (
+		wg          sync.WaitGroup
+		recBusy     = httptest.NewRecorder()
+		switchBusy  = httptest.NewRecorder()
+		slotTypBusy = httptest.NewRecorder()
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		mux.ServeHTTP(recBusy, httptest.NewRequest(http.MethodPost, "/api/cellular/reconnect", strings.NewReader(`{"slot":2,"confirmed":true}`)))
+	}()
+	go func() {
+		defer wg.Done()
+		mux.ServeHTTP(switchBusy, httptest.NewRequest(http.MethodPost, "/api/cellular/switch-sim", strings.NewReader(`{"target_slot":1,"confirmed":true}`)))
+	}()
+	go func() {
+		defer wg.Done()
+		mux.ServeHTTP(slotTypBusy, httptest.NewRequest(http.MethodPost, "/api/cellular/slot-type", strings.NewReader(`{"slot":2,"type":1,"confirmed":true}`)))
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	close(releaseDispatch)
+	wg.Wait()
+
+	if recBusy.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for queued reconnect, got %d body=%s", recBusy.Code, recBusy.Body.String())
+	}
+	if switchBusy.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for queued SIM switch during reconnect, got %d body=%s", switchBusy.Code, switchBusy.Body.String())
+	}
+	if slotTypBusy.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for queued slot-type toggle during reconnect, got %d body=%s", slotTypBusy.Code, slotTypBusy.Body.String())
+	}
+
+	select {
+	case <-poll1Hit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for poll 1")
+	}
+
+	// Waiting for Poll 6 proves Polls 1..5 (SSH error, missing sections, partial JSON, unchanged session, and empty {} IP object) did NOT complete early.
+	select {
+	case <-poll6Hit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for poll 6 after empty-IP poll 5")
+	}
+	select {
+	case premature := <-doneCh:
+		t.Fatalf("reconnect completed prematurely before Poll 6 assigned IP: %+v", premature)
+	default:
+	}
+
+	close(holdPoll6)
+	select {
+	case out := <-doneCh:
+		if !out.OK {
+			t.Fatalf("expected reconnect to succeed on Poll 6 with assigned IP, got %+v", out)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reconnect completion")
+	}
+
+	mu.Lock()
+	gotPolls := verifyPolls
+	gotDisc := disconnectCalls
+	gotSw := switchCalls
+	gotST := slotTypeCalls
+	mu.Unlock()
+	if gotDisc != 1 || gotSw != 0 || gotST != 0 {
+		t.Fatalf("expected exactly 1 disconnect and 0 competing switches/slot-type calls, got disc=%d sw=%d st=%d", gotDisc, gotSw, gotST)
+	}
+	if gotPolls < 6 {
+		t.Fatalf("expected >= 6 verify polls (rejecting SSH error, missing sections, partial JSON, unchanged epoch, and empty IP object), got %d", gotPolls)
+	}
+}
+
+func TestReconnectTimeoutRetainsHelperGuardAndMidDispatchCancelRegistersOwnership(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == "pw" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, fmt.Errorf("bad pass")
+		},
+	}
+	srvCfg.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var (
+		mu               sync.Mutex
+		blockPreflight   = true
+		disconnectCalls  int
+		switchCalls      int
+		preflightEntered = make(chan struct{}, 1)
+		releasePreflight = make(chan struct{})
+		dispatchEntered  = make(chan struct{}, 1)
+		releaseDispatch  = make(chan struct{})
+	)
+	defer func() {
+		select {
+		case <-releasePreflight:
+		default:
+			close(releasePreflight)
+		}
+		select {
+		case <-releaseDispatch:
+		default:
+			close(releaseDispatch)
+		}
+	}()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer func() { _ = nc.Close() }()
+				_, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for ncCh := range chans {
+					if ncCh.ChannelType() != "session" {
+						_ = ncCh.Reject(ssh.UnknownChannelType, "nope")
+						continue
+					}
+					ch, reqs2, err := ncCh.Accept()
+					if err != nil {
+						continue
+					}
+					go func() {
+						defer func() { _ = ch.Close() }()
+						for r := range reqs2 {
+							if r.Type != "exec" {
+								if r.WantReply {
+									_ = r.Reply(false, nil)
+								}
+								continue
+							}
+							var payload struct{ Cmd string }
+							_ = ssh.Unmarshal(r.Payload, &payload)
+							if r.WantReply {
+								_ = r.Reply(true, nil)
+							}
+							var resp string
+							mu.Lock()
+							switch {
+							case strings.Contains(payload.Cmd, "===RT1==="):
+								shouldBlock := blockPreflight
+								mu.Unlock()
+								if shouldBlock {
+									select {
+									case preflightEntered <- struct{}{}:
+									default:
+									}
+									<-releasePreflight
+								}
+								resp = "===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":2}]}\n" +
+									"===IF===\n{\"up\":true,\"uptime\":1800,\"ipv4-address\":[{\"address\":\"10.0.0.10\",\"mask\":29}]}\n" +
+									"===RT1===\n{\"exists\":true,\"phase\":0,\"active_req_type\":0,\"epoch\":10,\"dial_start_sec\":0}\n" +
+									"===RT2===\n{\"exists\":true,\"phase\":7,\"active_req_type\":0,\"epoch\":39,\"dial_start_sec\":1000}\n"
+								_, _ = ch.Write([]byte(resp))
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+								return
+							case strings.Contains(payload.Cmd, "sh -c") && strings.Contains(payload.Cmd, `"func\":\"disconnect\"`):
+								disconnectCalls++
+								mu.Unlock()
+								select {
+								case dispatchEntered <- struct{}{}:
+								default:
+								}
+								<-releaseDispatch
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+								return
+							case strings.Contains(payload.Cmd, "set_feature_config"):
+								switchCalls++
+							case strings.Contains(payload.Cmd, "===RT==="):
+								// Always return unchanged old session so the short grace window times out.
+								resp = "===MS===\n{\"modems\":[{\"bus\":\"cpu\",\"current_sim_slot\":2}]}\n" +
+									"===CM===\n{\"cms\":[{\"slot\":2,\"status\":7}]}\n" +
+									"===RT===\n{\"exists\":true,\"phase\":7,\"active_req_type\":0,\"epoch\":39,\"dial_start_sec\":1000}\n" +
+									"===IF===\n{\"up\":true,\"uptime\":1805,\"ipv4-address\":[{\"address\":\"10.0.0.10\",\"mask\":29}],\"ipv6-address\":[]}\n"
+							case strings.Contains(payload.Cmd, "===MODEM_INFO==="):
+								resp = synthetic3CCBatch
+							}
+							mu.Unlock()
+							if resp != "" {
+								_, _ = ch.Write([]byte(resp))
+							}
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	vault, _ := crypto.InitVault(dir, "guard-cancel-test")
+	sqlDB, _ := db.Open(dir, vault)
+	defer func() { _ = sqlDB.Close() }()
+
+	red := redact.NewRedactor()
+	logger := redact.NewLogger(&bytes.Buffer{}, "debug", red)
+	broker := events.NewBroker()
+	credSvc := credentials.NewService(sqlDB, vault, red)
+	c1, _ := credSvc.Create(credentials.SaveRequest{
+		Name:       "Router",
+		Type:       credentials.TypeSSH,
+		SSHConfig:  &credentials.SSHConfig{Host: host, Port: port, Username: "root", Shell: "sh"},
+		SSHSecrets: &credentials.SSHSecretsInput{Password: &credentials.SecretInput{Mode: credentials.ModeReplace, Value: "pw"}},
+	})
+	conn, _ := router.NewConnector(sqlDB, credSvc, broker, red, logger, router.ConnectorConfig{
+		KeepaliveInterval:    time.Second,
+		KeepaliveTimeout:     time.Second,
+		StandbyProbeInterval: time.Second,
+		DialTimeout:          time.Second,
+		SwitchGraceWindow:    80 * time.Millisecond,
+		SwitchPollInterval:   20 * time.Millisecond,
+		SwitchCompletedHold:  20 * time.Millisecond,
+		FailbackThreshold:    2,
+	})
+	_, _ = conn.SetEndpoints(context.Background(), []router.EndpointInput{{CredentialID: c1.ID, Enabled: true}})
+	sched := router.NewScheduler(conn, broker, router.SchedulerConfig{})
+	col := NewCollector(conn, sched, broker, red)
+	col.SetReconnectHelperMaxDuration(450 * time.Millisecond)
+
+	// (a) Canceling ctx while read-only preflight is blocked must abort side-effect free.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preErrCh := make(chan error, 1)
+	go func() {
+		_, err := col.ReconnectData(preCtx, ReconnectDataRequest{Slot: 2, Confirmed: true})
+		preErrCh <- err
+	}()
+	select {
+	case <-preflightEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for preflight command")
+	}
+	preCancel()
+	select {
+	case err := <-preErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on preflight cancel, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled preflight to return")
+	}
+	close(releasePreflight)
+
+	mu.Lock()
+	if disconnectCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 disconnects after preflight cancel, got %d", disconnectCalls)
+	}
+	blockPreflight = false
+	mu.Unlock()
+	if col.IsReconnectInFlight() {
+		t.Fatal("expected IsReconnectInFlight() == false after side-effect-free preflight cancel")
+	}
+
+	// (b) Canceling HTTP r.Context() mid-dispatch must NOT drop transition ownership,
+	// and when the short grace window times out (80ms), the helper lifetime guard (450ms)
+	// must keep rejecting competing switch-sim and reconnect requests with 409 Conflict until expiry.
+	auditDone := make(chan SwitchOutcome, 1)
+	col.SetSwitchAuditHook(func(kind string, _ int, _ int, outcome SwitchOutcome) {
+		if kind == router.SwitchKindReconnect {
+			select {
+			case auditDone <- outcome:
+			default:
+			}
+		}
+	})
+
+	h := NewHandler(col)
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/api/cellular/reconnect", strings.NewReader(`{"slot":2,"confirmed":true}`)).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+	httpDone := make(chan struct{})
+	go func() {
+		defer close(httpDone)
+		mux.ServeHTTP(rec, req)
+	}()
+
+	select {
+	case <-dispatchEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reconnect dispatch to reach mock SSH")
+	}
+	// Cancel caller HTTP request context while mutating SSH command is in flight.
+	reqCancel()
+	time.Sleep(20 * time.Millisecond)
+	close(releaseDispatch)
+
+	select {
+	case <-httpDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for HTTP handler after mid-dispatch cancel")
+	}
+	if !col.IsReconnectInFlight() {
+		t.Fatal("expected IsReconnectInFlight() == true even after mid-dispatch HTTP context cancel")
+	}
+
+	// Wait for the short 80ms grace window to time out (reconnect_timeout).
+	select {
+	case out := <-auditDone:
+		if out.OK || out.ErrorCode != "reconnect_timeout" {
+			t.Fatalf("expected reconnect_timeout after short grace window, got %+v", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reconnect grace window timeout audit")
+	}
+
+	// Even after reconnect_timeout decremented reconnectReconnecting, the 450ms helper guard must remain active.
+	if !col.IsReconnectInFlight() {
+		t.Fatal("expected helper lifetime guard to keep IsReconnectInFlight() == true after short grace-window timeout")
+	}
+	swRec := httptest.NewRecorder()
+	mux.ServeHTTP(swRec, httptest.NewRequest(http.MethodPost, "/api/cellular/switch-sim", strings.NewReader(`{"target_slot":1,"confirmed":true}`)))
+	if swRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for switch-sim during post-timeout helper guard, got %d body=%s", swRec.Code, swRec.Body.String())
+	}
+	reRec := httptest.NewRecorder()
+	mux.ServeHTTP(reRec, httptest.NewRequest(http.MethodPost, "/api/cellular/reconnect", strings.NewReader(`{"slot":2,"confirmed":true}`)))
+	if reRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for reconnect during post-timeout helper guard, got %d body=%s", reRec.Code, reRec.Body.String())
+	}
+
+	// Once the 450ms helper guard expires, IsReconnectInFlight() must clear.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !col.IsReconnectInFlight() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if col.IsReconnectInFlight() {
+		t.Fatal("expected IsReconnectInFlight() == false once helper guard duration elapsed")
+	}
+	mu.Lock()
+	gotDisc := disconnectCalls
+	gotSw := switchCalls
+	mu.Unlock()
+	if gotDisc != 1 || gotSw != 0 {
+		t.Fatalf("expected exactly 1 disconnect and 0 switch_sim commands, got disc=%d sw=%d", gotDisc, gotSw)
 	}
 }

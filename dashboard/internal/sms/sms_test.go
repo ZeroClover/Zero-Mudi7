@@ -24,8 +24,8 @@ import (
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/unicode"
 
-	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/credentials"
+	"zero-mudi7/dashboard/internal/crypto"
 	"zero-mudi7/dashboard/internal/db"
 	"zero-mudi7/dashboard/internal/events"
 	"zero-mudi7/dashboard/internal/redact"
@@ -1428,5 +1428,64 @@ func TestSenderWaitForDelivery(t *testing.T) {
 	err = sender.WaitForDelivery(context.Background(), msgTimeout.ID, msgTimeout.SpoolBasename, 60*time.Millisecond)
 	if !errors.Is(err, ErrOutboundDeliveryTimeout) {
 		t.Fatalf("expected ErrOutboundDeliveryTimeout, got %v", err)
+	}
+	if !conn.IsConnected() {
+		t.Fatalf("expected SSH connector to stay healthy/connected after WaitForDelivery timeout (no DeadlineExceeded failover)")
+	}
+
+	// 4. Two transient "missing" probes followed by "sent" must succeed without fabricating a failure
+	msgTransient, err := sender.Send(context.Background(), SendRequest{Slot: 2, Recipient: "+15550101234", Body: "BAYDATA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var savedRaw []byte
+	missingProbes := 0
+	fake.mu.Lock()
+	savedRaw = fake.files["outgoing/"+msgTransient.SpoolBasename]
+	delete(fake.files, "outgoing/"+msgTransient.SpoolBasename)
+	fake.onWaitProbe = func(base string) {
+		if base != msgTransient.SpoolBasename {
+			return
+		}
+		missingProbes++
+		if missingProbes == 3 {
+			fake.files["sent/"+base] = savedRaw
+		}
+	}
+	fake.mu.Unlock()
+
+	if err := sender.WaitForDelivery(context.Background(), msgTransient.ID, msgTransient.SpoolBasename, 250*time.Millisecond); err != nil {
+		t.Fatalf("expected transient missing -> sent to succeed, got %v", err)
+	}
+	gotTransient, err := store.Get(msgTransient.ID)
+	if err != nil || gotTransient.Status != "sent" {
+		t.Fatalf("expected DB status sent after transient missing, got err=%v msg=%+v", err, gotTransient)
+	}
+}
+
+func TestParseSpoolFileSlotProvenance(t *testing.T) {
+	loc := time.UTC
+	mExplicit, err := ParseSpoolFile([]byte("From: +15550100123\nReceived: 26-12-11 10:00:00\nSlot: 2\nAlphabet: UTF-8\n\nHi"), "incoming", "GMS2.1", loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mExplicit.Slot != 2 || mExplicit.SlotUnverified {
+		t.Fatalf("expected verified Slot 2, got slot=%d unverified=%v", mExplicit.Slot, mExplicit.SlotUnverified)
+	}
+
+	mModem, err := ParseSpoolFile([]byte("From: +15550100123\nReceived: 26-12-11 10:00:00\nModem: GMS2\nAlphabet: UTF-8\n\nHi"), "incoming", "GMS2.2", loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mModem.Slot != 2 || mModem.SlotUnverified {
+		t.Fatalf("expected verified Slot 2 from Modem: GMS2, got slot=%d unverified=%v", mModem.Slot, mModem.SlotUnverified)
+	}
+
+	mUnknown, err := ParseSpoolFile([]byte("From: +15550100123\nReceived: 26-12-11 10:00:00\nAlphabet: UTF-8\n\nHi"), "incoming", "unknown.1", loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mUnknown.Slot != 1 || !mUnknown.SlotUnverified {
+		t.Fatalf("expected Slot=1 with SlotUnverified=true when Slot/Modem absent, got slot=%d unverified=%v", mUnknown.Slot, mUnknown.SlotUnverified)
 	}
 }

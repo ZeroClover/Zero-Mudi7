@@ -61,6 +61,26 @@ ubus call cellular.modem set_slot_priority_config '{"bus":"cpu","slot_priority":
 ubus call gl-session call '{"module":"modem","func":"set_slot_failover_config","params":{"bus":"cpu","enable_switch":false,"esim2_enable":<current_bool>}}'
 ```
 
+## Reconnecting Active Data Session (Same Slot)
+
+On firmware `4.10.4` (`libcmcm.so`), carrier quota exhaustion can leave the 3GPP PDU session and `rmnet_data*` interface connected (`cm_get_status = 7`, `phase = 7 CONNECTED`) while L7 traffic is blocked. After activating a top-up plan (such as sending `BAYDATA`), re-dialing the QMAP/3GPP PDU session on the active slot tears down and re-establishes the session (observed modem dial duration `last_dial_elapsed_sec: 4` seconds, excluding upstream SMS delivery and carrier policy activation delay) without switching SIM slots or toggling airplane mode (`AT+CFUN`):
+
+```sh
+# 1. Inspect runtime dial state (read-only)
+ubus call cellular.cm cm_get_dial_runtime_status '{"bus":"cpu","slot":<active_slot>}'
+
+# 2. Disconnect active slot (sets source=0 USER MANUAL and tears down QMAP PDU session)
+ubus call gl-session call '{"module":"modem","func":"disconnect","params":{"bus":"cpu","slot":<active_slot>}}'
+
+# 3. Poll until phase == 0 (IDLE), then reconnect the same slot
+ubus call gl-session call '{"module":"modem","func":"set_connect","params":{"bus":"cpu","slot":<active_slot>}}'
+```
+
+Firmware `4.10.4` details (read-only observations and expected transition invariants):
+- Verified in `libcmcm.so`: `cellular.cm cm_dial_restore` is a no-op when `phase == 7` (`current bus cpu slot X is connected, stop restore dialing`), and `ifdown/ifup modem_cpu` alone does not tear down the baseband QMAP session.
+- Verified read-only in steady state via `cm_get_dial_runtime_status`: `exists: true`, `phase: 7` (`CONNECTED`) or `0` (`IDLE`), `active_req_type: 0` (`NONE`), and constant per-session `epoch` and `dial_start_sec` values (expected to advance on a new dial; confirm on the first live reconnect).
+- `modem.disconnect` leaves the slot manually disconnected until `modem.set_connect` runs; automated scripts must guard `modem.set_connect` with a signal-safe `EXIT` trap and serialize against concurrent SIM slot / slot-type changes (`409 Conflict` while a data reconnect is in flight).
+
 ## Caveats
 
 - Switching disconnects the active cellular data session and re-dials on the target slot.

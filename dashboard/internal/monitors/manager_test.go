@@ -745,4 +745,37 @@ func TestManagerRound2SwitchRaceAndBoundaryFixes(t *testing.T) {
 	if len(dispatched) != 0 {
 		t.Fatalf("expected 0 offline events while Phase A bearer wait is active, got %+v", dispatched)
 	}
+
+	// e) Active cellular_recovery hold tick MUST preserve Phase-A awaitingBearerForGrace/PausedSwitching
+	//    and release() must not clear Phase A.
+	monRec, err := store.Create(SaveRequest{
+		Name:               "Recovery Phase A Guard",
+		RuleID:             "mon_recovery_phase_a",
+		Executor:           ExecutorRouterCellular,
+		FailThreshold:      intPtr(1),
+		PostSwitchGraceSec: intPtr(15),
+		Probes:             []ProbeInput{{Type: "tcp", Host: "192.0.2.1", Port: intPtr(443)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.HandleSwitchLifecycle(cellular.SwitchLifecycleEvent{Phase: "started", Kind: router.SwitchKindReconnect, Slot: 2})
+	mgr.HandleSwitchLifecycle(cellular.SwitchLifecycleEvent{Phase: "completed", Kind: router.SwitchKindReconnect, Slot: 2, OK: true, BearerReady: false})
+	releaseRec := mgr.BeginCellularRecovery()
+	mgr.ExecuteMonitorRound(context.Background(), monRec.ID)
+	mgr.mu.Lock()
+	rtPhaseA := mgr.runtimes[monRec.ID]
+	if !rtPhaseA.awaitingBearerForGrace || rtPhaseA.pausedReason != PausedSwitching {
+		mgr.mu.Unlock()
+		t.Fatalf("expected Phase-A awaitingBearerForGrace + PausedSwitching preserved during recovery tick, got awaiting=%v reason=%q", rtPhaseA.awaitingBearerForGrace, rtPhaseA.pausedReason)
+	}
+	mgr.mu.Unlock()
+	releaseRec()
+	mgr.mu.Lock()
+	rtAfter := mgr.runtimes[monRec.ID]
+	if !rtAfter.awaitingBearerForGrace || rtAfter.pausedReason != PausedSwitching {
+		mgr.mu.Unlock()
+		t.Fatalf("expected Phase-A preserved after recovery release, got awaiting=%v reason=%q", rtAfter.awaitingBearerForGrace, rtAfter.pausedReason)
+	}
+	mgr.mu.Unlock()
 }
