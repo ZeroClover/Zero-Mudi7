@@ -34,6 +34,8 @@ const (
 
 	SwitchKindManual   = "manual_switch"
 	SwitchKindSlotType = "set_slot_type"
+
+	defaultSwitchCompletedHold = 5 * time.Second
 )
 
 var ErrNoRouterEndpoint = errors.New("no enabled router SSH endpoint is connected")
@@ -157,6 +159,7 @@ type ConnectorConfig struct {
 	DialTimeout          time.Duration
 	SwitchGraceWindow    time.Duration
 	SwitchPollInterval   time.Duration
+	SwitchCompletedHold  time.Duration
 	FailbackThreshold    int
 }
 
@@ -172,6 +175,7 @@ func DefaultConnectorConfig(switchGraceSeconds int) ConnectorConfig {
 		DialTimeout:          8 * time.Second,
 		SwitchGraceWindow:    time.Duration(switchGraceSeconds) * time.Second,
 		SwitchPollInterval:   2 * time.Second,
+		SwitchCompletedHold:  defaultSwitchCompletedHold,
 		FailbackThreshold:    2,
 	}
 }
@@ -234,6 +238,9 @@ func NewConnector(
 	}
 	if cfg.SwitchPollInterval <= 0 {
 		cfg.SwitchPollInterval = 2 * time.Second
+	}
+	if cfg.SwitchCompletedHold <= 0 {
+		cfg.SwitchCompletedHold = defaultSwitchCompletedHold
 	}
 
 	c := &Connector{
@@ -490,6 +497,11 @@ func (c *Connector) keepaliveLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			c.closed.Store(true)
+			c.stateMu.Lock()
+			if c.switchCancel != nil {
+				c.switchCancel()
+			}
+			c.stateMu.Unlock()
 			c.clearActiveConn()
 			return
 		case <-ticker.C:
@@ -1208,8 +1220,9 @@ func (c *Connector) EnterSwitchWindow(
 	}
 	now := time.Now().UTC()
 	deadline := now.Add(c.cfg.SwitchGraceWindow)
-	winCtx, cancel := context.WithDeadline(parentCtx, deadline)
-	c.switchCancel = cancel
+	switchCtx, switchCancel := context.WithCancel(parentCtx)
+	winCtx, winCancel := context.WithDeadline(switchCtx, deadline)
+	c.switchCancel = switchCancel
 	c.switchState = SwitchStatus{
 		State:          SwitchReconnecting,
 		Kind:           kind,
@@ -1226,7 +1239,8 @@ func (c *Connector) EnterSwitchWindow(
 	}
 
 	go func() {
-		defer cancel()
+		defer switchCancel()
+		defer winCancel()
 		ticker := time.NewTicker(c.cfg.SwitchPollInterval)
 		defer ticker.Stop()
 
@@ -1239,6 +1253,7 @@ func (c *Connector) EnterSwitchWindow(
 
 		for {
 			if ok, _ := checkOnce(); ok {
+				winCancel()
 				c.stateMu.Lock()
 				superseded := c.switchSeq != mySeq
 				if !superseded {
@@ -1259,7 +1274,27 @@ func (c *Connector) EnterSwitchWindow(
 					onComplete(true, "")
 				}
 				c.notifyTopology()
-				return
+
+				timer := time.NewTimer(c.cfg.SwitchCompletedHold)
+				defer timer.Stop()
+				select {
+				case <-switchCtx.Done():
+					return
+				case <-timer.C:
+					if c.closed.Load() {
+						return
+					}
+					c.stateMu.Lock()
+					reset := c.switchSeq == mySeq && c.switchState.State == SwitchCompleted
+					if reset {
+						c.switchState = SwitchStatus{State: SwitchIdle}
+					}
+					c.stateMu.Unlock()
+					if reset && !c.closed.Load() {
+						c.notifyTopology()
+					}
+					return
+				}
 			}
 
 			select {

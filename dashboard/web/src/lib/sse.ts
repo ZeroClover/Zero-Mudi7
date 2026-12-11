@@ -14,7 +14,7 @@ const EVENT_TYPES = [
 export function useEventStream(
   enabled: boolean,
   onEvent: (eventType: string, data: unknown) => void,
-  onStatusChange?: (status: SSEStatus) => void,
+  onStatusChange?: (status: SSEStatus, isReconnect?: boolean) => void,
 ) {
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
@@ -30,6 +30,7 @@ export function useEventStream(
     let es: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
+    let hasConnected = false;
     let cancelled = false;
 
     const connect = () => {
@@ -38,8 +39,10 @@ export function useEventStream(
       es = new EventSource("/api/events");
 
       es.addEventListener("connected", () => {
+        const isReconnect = hasConnected;
+        hasConnected = true;
         attempt = 0;
-        onStatusRef.current?.("connected");
+        onStatusRef.current?.("connected", isReconnect);
       });
 
       for (const evt of EVENT_TYPES) {

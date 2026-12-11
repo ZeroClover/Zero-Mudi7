@@ -20,6 +20,7 @@ import {
   formatHookState,
   formatRouterHashValue,
   formatSwitchState,
+  switchStateBannerVariant,
 } from "@/lib/format";
 import { refreshLiveInitialState, useLiveSelector } from "@/lib/liveStore";
 import { moveArrayItem } from "@/lib/ui";
@@ -409,7 +410,7 @@ export function RouterSettingsPage() {
       )}
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
-        <AlertBanner variant="info">
+        <AlertBanner variant={switchStateBannerVariant(poolStatus.switch_status.state)}>
           Switch Status: <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
         </AlertBanner>

@@ -49,6 +49,11 @@ function makeFormatter(overrides: Record<string, string>, emptyFallback = "—")
 export const formatSSEStatus = (status: SSEStatus): string => humanizeToken(status);
 export const formatEndpointHealth = makeFormatter({}, "Unprobed");
 export const formatSwitchState = makeFormatter({ timeout: "Timed Out" }, "Idle");
+export function switchStateBannerVariant(state?: string | null): "info" | "success" | "warning" {
+  if (state === "completed") return "success";
+  if (state === "timeout") return "warning";
+  return "info";
+}
 export const formatHookState = makeFormatter({});
 export const formatCredentialType = makeFormatter({});
 export const formatAuthType = makeFormatter({}, "None");

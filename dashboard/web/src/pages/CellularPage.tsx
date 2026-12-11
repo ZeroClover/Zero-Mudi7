@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ArrowLeftRight, Cpu, RefreshCw, ShieldAlert, Signal } from "lucide-react";
 import { apiFetch } from "@/lib/api";
-import { formatSwitchState } from "@/lib/format";
+import { formatSwitchState, switchStateBannerVariant } from "@/lib/format";
 import { refreshLiveInitialState, useLiveSelector } from "@/lib/liveStore";
 import { MaskedValue } from "@/components/MaskedValue";
 import { SignalChart, type SignalSample } from "@/components/SignalChart";
@@ -271,7 +271,7 @@ export function CellularPage() {
       </div>
 
       {poolStatus?.switch_status?.state && poolStatus.switch_status.state !== "idle" && (
-        <AlertBanner variant="info">
+        <AlertBanner variant={switchStateBannerVariant(poolStatus.switch_status.state)}>
           Slot Transition State: <strong>{formatSwitchState(poolStatus.switch_status.state)}</strong>
           {poolStatus.switch_status.last_error ? ` — ${poolStatus.switch_status.last_error}` : ""}
         </AlertBanner>

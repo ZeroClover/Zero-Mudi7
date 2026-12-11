@@ -17,6 +17,22 @@ interface LiveState {
 }
 
 const listeners = new Set<() => void>();
+let completedSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function syncCompletedSwitchTimer(poolStatus: RouterPoolStatus | null) {
+  if (completedSyncTimer !== null) {
+    clearTimeout(completedSyncTimer);
+    completedSyncTimer = null;
+  }
+  if (poolStatus?.switch_status?.state === "completed") {
+    completedSyncTimer = setTimeout(() => {
+      completedSyncTimer = null;
+      if (state.poolStatus?.switch_status?.state === "completed") {
+        void refreshLiveInitialState();
+      }
+    }, 6500);
+  }
+}
 
 let state: LiveState = {
   sseStatus: "disconnected",
@@ -49,12 +65,16 @@ function computeSimNamesKey(snap: CellularSnapshot | null): string {
     .join("|");
 }
 
-export function setLiveSseStatus(sseStatus: SSEStatus) {
+export function setLiveSseStatus(sseStatus: SSEStatus, isReconnect?: boolean) {
   if (state.sseStatus !== sseStatus) patch({ sseStatus });
+  if (sseStatus === "connected" && isReconnect) {
+    void refreshLiveInitialState();
+  }
 }
 
 export function setLivePoolStatus(poolStatus: RouterPoolStatus | null) {
   patch({ poolStatus });
+  syncCompletedSwitchTimer(poolStatus);
 }
 
 export function setLiveCellularSnapshot(cellularSnap: CellularSnapshot | null) {
@@ -77,6 +97,7 @@ export async function refreshLiveInitialState(): Promise<void> {
       simNamesKey: computeSimNamesKey(cellularSnap),
       failoverEnabled: Boolean(cellularSnap?.failover?.enable_switch),
     });
+    syncCompletedSwitchTimer(poolStatus);
   } catch {
     // Ignore if session expired
   }
